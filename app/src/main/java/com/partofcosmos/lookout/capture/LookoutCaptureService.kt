@@ -1,0 +1,562 @@
+package com.partofcosmos.lookout.capture
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.PixelFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.partofcosmos.lookout.MainActivity
+import com.partofcosmos.lookout.protocol.CaptureMode
+import com.partofcosmos.lookout.protocol.CapturedFrame
+import com.partofcosmos.lookout.protocol.LookoutApiClient
+import com.partofcosmos.lookout.protocol.SessionConflictException
+import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
+import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.time.Instant
+import kotlin.coroutines.resume
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class RecorderUiState(
+    val token: String = "",
+    val mode: CaptureMode = CaptureMode.SCREEN,
+    val status: SessionLifecycleStatus = SessionLifecycleStatus.IDLE,
+    val displaySeconds: Int = 0,
+    val trackedSeconds: Int = 0,
+    val screenshotCount: Int = 0,
+    val lastCaptureIso: String? = null,
+    val nextExpectedAtIso: String? = null,
+    val lastError: String? = null,
+    val latestPreviewJpeg: ByteArray? = null,
+    val compiledVideoUrl: String? = null
+)
+
+class LookoutCaptureService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val api = LookoutApiClient()
+    private val ratchet = SessionTimerRatchet()
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var activeCameraId: String? = null
+    private var activeMode: CaptureMode = CaptureMode.SCREEN
+
+    private var loopJob: Job? = null
+    private var tickerJob: Job? = null
+    private var activeToken: String? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START_SCREEN -> {
+                val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (data == null) return START_NOT_STICKY
+                startForegroundCompat("Recording screen for Lookout...", isCamera = false)
+                startScreenSession(token, resultCode, data)
+            }
+            ACTION_START_CAMERA -> {
+                val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
+                val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
+                startForegroundCompat("Recording camera timelapse for Lookout...", isCamera = true)
+                startCameraSession(token, useFront)
+            }
+            ACTION_PAUSE -> scope.launch { pauseActiveSession() }
+            ACTION_RESUME -> scope.launch { resumeActiveSession() }
+            ACTION_STOP -> scope.launch { stopActiveSession() }
+        }
+        return START_STICKY
+    }
+
+    private fun startForegroundCompat(text: String, isCamera: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Lookout Capture",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        nm.createNotificationChannel(channel)
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgsType = if (isCamera) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Lookout Android")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    private fun startScreenSession(token: String, resultCode: Int, data: Intent) {
+        teardownCaptureResources()
+        activeToken = token
+        activeMode = CaptureMode.SCREEN
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        mediaProjection = mpm.getMediaProjection(resultCode, data)
+
+        val metrics = resources.displayMetrics
+        val scale = min(min(1920f / metrics.widthPixels, 1080f / metrics.heightPixels), 1f)
+        val targetW = (metrics.widthPixels * scale).roundToInt().coerceAtLeast(320)
+        val targetH = (metrics.heightPixels * scale).roundToInt().coerceAtLeast(320)
+
+        imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "LookoutCapture",
+            targetW,
+            targetH,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            null
+        )
+
+        ratchet.startTicking()
+        _state.update {
+            it.copy(
+                token = token,
+                mode = CaptureMode.SCREEN,
+                status = SessionLifecycleStatus.ACTIVE,
+                lastError = null
+            )
+        }
+        startTicker()
+        startCaptureLoop(token)
+    }
+
+    private fun startCameraSession(token: String, useFront: Boolean) {
+        teardownCaptureResources()
+        activeToken = token
+        activeMode = CaptureMode.CAMERA
+
+        val cm = getSystemService(CameraManager::class.java)
+        val desiredFacing = if (useFront) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        activeCameraId = cm.cameraIdList.firstOrNull { id ->
+            cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == desiredFacing
+        } ?: cm.cameraIdList.firstOrNull()
+
+        if (activeCameraId == null) {
+            _state.update { it.copy(lastError = "No camera found on this device.") }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        val thread = HandlerThread("LookoutCamera2").apply { start() }
+        cameraThread = thread
+        cameraHandler = Handler(thread.looper)
+
+        ratchet.startTicking()
+        _state.update {
+            it.copy(
+                token = token,
+                mode = CaptureMode.CAMERA,
+                status = SessionLifecycleStatus.ACTIVE,
+                lastError = null
+            )
+        }
+        startTicker()
+        startCaptureLoop(token)
+    }
+
+    private fun startTicker() {
+        tickerJob?.cancel()
+        tickerJob = scope.launch {
+            while (isActive) {
+                val secs = ratchet.getDisplaySeconds()
+                _state.update { it.copy(displaySeconds = secs) }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun startCaptureLoop(token: String) {
+        loopJob?.cancel()
+        loopJob = scope.launch {
+            while (isActive) {
+                try {
+                    val frame = grabActiveFrame()
+                    if (frame != null) {
+                        val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
+                        ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
+                        _state.update {
+                            it.copy(
+                                status = SessionLifecycleStatus.ACTIVE,
+                                trackedSeconds = confirm.trackedSeconds,
+                                displaySeconds = ratchet.getDisplaySeconds(),
+                                screenshotCount = it.screenshotCount + 1,
+                                lastCaptureIso = frame.capturedAtIso,
+                                nextExpectedAtIso = confirm.nextExpectedAt,
+                                latestPreviewJpeg = frame.jpegBytes,
+                                lastError = null
+                            )
+                        }
+                        val waitMs = LookoutApiClient.computeDelayMs(confirm.nextExpectedAt)
+                        delay(waitMs)
+                    } else {
+                        delay(2_000L)
+                    }
+                } catch (e: SessionConflictException) {
+                    ratchet.onSessionInactive()
+                    _state.update {
+                        it.copy(
+                            status = SessionLifecycleStatus.PAUSED,
+                            lastError = e.message
+                        )
+                    }
+                    break
+                } catch (t: Throwable) {
+                    _state.update { it.copy(lastError = t.message ?: "Capture error") }
+                    delay(5_000L)
+                }
+            }
+        }
+    }
+
+    private suspend fun grabActiveFrame(): CapturedFrame? {
+        return when (activeMode) {
+            CaptureMode.SCREEN -> grabScreenFrame()
+            CaptureMode.CAMERA -> grabCamera2Frame()
+        }
+    }
+
+    private fun grabScreenFrame(): CapturedFrame? {
+        val reader = imageReader ?: return null
+        val image = reader.acquireLatestImage() ?: return null
+        return try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+            val bitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(buffer)
+            val cropped = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
+            bitmap.recycle()
+
+            val out = ByteArrayOutputStream()
+            cropped.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val w = cropped.width
+            val h = cropped.height
+            cropped.recycle()
+
+            CapturedFrame(
+                jpegBytes = out.toByteArray(),
+                width = w,
+                height = h,
+                capturedAtIso = Instant.now().toString()
+            )
+        } finally {
+            image.close()
+        }
+    }
+
+    /**
+     * Opens Camera2 on-demand for a single JPEG frame and closes it immediately after capture
+     * so battery drain and thermals stay minimal during multi-hour desk/hardware timelapses.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun grabCamera2Frame(): CapturedFrame? {
+        val camId = activeCameraId ?: return null
+        val handler = cameraHandler ?: return null
+        val cm = getSystemService(CameraManager::class.java)
+
+        val characteristics = cm.getCameraCharacteristics(camId)
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+        val chosen = sizes
+            .filter { it.width <= 1920 && it.height <= 1080 }
+            .maxByOrNull { it.width * it.height }
+            ?: sizes.minByOrNull { it.width * it.height }
+            ?: return null
+
+        return withTimeoutOrNull(12_000L) {
+            suspendCancellableCoroutine { cont ->
+                val jpegReader = ImageReader.newInstance(chosen.width, chosen.height, ImageFormat.JPEG, 2)
+                var openedDevice: CameraDevice? = null
+
+                fun finish(result: CapturedFrame?) {
+                    try { openedDevice?.close() } catch (_: Throwable) {}
+                    try { jpegReader.close() } catch (_: Throwable) {}
+                    if (cont.isActive) cont.resume(result)
+                }
+
+                jpegReader.setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        finish(
+                            CapturedFrame(
+                                jpegBytes = bytes,
+                                width = img.width,
+                                height = img.height,
+                                capturedAtIso = Instant.now().toString()
+                            )
+                        )
+                    } catch (_: Throwable) {
+                        finish(null)
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+
+                cont.invokeOnCancellation {
+                    try { openedDevice?.close() } catch (_: Throwable) {}
+                    try { jpegReader.close() } catch (_: Throwable) {}
+                }
+
+                try {
+                    cm.openCamera(camId, object : CameraDevice.StateCallback() {
+                        override fun onOpened(camera: CameraDevice) {
+                            openedDevice = camera
+                            try {
+                                @Suppress("DEPRECATION")
+                                camera.createCaptureSession(
+                                    listOf(jpegReader.surface),
+                                    object : CameraCaptureSession.StateCallback() {
+                                        override fun onConfigured(session: CameraCaptureSession) {
+                                            try {
+                                                val req = camera.createCaptureRequest(
+                                                    CameraDevice.TEMPLATE_STILL_CAPTURE
+                                                ).apply {
+                                                    addTarget(jpegReader.surface)
+                                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                                    set(CaptureRequest.JPEG_QUALITY, 85.toByte())
+                                                }.build()
+                                                session.capture(req, null, handler)
+                                            } catch (_: Throwable) {
+                                                finish(null)
+                                            }
+                                        }
+
+                                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                                            finish(null)
+                                        }
+                                    },
+                                    handler
+                                )
+                            } catch (_: Throwable) {
+                                finish(null)
+                            }
+                        }
+
+                        override fun onDisconnected(camera: CameraDevice) {
+                            finish(null)
+                        }
+
+                        override fun onError(camera: CameraDevice, error: Int) {
+                            finish(null)
+                        }
+                    }, handler)
+                } catch (_: Throwable) {
+                    finish(null)
+                }
+            }
+        }
+    }
+
+    private suspend fun pauseActiveSession() {
+        val token = activeToken ?: return
+        loopJob?.cancel()
+        try {
+            grabActiveFrame()?.let { frame ->
+                val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
+                ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+            }
+            val info = api.pauseSession(token)
+            ratchet.onSessionInactive(info.trackedSeconds)
+            _state.update {
+                it.copy(
+                    status = SessionLifecycleStatus.PAUSED,
+                    trackedSeconds = info.trackedSeconds,
+                    displaySeconds = ratchet.getDisplaySeconds()
+                )
+            }
+        } catch (t: Throwable) {
+            _state.update { it.copy(lastError = t.message) }
+        }
+    }
+
+    private suspend fun resumeActiveSession() {
+        val token = activeToken ?: return
+        try {
+            val info = api.resumeSession(token)
+            ratchet.onServerTrackedSeconds(info.trackedSeconds)
+            ratchet.startTicking()
+            _state.update {
+                it.copy(
+                    status = SessionLifecycleStatus.ACTIVE,
+                    trackedSeconds = info.trackedSeconds,
+                    lastError = null
+                )
+            }
+            startCaptureLoop(token)
+        } catch (t: Throwable) {
+            _state.update { it.copy(lastError = t.message) }
+        }
+    }
+
+    private suspend fun stopActiveSession() {
+        val token = activeToken ?: return
+        loopJob?.cancel()
+        tickerJob?.cancel()
+        try {
+            grabActiveFrame()?.let { frame ->
+                api.uploadFrameEndToEnd(token, frame, isFinal = true)
+            }
+            val info = api.stopSession(token)
+            ratchet.onSessionInactive(info.trackedSeconds)
+            _state.update {
+                it.copy(
+                    status = info.status,
+                    trackedSeconds = info.trackedSeconds,
+                    displaySeconds = ratchet.getDisplaySeconds(),
+                    compiledVideoUrl = info.videoUrl
+                )
+            }
+        } catch (t: Throwable) {
+            _state.update { it.copy(lastError = t.message) }
+        } finally {
+            teardownCaptureResources()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun teardownCaptureResources() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+        imageReader?.close()
+        imageReader = null
+        mediaProjection?.stop()
+        mediaProjection = null
+        cameraThread?.quitSafely()
+        cameraThread = null
+        cameraHandler = null
+        activeCameraId = null
+    }
+
+    override fun onDestroy() {
+        teardownCaptureResources()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "lookout_capture_channel"
+        private const val NOTIFICATION_ID = 4042
+
+        const val ACTION_START_SCREEN = "com.partofcosmos.lookout.START_SCREEN"
+        const val ACTION_START_CAMERA = "com.partofcosmos.lookout.START_CAMERA"
+        const val ACTION_PAUSE = "com.partofcosmos.lookout.PAUSE"
+        const val ACTION_RESUME = "com.partofcosmos.lookout.RESUME"
+        const val ACTION_STOP = "com.partofcosmos.lookout.STOP"
+
+        const val EXTRA_TOKEN = "extra_token"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_USE_FRONT_CAMERA = "extra_use_front_camera"
+
+        private val _state = MutableStateFlow(RecorderUiState())
+        val state: StateFlow<RecorderUiState> = _state.asStateFlow()
+
+        fun updateFromExternalSession(token: String, info: com.partofcosmos.lookout.protocol.SessionInfo) {
+            _state.update {
+                it.copy(
+                    token = token,
+                    status = info.status,
+                    trackedSeconds = info.trackedSeconds,
+                    displaySeconds = info.trackedSeconds,
+                    screenshotCount = info.screenshotCount,
+                    compiledVideoUrl = info.videoUrl,
+                    lastError = null
+                )
+            }
+        }
+
+        fun sendCommand(context: Context, action: String) {
+            val intent = Intent(context, LookoutCaptureService::class.java).apply {
+                this.action = action
+            }
+            context.startService(intent)
+        }
+    }
+}
