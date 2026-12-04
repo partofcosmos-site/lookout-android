@@ -1,0 +1,7 @@
+v0.3.0-beta:
+- Android 14-17 MediaProjection.Callback compliance fix
+- Live notification Pause/Resume/Stop action buttons & capture counter
+- Partial WakeLock for reliable multi-hour screen-off Camera2 timelapses
+- Post-stop compilation status polling + redirectUrl & videoUrl launch buttons
+- lookout:// & https://lookout.hackclub.com/session deep links with onNewIntent support
+- Built-in FOSS GitHub Releases auto-updater + Droid-ify / IzzyOnDroid Fastlane metadata

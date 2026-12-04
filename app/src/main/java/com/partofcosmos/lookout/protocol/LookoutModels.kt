@@ -29,7 +29,9 @@ data class SessionInfo(
     val totalActiveSeconds: Int = 0,
     val videoUrl: String? = null,
     val thumbnailUrl: String? = null,
-    val trackingMode: String? = null
+    val trackingMode: String? = null,
+    val redirectUrl: String? = null,
+    val clips: Boolean = false
 )
 
 data class UploadUrlResponse(

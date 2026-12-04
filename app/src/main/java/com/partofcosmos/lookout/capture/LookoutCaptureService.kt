@@ -27,7 +27,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.partofcosmos.lookout.BuildConfig
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.CaptureMode
 import com.partofcosmos.lookout.protocol.CapturedFrame
@@ -66,16 +69,20 @@ data class RecorderUiState(
     val nextExpectedAtIso: String? = null,
     val lastError: String? = null,
     val latestPreviewJpeg: ByteArray? = null,
-    val compiledVideoUrl: String? = null
+    val compiledVideoUrl: String? = null,
+    val redirectUrl: String? = null
 )
 
 class LookoutCaptureService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val api = LookoutApiClient()
+    private val api = LookoutApiClient(
+        clientInfo = "Lookout Android/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.RELEASE})"
+    )
     private val ratchet = SessionTimerRatchet()
 
     private var mediaProjection: MediaProjection? = null
+    private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
@@ -84,6 +91,7 @@ class LookoutCaptureService : Service() {
     private var activeCameraId: String? = null
     private var activeMode: CaptureMode = CaptureMode.SCREEN
 
+    private var wakeLock: PowerManager.WakeLock? = null
     private var loopJob: Job? = null
     private var tickerJob: Job? = null
     private var activeToken: String? = null
@@ -102,13 +110,13 @@ class LookoutCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (data == null) return START_NOT_STICKY
-                startForegroundCompat("Recording screen for Lookout...", isCamera = false)
+                startForegroundCompat("Recording screen • 00:00", isCamera = false, isPaused = false)
                 startScreenSession(token, resultCode, data)
             }
             ACTION_START_CAMERA -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
-                startForegroundCompat("Recording camera timelapse for Lookout...", isCamera = true)
+                startForegroundCompat("Recording camera • 00:00", isCamera = true, isPaused = false)
                 startCameraSession(token, useFront)
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
@@ -118,7 +126,7 @@ class LookoutCaptureService : Service() {
         return START_STICKY
     }
 
-    private fun startForegroundCompat(text: String, isCamera: Boolean) {
+    private fun startForegroundCompat(text: String, isCamera: Boolean, isPaused: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -126,7 +134,7 @@ class LookoutCaptureService : Service() {
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
-        val notification = buildNotification(text)
+        val notification = buildNotification(text, isPaused)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val fgsType = if (isCamera) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
@@ -139,28 +147,92 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun updateNotification(text: String, isPaused: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification(text, isPaused))
+    }
+
+    private fun buildNotification(text: String, isPaused: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
+        val toggleAction = if (isPaused) ACTION_RESUME else ACTION_PAUSE
+        val toggleLabel = if (isPaused) "Resume" else "Pause"
+        val togglePending = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, LookoutCaptureService::class.java).apply { action = toggleAction },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopPending = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, LookoutCaptureService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Lookout Android")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
+            .addAction(0, toggleLabel, togglePending)
+            .addAction(0, "Stop", stopPending)
             .build()
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LookoutAndroid:TimelapseCapture").apply {
+            setReferenceCounted(false)
+            acquire(8 * 60 * 60 * 1000L) // 8h safety cap
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        wakeLock = null
     }
 
     private fun startScreenSession(token: String, resultCode: Int, data: Intent) {
         teardownCaptureResources()
         activeToken = token
         activeMode = CaptureMode.SCREEN
+
         val mpm = getSystemService(MediaProjectionManager::class.java)
-        mediaProjection = mpm.getMediaProjection(resultCode, data)
+        val projection = mpm.getMediaProjection(resultCode, data)
+        if (projection == null) {
+            _state.update { it.copy(lastError = "Failed to acquire MediaProjection session.") }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        mediaProjection = projection
+
+        // Required on Android 14+ (API 34+) BEFORE createVirtualDisplay()
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() {
+                scope.launch {
+                    if (_state.value.status == SessionLifecycleStatus.ACTIVE) {
+                        _state.update { it.copy(lastError = "Screen projection stopped by system.") }
+                        pauseActiveSession()
+                    }
+                }
+            }
+        }
+        mediaProjectionCallback = cb
+        projection.registerCallback(cb, Handler(Looper.getMainLooper()))
 
         val metrics = resources.displayMetrics
         val scale = min(min(1920f / metrics.widthPixels, 1080f / metrics.heightPixels), 1f)
@@ -168,7 +240,7 @@ class LookoutCaptureService : Service() {
         val targetH = (metrics.heightPixels * scale).roundToInt().coerceAtLeast(320)
 
         imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
+        virtualDisplay = projection.createVirtualDisplay(
             "LookoutCapture",
             targetW,
             targetH,
@@ -179,6 +251,7 @@ class LookoutCaptureService : Service() {
             null
         )
 
+        acquireWakeLock()
         ratchet.startTicking()
         _state.update {
             it.copy(
@@ -218,6 +291,7 @@ class LookoutCaptureService : Service() {
         cameraThread = thread
         cameraHandler = Handler(thread.looper)
 
+        acquireWakeLock()
         ratchet.startTicking()
         _state.update {
             it.copy(
@@ -251,18 +325,25 @@ class LookoutCaptureService : Service() {
                     if (frame != null) {
                         val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
                         ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
+                        val newCount = _state.value.screenshotCount + 1
+                        val displaySecs = ratchet.getDisplaySeconds()
                         _state.update {
                             it.copy(
                                 status = SessionLifecycleStatus.ACTIVE,
                                 trackedSeconds = confirm.trackedSeconds,
-                                displaySeconds = ratchet.getDisplaySeconds(),
-                                screenshotCount = it.screenshotCount + 1,
+                                displaySeconds = displaySecs,
+                                screenshotCount = newCount,
                                 lastCaptureIso = frame.capturedAtIso,
                                 nextExpectedAtIso = confirm.nextExpectedAt,
                                 latestPreviewJpeg = frame.jpegBytes,
                                 lastError = null
                             )
                         }
+                        val modeTag = if (activeMode == CaptureMode.CAMERA) "Camera" else "Screen"
+                        updateNotification(
+                            "$modeTag • ${SessionTimerRatchet.formatDuration(displaySecs)} • $newCount captures",
+                            isPaused = false
+                        )
                         val waitMs = LookoutApiClient.computeDelayMs(confirm.nextExpectedAt)
                         delay(waitMs)
                     } else {
@@ -270,12 +351,14 @@ class LookoutCaptureService : Service() {
                     }
                 } catch (e: SessionConflictException) {
                     ratchet.onSessionInactive()
+                    releaseWakeLock()
                     _state.update {
                         it.copy(
                             status = SessionLifecycleStatus.PAUSED,
                             lastError = e.message
                         )
                     }
+                    updateNotification("Paused (server conflict)", isPaused = true)
                     break
                 } catch (t: Throwable) {
                     _state.update { it.copy(lastError = t.message ?: "Capture error") }
@@ -436,6 +519,7 @@ class LookoutCaptureService : Service() {
     private suspend fun pauseActiveSession() {
         val token = activeToken ?: return
         loopJob?.cancel()
+        releaseWakeLock()
         try {
             grabActiveFrame()?.let { frame ->
                 val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
@@ -443,13 +527,15 @@ class LookoutCaptureService : Service() {
             }
             val info = api.pauseSession(token)
             ratchet.onSessionInactive(info.trackedSeconds)
+            val secs = ratchet.getDisplaySeconds()
             _state.update {
                 it.copy(
                     status = SessionLifecycleStatus.PAUSED,
                     trackedSeconds = info.trackedSeconds,
-                    displaySeconds = ratchet.getDisplaySeconds()
+                    displaySeconds = secs
                 )
             }
+            updateNotification("Paused • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
         }
@@ -459,6 +545,7 @@ class LookoutCaptureService : Service() {
         val token = activeToken ?: return
         try {
             val info = api.resumeSession(token)
+            acquireWakeLock()
             ratchet.onServerTrackedSeconds(info.trackedSeconds)
             ratchet.startTicking()
             _state.update {
@@ -468,6 +555,10 @@ class LookoutCaptureService : Service() {
                     lastError = null
                 )
             }
+            updateNotification(
+                "Recording • ${SessionTimerRatchet.formatDuration(ratchet.getDisplaySeconds())}",
+                isPaused = false
+            )
             startCaptureLoop(token)
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
@@ -478,19 +569,46 @@ class LookoutCaptureService : Service() {
         val token = activeToken ?: return
         loopJob?.cancel()
         tickerJob?.cancel()
+        releaseWakeLock()
         try {
             grabActiveFrame()?.let { frame ->
-                api.uploadFrameEndToEnd(token, frame, isFinal = true)
+                runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
             }
-            val info = api.stopSession(token)
-            ratchet.onSessionInactive(info.trackedSeconds)
+            val stopInfo = api.stopSession(token)
+            ratchet.onSessionInactive(stopInfo.trackedSeconds)
             _state.update {
                 it.copy(
-                    status = info.status,
-                    trackedSeconds = info.trackedSeconds,
+                    status = stopInfo.status,
+                    trackedSeconds = stopInfo.trackedSeconds,
                     displaySeconds = ratchet.getDisplaySeconds(),
-                    compiledVideoUrl = info.videoUrl
+                    compiledVideoUrl = stopInfo.videoUrl,
+                    redirectUrl = stopInfo.redirectUrl
                 )
+            }
+            teardownCaptureResources()
+            updateNotification("Compiling timelapse...", isPaused = true)
+
+            // Poll /status up to 60s so user receives compiled videoUrl & redirectUrl directly
+            var latest = stopInfo
+            repeat(20) {
+                if (latest.status == SessionLifecycleStatus.COMPLETE || latest.status == SessionLifecycleStatus.FAILED) {
+                    return@repeat
+                }
+                delay(3_000L)
+                latest = runCatching { api.getSessionStatus(token) }.getOrDefault(latest)
+                val videoUrl = latest.videoUrl
+                    ?: if (latest.status == SessionLifecycleStatus.COMPLETE) {
+                        runCatching { api.getVideoUrl(token) }.getOrNull()
+                    } else null
+                _state.update {
+                    it.copy(
+                        status = latest.status,
+                        trackedSeconds = maxOf(it.trackedSeconds, latest.trackedSeconds),
+                        displaySeconds = maxOf(it.displaySeconds, latest.trackedSeconds),
+                        compiledVideoUrl = videoUrl ?: it.compiledVideoUrl,
+                        redirectUrl = latest.redirectUrl ?: it.redirectUrl
+                    )
+                }
             }
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
@@ -502,10 +620,15 @@ class LookoutCaptureService : Service() {
     }
 
     private fun teardownCaptureResources() {
+        releaseWakeLock()
         virtualDisplay?.release()
         virtualDisplay = null
         imageReader?.close()
         imageReader = null
+        mediaProjectionCallback?.let { cb ->
+            try { mediaProjection?.unregisterCallback(cb) } catch (_: Throwable) {}
+        }
+        mediaProjectionCallback = null
         mediaProjection?.stop()
         mediaProjection = null
         cameraThread?.quitSafely()
@@ -547,6 +670,7 @@ class LookoutCaptureService : Service() {
                     displaySeconds = info.trackedSeconds,
                     screenshotCount = info.screenshotCount,
                     compiledVideoUrl = info.videoUrl,
+                    redirectUrl = info.redirectUrl,
                     lastError = null
                 )
             }

@@ -2,10 +2,12 @@ package com.partofcosmos.lookout
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -37,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -49,6 +53,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -60,35 +65,83 @@ import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import com.partofcosmos.lookout.update.GitHubAutoUpdater
+import com.partofcosmos.lookout.update.ReleaseUpdate
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    private val incomingTokenFlow = MutableStateFlow("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val initialToken = intent?.data?.toString()?.let { LookoutApiClient.extractToken(it) }.orEmpty()
+        extractFromIntent(intent)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            val lookoutColors = darkColorScheme(
+                primary = Color(0xFFEC3750),
+                secondary = Color(0xFFFF8C37),
+                background = Color(0xFF121217),
+                surface = Color(0xFF17171D),
+                surfaceVariant = Color(0xFF21212A)
+            )
+            MaterialTheme(colorScheme = lookoutColors) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    LookoutScreen(initialTokenInput = initialToken)
+                    LookoutScreen(incomingTokenFlow = incomingTokenFlow)
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractFromIntent(intent)
+    }
+
+    private fun extractFromIntent(intent: Intent?) {
+        val raw = intent?.data?.toString() ?: return
+        val extracted = LookoutApiClient.extractToken(raw)
+        if (!extracted.isNullOrBlank()) {
+            incomingTokenFlow.value = extracted
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LookoutScreen(initialTokenInput: String) {
+fun LookoutScreen(incomingTokenFlow: MutableStateFlow<String>) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val api = remember { LookoutApiClient() }
+    val updater = remember { GitHubAutoUpdater() }
     val state by LookoutCaptureService.state.collectAsState()
+    val incomingToken by incomingTokenFlow.collectAsState()
 
-    var tokenInput by remember { mutableStateOf(initialTokenInput) }
+    var tokenInput by remember { mutableStateOf("") }
     var useFrontCamera by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf("Paste a Lookout session URL or token to begin.") }
+    var showShortStopDialog by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
+    var isUpdating by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf("Paste a Lookout session URL or open a lookout:// deep link.") }
+
+    LaunchedEffect(Unit) {
+        runCatching { updater.checkForUpdate(BuildConfig.VERSION_NAME) }
+            .onSuccess { update -> availableUpdate = update }
+    }
+
+    LaunchedEffect(incomingToken) {
+        if (incomingToken.isNotBlank()) {
+            tokenInput = incomingToken
+            runCatching { api.getSession(incomingToken) }
+                .onSuccess { info ->
+                    LookoutCaptureService.updateFromExternalSession(incomingToken, info)
+                    statusMessage = "Deep link loaded: ${info.status.raw} (${info.trackedSeconds}s)"
+                }
+                .onFailure { statusMessage = "Deep link token ready (lookup: ${it.message})" }
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -114,7 +167,7 @@ fun LookoutScreen(initialTokenInput: String) {
         } else {
             context.startService(svcIntent)
         }
-        statusMessage = "Camera timelapse started (${if (useFrontCamera) "front" else "rear"} lens)."
+        statusMessage = "Camera timelapse active (${if (useFrontCamera) "front" else "rear"} lens)."
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -144,7 +197,7 @@ fun LookoutScreen(initialTokenInput: String) {
             } else {
                 context.startService(svcIntent)
             }
-            statusMessage = "Screen capture started (credit mode)."
+            statusMessage = "Screen timelapse active (credit mode)."
         } else {
             statusMessage = "Screen capture permission cancelled."
         }
@@ -156,9 +209,60 @@ fun LookoutScreen(initialTokenInput: String) {
         }
     }
 
+    if (showShortStopDialog) {
+        AlertDialog(
+            onDismissRequest = { showShortStopDialog = false },
+            title = { Text("Stop under 1 minute?") },
+            text = {
+                Text("This session has under 60 credited seconds. Lookout requires at least 1 credited capture unit to compile a timelapse video.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showShortStopDialog = false
+                    LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                }) { Text("Stop anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShortStopDialog = false }) { Text("Keep recording") }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("Lookout Android", fontWeight = FontWeight.Bold) })
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Lookout Android", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} • FOSS Hack Club Client",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                statusMessage = "Checking GitHub Releases..."
+                                runCatching { updater.checkForUpdate(BuildConfig.VERSION_NAME) }
+                                    .onSuccess { update ->
+                                        availableUpdate = update
+                                        statusMessage = if (update != null) {
+                                            "Update available: ${update.versionTag}"
+                                        } else {
+                                            "You're on the latest version (v${BuildConfig.VERSION_NAME})."
+                                        }
+                                    }
+                                    .onFailure { statusMessage = "Update check failed: ${it.message}" }
+                            }
+                        }
+                    ) {
+                        Text("Updates")
+                    }
+                }
+            )
         }
     ) { innerPadding ->
         Column(
@@ -168,6 +272,40 @@ fun LookoutScreen(initialTokenInput: String) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            availableUpdate?.let { update ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Update Available: ${update.releaseName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (update.notes.isNotBlank()) {
+                            Text(text = update.notes, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Button(
+                            enabled = !isUpdating,
+                            onClick = {
+                                scope.launch {
+                                    isUpdating = true
+                                    statusMessage = "Downloading ${update.versionTag}..."
+                                    runCatching { updater.downloadAndTriggerInstall(context, update) }
+                                        .onSuccess { statusMessage = "Installer opened for ${update.versionTag}." }
+                                        .onFailure { statusMessage = "Update install failed: ${it.message}" }
+                                    isUpdating = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isUpdating) "Downloading APK..." else "Download & Install ${update.versionTag}")
+                        }
+                    }
+                }
+            }
+
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -176,7 +314,8 @@ fun LookoutScreen(initialTokenInput: String) {
                     Text(
                         text = "${state.status.raw.uppercase()}  •  ${state.mode.name}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -191,12 +330,26 @@ fun LookoutScreen(initialTokenInput: String) {
                         style = MaterialTheme.typography.bodyMedium
                     )
                     state.compiledVideoUrl?.let { url ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FilledTonalButton(
+                            onClick = {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Open Compiled Timelapse")
+                        }
+                    }
+                    state.redirectUrl?.let { url ->
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Compiled video: $url",
-                            color = MaterialTheme.colorScheme.secondary,
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        OutlinedButton(
+                            onClick = {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Return to Program Submission")
+                        }
                     }
                     state.lastError?.let { err ->
                         Spacer(modifier = Modifier.height(6.dp))
@@ -234,6 +387,22 @@ fun LookoutScreen(initialTokenInput: String) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        if (clip.isNotBlank()) {
+                            tokenInput = clip.trim()
+                            statusMessage = "Pasted from clipboard."
+                        } else {
+                            statusMessage = "Clipboard is empty."
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Paste")
+                }
+
                 FilledTonalButton(
                     onClick = {
                         val token = LookoutApiClient.extractToken(tokenInput)
@@ -254,7 +423,12 @@ fun LookoutScreen(initialTokenInput: String) {
                 ) {
                     Text("Check Session")
                 }
+            }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Button(
                     onClick = {
                         val token = LookoutApiClient.extractToken(tokenInput)
@@ -269,12 +443,7 @@ fun LookoutScreen(initialTokenInput: String) {
                 ) {
                     Text("Start Screen")
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
                 Button(
                     onClick = {
                         val token = LookoutApiClient.extractToken(tokenInput)
@@ -292,16 +461,21 @@ fun LookoutScreen(initialTokenInput: String) {
                 ) {
                     Text("Start Camera")
                 }
+            }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 FilterChip(
                     selected = !useFrontCamera,
                     onClick = { useFrontCamera = false },
-                    label = { Text("Rear") }
+                    label = { Text("Rear Camera") }
                 )
                 FilterChip(
                     selected = useFrontCamera,
                     onClick = { useFrontCamera = true },
-                    label = { Text("Front") }
+                    label = { Text("Front Camera") }
                 )
             }
 
@@ -327,7 +501,11 @@ fun LookoutScreen(initialTokenInput: String) {
 
                 OutlinedButton(
                     onClick = {
-                        LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                        if (state.trackedSeconds < 60 && state.screenshotCount < 1) {
+                            showShortStopDialog = true
+                        } else {
+                            LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     enabled = state.status == SessionLifecycleStatus.ACTIVE ||

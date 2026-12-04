@@ -1,17 +1,29 @@
 # Lookout Android
 
-Native Android timelapse & proof-of-work client for [Hack Club Lookout](https://github.com/hackclub/lookout) (`lookout.hackclub.com`).
+Native, 100% FOSS Android client for **[Hack Club Lookout](https://github.com/hackclub/lookout)** and **[Hack Club Lapse](https://lapse.hackclub.com/)**.
+
+## Why Lookout Android Exists
+
+- Official `hackclub/lookout` ships only for macOS, Windows, and Linux.
+- Mobile browsers (Chrome, Firefox, Opera on Android) do not support `MediaDevices.getDisplayMedia()`, making browser screen timelapses impossible on Android, and suspend background camera tabs when switching apps or locking the screen.
+- **Lookout Android** brings native Android 10–17 `MediaProjection` screen recording and battery-friendly on-demand `Camera2` hardware/desk timelapses directly to Hack Club's official Lookout Credit-Mode R2 upload protocol.
 
 ## Features
-- **Official Lookout Credit-Mode Protocol**: Full serial capture pipeline (`GET /api/sessions/:token/upload-url?capturedAt=...` -> `PUT` presigned Cloudflare R2 JPEG -> `POST /api/sessions/:token/screenshots`), server-authoritative `nextExpectedAt` scheduling, 3x exponential backoff, terminal `409` handling, and `final: true` flush before pause/stop.
-- **Server-Ratcheted Timer**: Monotonic `trackedSeconds` ratchet with a 60-second local interpolation cap matching Lookout's official `useSessionTimer` specification.
-- **Native Android Capture**:
-  - **Screen Mode**: Android `MediaProjection` + `VirtualDisplay` + `ImageReader` foreground service (max 1920x1080 JPEG @ 85%).
-  - **Camera Mode**: CameraX / Camera2 periodic JPEG capture for hardware/desk timelapses.
-- **Deep Link & Token Intake**: Accepts `https://lookout.hackclub.com/session?token=...` links or raw session tokens directly.
-- **Material 3 Jetpack Compose UI**: Clean dark/light Material 3 interface with live status, capture count, latest thumbnail preview, and Pause / Resume / Stop & Compile controls.
+
+- **Screen Timelapse Mode (`MediaProjection` + Foreground Service)**: Android 14–17 compliant (`MediaProjection.Callback`, `foregroundServiceType="mediaProjection|camera"`), live notification Pause / Resume / Stop controls.
+- **Camera Timelapse Mode (`Camera2` + Partial WakeLock)**: Opens the rear or front lens on-demand per capture and closes it immediately after JPEG capture so multi-hour electronics/CAD builds survive screen-off with minimal heat and battery drain.
+- **Official Lookout Credit-Mode Protocol**: Serial `GET /upload-url?capturedAt=...` -> `PUT` presigned Cloudflare R2 -> `POST /screenshots` pipeline with exponential backoff, terminal `409` handling, `final: true` flush before pause/stop, `nextExpectedAt` pacing, and 60s-capped `SessionTimerRatchet`.
+- **Deep Links & Compilation Polling**: Handles `https://lookout.hackclub.com/session?token=...` and `lookout://` links (including `onNewIntent`), polls `/status` after stop, and surfaces `videoUrl` + `redirectUrl`.
+- **Built-In Auto-Updater & FOSS Store Ready**: Checks GitHub Releases natively (zero proprietary Google Play blobs) and includes `fastlane/metadata/android/en-US/` for **Droid-ify / IzzyOnDroid / Obtainium / F-Droid**.
+
+## Auto-Updates & Distribution
+
+1. **In-App Auto-Updater**: Checks `partofcosmos-site/lookout-android` GitHub Releases automatically on launch and via the **Updates** button.
+2. **Obtainium**: Add `https://github.com/partofcosmos-site/lookout-android` for automatic background updates.
+3. **Droid-ify / IzzyOnDroid**: Built with zero proprietary dependencies and full Fastlane metadata (`fastlane/metadata/android/en-US/`).
 
 ## Build & Test
+
 ```bash
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```

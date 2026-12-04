@@ -3,11 +3,14 @@ package com.partofcosmos.lookout
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.SessionConflictException
+import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -16,10 +19,12 @@ import org.junit.Test
 class LookoutProtocolTest {
 
     @Test
-    fun extractToken_parsesSessionUrlAndRawToken() {
+    fun extractToken_parsesHttpsLookoutDeepLinksAndRawToken() {
         val raw = "5b70dd2299aa11bb22cc33dd44ee55ff66778899aabbccddeeff001122334455"
         assertEquals(raw, LookoutApiClient.extractToken("https://lookout.hackclub.com/session?token=$raw"))
         assertEquals(raw, LookoutApiClient.extractToken("https://lookout.hackclub.com/session?app=lapse&token=$raw&edit=false"))
+        assertEquals(raw, LookoutApiClient.extractToken("lookout://session?token=$raw"))
+        assertEquals(raw, LookoutApiClient.extractToken("lookout://session/$raw"))
         assertEquals(raw, LookoutApiClient.extractToken(raw))
         assertNull(LookoutApiClient.extractToken("not-a-token"))
     }
@@ -106,5 +111,57 @@ class LookoutProtocolTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun getSessionStatus_parsesRedirectUrlAndCompleteState() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"status":"complete","trackedSeconds":360,"screenshotCount":6,"videoUrl":"https://cdn.example/out.mp4","redirectUrl":"https://phantom.hackclub.com/submit?done=1","clips":true}"""
+                )
+            )
+            val client = LookoutApiClient(baseUrl = server.url("/").toString().trimEnd('/'))
+            val info = client.getSessionStatus("5b70dd2299aa11bb22cc33dd")
+            assertEquals(SessionLifecycleStatus.COMPLETE, info.status)
+            assertEquals(360, info.trackedSeconds)
+            assertEquals("https://cdn.example/out.mp4", info.videoUrl)
+            assertEquals("https://phantom.hackclub.com/submit?done=1", info.redirectUrl)
+            assertTrue(info.clips)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun getVideoUrl_extractsPresignedVideoLink() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse().setBody("""{"videoUrl":"https://r2.example/timelapse.mp4"}""")
+            )
+            val client = LookoutApiClient(baseUrl = server.url("/").toString().trimEnd('/'))
+            assertEquals("https://r2.example/timelapse.mp4", client.getVideoUrl("5b70dd2299aa11bb22cc33dd"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun computeDelayMs_neverReturnsNegative() {
+        assertEquals(0L, LookoutApiClient.computeDelayMs("2020-01-01T00:00:00Z", nowMs = 1_800_000_000_000L))
+        assertEquals(60_000L, LookoutApiClient.computeDelayMs(null))
+    }
+
+    @Test
+    fun autoUpdater_comparesSemanticVersionsCorrectly() {
+        assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.0"))
+        assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.1"))
+        assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0", "v1.0.0"))
+        assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0", "v0.3.0-beta"))
+        assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.2.9"))
     }
 }

@@ -1,0 +1,12 @@
+Lookout Android is the first native, 100% FOSS Android client for Hack Club Lookout and Lapse.
+
+Why it exists:
+- Official Hack Club Lookout only ships for macOS, Windows, and Linux.
+- Mobile browsers (Chrome/Firefox/Opera on Android) lack getDisplayMedia() screen sharing and suspend background camera recording.
+
+Features:
+- Native Android MediaProjection screen timelapse capture (Android 10-17 compliant foreground service with live Pause/Resume/Stop notification controls).
+- On-demand Camera2 hardware/desk timelapse capture (front or rear lens) with Partial WakeLock so multi-hour builds survive screen-off.
+- Official Lookout Credit-Mode R2 upload pipeline with exponential backoff, terminal 409 handling, and 60s capped server-ratcheted timer.
+- Deep-link support for https://lookout.hackclub.com/session?token=... and lookout:// links from Phantom, Lapse, and Fallout.
+- Built-in GitHub Releases auto-updater + IzzyOnDroid / Droid-ify / Obtainium ready (zero proprietary Google Play blobs).

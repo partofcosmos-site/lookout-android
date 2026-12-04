@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 
 class LookoutApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
-    private val clientInfo: String = "Lookout Android/0.1.0-alpha (Android)",
+    private val clientInfo: String = DEFAULT_CLIENT_INFO,
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -32,16 +32,26 @@ class LookoutApiClient(
             .header("X-Lookout-Client", clientInfo)
             .get()
             .build()
+        executeJson(req) { json -> parseSessionInfo(json) }
+    }
+
+    suspend fun getSessionStatus(token: String): SessionInfo = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/status")
+            .header("X-Lookout-Client", clientInfo)
+            .get()
+            .build()
+        executeJson(req) { json -> parseSessionInfo(json) }
+    }
+
+    suspend fun getVideoUrl(token: String): String? = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/video")
+            .header("X-Lookout-Client", clientInfo)
+            .get()
+            .build()
         executeJson(req) { json ->
-            SessionInfo(
-                status = SessionLifecycleStatus.fromRaw(json.optString("status")),
-                trackedSeconds = json.optInt("trackedSeconds", 0),
-                screenshotCount = json.optInt("screenshotCount", 0),
-                totalActiveSeconds = json.optInt("totalActiveSeconds", 0),
-                videoUrl = json.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" },
-                thumbnailUrl = json.optString("thumbnailUrl").takeIf { it.isNotBlank() && it != "null" },
-                trackingMode = json.optString("trackingMode").takeIf { it.isNotBlank() && it != "null" }
-            )
+            optCleanString(json, "videoUrl") ?: optCleanString(json, "url")
         }
     }
 
@@ -57,8 +67,8 @@ class LookoutApiClient(
                 UploadUrlResponse(
                     uploadUrl = json.getString("uploadUrl"),
                     screenshotId = json.getString("screenshotId"),
-                    nextExpectedAt = json.optString("nextExpectedAt").takeIf { it.isNotBlank() && it != "null" },
-                    trackingMode = json.optString("trackingMode").takeIf { it.isNotBlank() && it != "null" }
+                    nextExpectedAt = optCleanString(json, "nextExpectedAt"),
+                    trackingMode = optCleanString(json, "trackingMode")
                 )
             }
         }
@@ -101,7 +111,7 @@ class LookoutApiClient(
             ConfirmScreenshotResponse(
                 confirmed = json.optBoolean("confirmed", true),
                 trackedSeconds = json.optInt("trackedSeconds", 0),
-                nextExpectedAt = json.optString("nextExpectedAt").takeIf { it.isNotBlank() && it != "null" }
+                nextExpectedAt = optCleanString(json, "nextExpectedAt")
             )
         }
     }
@@ -136,16 +146,26 @@ class LookoutApiClient(
                 .header("X-Lookout-Client", clientInfo)
                 .post("{}".toRequestBody(jsonMediaType))
                 .build()
-            executeJson(req) { json ->
-                SessionInfo(
-                    status = SessionLifecycleStatus.fromRaw(json.optString("status", action)),
-                    trackedSeconds = json.optInt("trackedSeconds", 0),
-                    screenshotCount = json.optInt("screenshotCount", 0),
-                    totalActiveSeconds = json.optInt("totalActiveSeconds", 0),
-                    videoUrl = json.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" }
-                )
-            }
+            executeJson(req) { json -> parseSessionInfo(json, defaultStatus = action) }
         }
+
+    private fun parseSessionInfo(json: JSONObject, defaultStatus: String = "idle"): SessionInfo {
+        return SessionInfo(
+            status = SessionLifecycleStatus.fromRaw(json.optString("status", defaultStatus)),
+            trackedSeconds = json.optInt("trackedSeconds", 0),
+            screenshotCount = json.optInt("screenshotCount", 0),
+            totalActiveSeconds = json.optInt("totalActiveSeconds", 0),
+            videoUrl = optCleanString(json, "videoUrl"),
+            thumbnailUrl = optCleanString(json, "thumbnailUrl"),
+            trackingMode = optCleanString(json, "trackingMode"),
+            redirectUrl = optCleanString(json, "redirectUrl"),
+            clips = json.optBoolean("clips", false)
+        )
+    }
+
+    private fun optCleanString(json: JSONObject, key: String): String? {
+        return json.optString(key).takeIf { it.isNotBlank() && it != "null" }
+    }
 
     private suspend fun <T> executeJson(req: Request, parser: (JSONObject) -> T): T =
         withContext(Dispatchers.IO) {
@@ -188,12 +208,15 @@ class LookoutApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://lookout.hackclub.com"
+        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.3.0-beta (Android)"
 
         fun extractToken(input: String): String? {
             val trimmed = input.trim()
             if (trimmed.isBlank()) return null
             val tokenParamRegex = Regex("[?&]token=([A-Za-z0-9_-]{16,128})")
             tokenParamRegex.find(trimmed)?.let { return it.groupValues[1] }
+            val pathTokenRegex = Regex("lookout://(?:session|record)/([A-Za-z0-9_-]{16,128})")
+            pathTokenRegex.find(trimmed)?.let { return it.groupValues[1] }
             if (Regex("^[A-Za-z0-9_-]{16,128}$").matches(trimmed)) return trimmed
             return null
         }
