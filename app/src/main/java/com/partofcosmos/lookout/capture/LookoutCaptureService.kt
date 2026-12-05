@@ -30,6 +30,7 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -130,6 +131,7 @@ class LookoutCaptureService : Service() {
     private var loopJob: Job? = null
     private var tickerJob: Job? = null
     private var activeToken: String? = null
+    private var topDotOverlay: TopDotOverlayController? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -168,6 +170,7 @@ class LookoutCaptureService : Service() {
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
             ACTION_RESUME -> scope.launch { resumeActiveSession() }
             ACTION_STOP -> scope.launch { stopActiveSession() }
+            ACTION_SYNC_TOP_DOT -> { ensureTopDot().showOrUpdate(_state.value) }
         }
         return START_STICKY
     }
@@ -176,9 +179,13 @@ class LookoutCaptureService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Lookout Capture",
-            NotificationManager.IMPORTANCE_LOW
-        )
+            "Lookout Live Capture",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
         nm.createNotificationChannel(channel)
         val notification = buildNotification(text, isPaused)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -196,6 +203,7 @@ class LookoutCaptureService : Service() {
     private fun updateNotification(text: String, isPaused: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(text, isPaused))
+        if (TopDotOverlayController.isEnabled(this)) ensureTopDot().showOrUpdate(_state.value)
     }
 
     private fun buildNotification(text: String, isPaused: Boolean): Notification {
@@ -222,12 +230,27 @@ class LookoutCaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val cur = _state.value
+        val shortChip = if (isPaused) {
+            "PAUSED"
+        } else {
+            SessionTimerRatchet.formatDuration(cur.displaySeconds)
+        }
+        val liveExtras = Bundle().apply {
+            putBoolean("android.requestPromotedOngoing", true)
+            putCharSequence("android.shortCriticalText", shortChip)
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Lookout")
+            .setContentTitle(if (isPaused) "Lookout • Paused" else "Lookout • Live")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addExtras(liveExtras)
             .setContentIntent(openIntent)
             .addAction(0, toggleLabel, togglePending)
             .addAction(0, "Stop", stopPending)
@@ -457,6 +480,7 @@ class LookoutCaptureService : Service() {
                     (LookoutApiClient.computeDelayMs(nextIso) / 1000L).toInt().coerceIn(0, 60)
                 } else 0
                 _state.update { it.copy(displaySeconds = secs, nextCaptureRemainingSec = remaining) }
+                if (TopDotOverlayController.isEnabled(this@LookoutCaptureService)) ensureTopDot().showOrUpdate(_state.value)
                 delay(1_000L)
             }
         }
@@ -1029,7 +1053,12 @@ class LookoutCaptureService : Service() {
         activeCameraId = null
     }
 
+    private fun ensureTopDot(): TopDotOverlayController {
+        return topDotOverlay ?: TopDotOverlayController(applicationContext).also { topDotOverlay = it }
+    }
+
     override fun onDestroy() {
+        if (!TopDotOverlayController.isEnabled(this)) topDotOverlay?.hide()
         teardownCaptureResources()
         scope.cancel()
         super.onDestroy()
@@ -1103,6 +1132,7 @@ class LookoutCaptureService : Service() {
         const val ACTION_PAUSE = "com.partofcosmos.lookout.PAUSE"
         const val ACTION_RESUME = "com.partofcosmos.lookout.RESUME"
         const val ACTION_STOP = "com.partofcosmos.lookout.STOP"
+        const val ACTION_SYNC_TOP_DOT = "com.partofcosmos.lookout.SYNC_TOP_DOT"
 
         const val EXTRA_TOKEN = "extra_token"
         const val EXTRA_RESULT_CODE = "extra_result_code"
