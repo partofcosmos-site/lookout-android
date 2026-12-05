@@ -1,4 +1,4 @@
-﻿package com.partofcosmos.lookout
+package com.partofcosmos.lookout
 
 import android.Manifest
 import android.app.Activity
@@ -18,13 +18,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,6 +47,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,14 +57,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -76,11 +79,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.partofcosmos.lookout.capture.LookoutCaptureService
+import com.partofcosmos.lookout.capture.RecorderUiState
 import com.partofcosmos.lookout.protocol.CaptureMode
 import com.partofcosmos.lookout.protocol.InstantStartResult
 import com.partofcosmos.lookout.protocol.LinkedProgram
@@ -96,12 +106,12 @@ import com.partofcosmos.lookout.protocol.LookoutProgram
 import com.partofcosmos.lookout.protocol.ProgramPairingManager
 import com.partofcosmos.lookout.protocol.SavedSession
 import com.partofcosmos.lookout.protocol.SessionHistoryStore
+import com.partofcosmos.lookout.protocol.SessionInfo
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
-import com.partofcosmos.lookout.ui.LookoutIcons
 import com.partofcosmos.lookout.ui.InAppWebSheet
+import com.partofcosmos.lookout.ui.LookoutIcons
 import com.partofcosmos.lookout.ui.LookoutPalette
-import androidx.compose.ui.graphics.Brush
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import com.partofcosmos.lookout.update.ReleaseUpdate
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,7 +119,7 @@ import kotlinx.coroutines.launch
 
 private enum class StudioTab(val label: String, val icon: ImageVector) {
     STUDIO("Studio", LookoutIcons.RecordLens),
-    SESSIONS("Sessions", LookoutIcons.Filmstrip),
+    SESSIONS("Library", LookoutIcons.Filmstrip),
     CONNECT("Connect", LookoutIcons.PlugConnect)
 }
 
@@ -142,24 +152,21 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            val lookoutColors = darkColorScheme(
+            val oledColors = darkColorScheme(
                 primary = LookoutPalette.Crimson,
                 onPrimary = Color.White,
                 secondary = LookoutPalette.Amber,
-                background = LookoutPalette.BgCanvas,
-                surface = LookoutPalette.BgElevated,
-                surfaceVariant = LookoutPalette.BgSurface,
+                background = Color.Black,
+                surface = Color(0xFF101016),
+                surfaceVariant = Color(0xFF181822),
                 onBackground = LookoutPalette.InkPrimary,
                 onSurface = LookoutPalette.InkPrimary,
                 onSurfaceVariant = LookoutPalette.InkSecondary,
-                outline = LookoutPalette.BorderHairline,
+                outline = Color(0xFF262634),
                 error = LookoutPalette.Crimson
             )
-            MaterialTheme(colorScheme = lookoutColors) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = LookoutPalette.BgCanvas
-                ) {
+            MaterialTheme(colorScheme = oledColors) {
+                Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
                     LookoutStudioApp(
                         incomingTokenFlow = incomingTokenFlow,
                         incomingPairCallbackFlow = incomingPairCallbackFlow
@@ -194,6 +201,7 @@ private fun LookoutStudioApp(
     incomingPairCallbackFlow: MutableStateFlow<String>
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val api = remember { LookoutApiClient() }
     val updater = remember { GitHubAutoUpdater() }
@@ -218,6 +226,7 @@ private fun LookoutStudioApp(
     var bannerMessage by remember { mutableStateOf<String?>(null) }
     var bannerIsError by remember { mutableStateOf(false) }
     var activeWebSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var inspectedFrameIndex by remember { mutableStateOf<Int?>(null) }
 
     fun setBanner(msg: String, isError: Boolean = false) {
         bannerMessage = msg
@@ -225,9 +234,10 @@ private fun LookoutStudioApp(
     }
 
     fun copyToClipboard(label: String, text: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val cm = context.getSystemService(ClipboardManager::class.java)
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-        setBanner("Copied $label to clipboard")
+        setBanner("Copied $label")
     }
 
     fun openUrl(url: String) {
@@ -264,7 +274,7 @@ private fun LookoutStudioApp(
         if (granted && !token.isNullOrBlank()) {
             startCameraService(token, captureSource == CaptureSourceChoice.FRONT_CAM)
         } else {
-            setBanner("Camera permission required to record desk/hardware timelapse", isError = true)
+            setBanner("Camera permission required for desk timelapse", isError = true)
         }
     }
 
@@ -285,13 +295,15 @@ private fun LookoutStudioApp(
             } else {
                 context.startService(svcIntent)
             }
-            setBanner("Screen timelapse running in Credit Mode")
+            setBanner("Screen timelapse live in Credit Mode")
         } else {
             setBanner("Screen capture cancelled", isError = true)
         }
     }
 
     fun launchCaptureForToken(token: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        inspectedFrameIndex = null
         pendingCaptureToken = token
         when (captureSource) {
             CaptureSourceChoice.SCREEN -> {
@@ -315,8 +327,8 @@ private fun LookoutStudioApp(
     fun startPairingFlow(program: LookoutProgram) {
         runCatching {
             val pairUri = pairingManager.beginPairing(program)
-            context.startActivity(Intent(Intent.ACTION_VIEW, pairUri))
-            setBanner("Approve Lookout Android in ${program.displayName} â€” you'll return automatically")
+            activeWebSheet = "Sign in with ${program.displayName}" to pairUri.toString()
+            setBanner("Sign in and tap Link — Lookout connects automatically")
         }.onFailure {
             setBanner("Pairing failed: ${it.message}", isError = true)
         }
@@ -325,21 +337,21 @@ private fun LookoutStudioApp(
     fun triggerInstantStart(program: LookoutProgram, autoBeginCapture: Boolean = true) {
         scope.launch {
             isStartingInstant = true
-            setBanner("Starting fresh ${program.displayName} session...")
+            setBanner("Creating fresh ${program.displayName} session...")
             when (val res = pairingManager.instantStartSession(program, api)) {
                 is InstantStartResult.Started -> {
                     tokenInput = res.sessionToken
                     LookoutCaptureService.updateFromExternalSession(res.sessionToken, res.sessionInfo)
                     savedSessions = historyStore.upsert(res.sessionToken, program.displayName, res.sessionInfo)
                     currentTab = StudioTab.STUDIO
-                    setBanner("${program.displayName} session ready")
+                    setBanner("${program.displayName} session live")
                     if (autoBeginCapture) {
                         launchCaptureForToken(res.sessionToken)
                     }
                 }
                 is InstantStartResult.NeedsRePair -> {
                     linkedPrograms = pairingManager.getLinkedPrograms()
-                    setBanner("${res.reason} â€” opening ${program.displayName} login")
+                    setBanner("${res.reason} — opening ${program.displayName} login")
                     startPairingFlow(program)
                 }
                 is InstantStartResult.Failed -> {
@@ -350,7 +362,6 @@ private fun LookoutStudioApp(
         }
     }
 
-    // Boot: permissions, program registry, and GitHub update check
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
@@ -368,14 +379,13 @@ private fun LookoutStudioApp(
         }
     }
 
-    // Persist live service telemetry into session history whenever status/count updates
     LaunchedEffect(state.token, state.status, state.screenshotCount, state.compiledVideoUrl) {
         val activeTok = state.token
-        if (!activeTok.isNullOrBlank()) {
+        if (activeTok.isNotBlank()) {
             savedSessions = historyStore.upsert(
                 token = activeTok,
                 programName = "Lapse",
-                info = com.partofcosmos.lookout.protocol.SessionInfo(
+                info = SessionInfo(
                     status = state.status,
                     trackedSeconds = state.trackedSeconds,
                     screenshotCount = state.screenshotCount,
@@ -386,15 +396,14 @@ private fun LookoutStudioApp(
         }
     }
 
-    // Handle lookout://pair?code=...&state=... PKCE callback
     LaunchedEffect(incomingPairCallback) {
         if (incomingPairCallback.isNotBlank()) {
             incomingPairCallbackFlow.value = ""
-            setBanner("Completing account link...")
+            setBanner("Completing Lapse PKCE link...")
             pairingManager.completePairing(incomingPairCallback)
                 .onSuccess { linked ->
                     linkedPrograms = pairingManager.getLinkedPrograms()
-                    setBanner("${linked.displayName} linked! Instant Start is ready.")
+                    setBanner("${linked.displayName} linked — 1-Tap Instant Start ready")
                     val matched = programs.firstOrNull { it.name == linked.program } ?: FALLBACK_LAPSE
                     triggerInstantStart(matched, autoBeginCapture = false)
                 }
@@ -404,7 +413,6 @@ private fun LookoutStudioApp(
         }
     }
 
-    // Handle lookout://session or https://lookout.hackclub.com/session?token=...
     LaunchedEffect(incomingToken) {
         if (incomingToken.isNotBlank()) {
             tokenInput = incomingToken
@@ -414,17 +422,18 @@ private fun LookoutStudioApp(
                 .onSuccess { info ->
                     LookoutCaptureService.updateFromExternalSession(incomingToken, info)
                     savedSessions = historyStore.upsert(incomingToken, "Lapse", info)
-                    setBanner("Session loaded (${info.status.raw} â€¢ ${info.trackedSeconds}s)")
+                    setBanner("Session loaded (${info.status.raw} • ${info.trackedSeconds}s)")
                 }
-                .onFailure { setBanner("Session token ready (lookup: ${it.message})", isError = true) }
+                .onFailure { setBanner("Session token ready (${it.message})", isError = true) }
         }
     }
 
     if (showShortStopDialog) {
         AlertDialog(
             onDismissRequest = { showShortStopDialog = false },
-            containerColor = LookoutPalette.BgElevated,
-            title = { Text("Stop under 1 minute?", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold) },
+            containerColor = Color(0xFF14141D),
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Stop under 1 minute?", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
                     "Lookout requires at least 1 credited capture (~60s) to compile a timelapse video.",
@@ -434,6 +443,7 @@ private fun LookoutStudioApp(
             confirmButton = {
                 Button(
                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
+                    shape = RoundedCornerShape(999.dp),
                     onClick = {
                         showShortStopDialog = false
                         LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
@@ -448,10 +458,6 @@ private fun LookoutStudioApp(
         )
     }
 
-    val primaryProgram = programs.firstOrNull { it.isLinkable } ?: FALLBACK_LAPSE
-    val isPrimaryLinked = linkedPrograms.any { it.program == primaryProgram.name }
-    val isRecordingOrPaused = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
-
     activeWebSheet?.let { (sheetTitle, sheetUrl) ->
         InAppWebSheet(
             title = sheetTitle,
@@ -462,10 +468,7 @@ private fun LookoutStudioApp(
             },
             onSessionLink = { sessionUrl ->
                 activeWebSheet = null
-                val extracted = LookoutApiClient.extractToken(sessionUrl)
-                if (!extracted.isNullOrBlank()) {
-                    incomingTokenFlow.value = extracted
-                }
+                LookoutApiClient.extractToken(sessionUrl)?.let { incomingTokenFlow.value = it }
             },
             onOpenExternal = { externalUrl ->
                 activeWebSheet = null
@@ -475,264 +478,309 @@ private fun LookoutStudioApp(
         )
     }
 
-    Scaffold(
-        containerColor = LookoutPalette.BgCanvas,
-        topBar = {
-            StudioTopBar(
+    val primaryProgram = programs.firstOrNull { it.isLinkable } ?: FALLBACK_LAPSE
+    val isPrimaryLinked = linkedPrograms.any { it.program == primaryProgram.name }
+    val isRecordingOrPaused = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
+
+    // Metrolist-style ambient dynamic glow tint responding to live recorder state
+    val ambientGlow by animateColorAsState(
+        targetValue = when (state.status) {
+            SessionLifecycleStatus.ACTIVE -> LookoutPalette.Crimson.copy(alpha = 0.24f)
+            SessionLifecycleStatus.PAUSED -> LookoutPalette.Amber.copy(alpha = 0.20f)
+            SessionLifecycleStatus.COMPLETE -> LookoutPalette.Emerald.copy(alpha = 0.20f)
+            else -> if (isPrimaryLinked) Color(0xFF1F2D4A).copy(alpha = 0.28f) else Color(0xFF281822).copy(alpha = 0.22f)
+        },
+        animationSpec = tween(700),
+        label = "ambient_glow"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        // Soft ambient top radial wash (Metrolist signature atmosphere)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(ambientGlow, Color.Transparent),
+                    center = Offset(size.width * 0.5f, size.height * 0.16f),
+                    radius = size.width * 0.95f
+                ),
+                radius = size.width * 0.95f,
+                center = Offset(size.width * 0.5f, size.height * 0.16f)
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            ExpressiveTopBar(
                 isActive = state.status == SessionLifecycleStatus.ACTIVE,
                 isPaused = state.status == SessionLifecycleStatus.PAUSED,
                 isLinked = isPrimaryLinked,
                 hasUpdate = availableUpdate != null,
                 onUpdateTap = { currentTab = StudioTab.CONNECT }
             )
-        },
-        bottomBar = {
-            StudioBottomNav(
-                selected = currentTab,
-                sessionCount = savedSessions.size,
-                isLinked = isPrimaryLinked,
-                onSelect = { currentTab = it }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Brush.verticalGradient(listOf(Color(0xFF11111A), LookoutPalette.BgCanvas)))
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Spacer(modifier = Modifier.height(2.dp))
 
-            AnimatedVisibility(visible = bannerMessage != null) {
-                bannerMessage?.let { msg ->
-                    StatusBanner(
-                        message = msg,
-                        isError = bannerIsError,
-                        onDismiss = { bannerMessage = null }
-                    )
-                }
-            }
-
-            when (currentTab) {
-                StudioTab.STUDIO -> {
-                    StudioRecorderView(
-                        state = state,
-                        captureSource = captureSource,
-                        onSelectSource = { captureSource = it },
-                        loadedToken = LookoutApiClient.extractToken(tokenInput) ?: state.token,
-                        primaryProgram = primaryProgram,
-                        isPrimaryLinked = isPrimaryLinked,
-                        isStartingInstant = isStartingInstant,
-                        isRecordingOrPaused = isRecordingOrPaused,
-                        onSignInPrimary = { startPairingFlow(primaryProgram) },
-                        onInstantStartPrimary = { triggerInstantStart(primaryProgram, autoBeginCapture = true) },
-                        onStartLoadedToken = { tok -> launchCaptureForToken(tok) },
-                        onPauseResume = {
-                            val action = if (state.status == SessionLifecycleStatus.PAUSED) {
-                                LookoutCaptureService.ACTION_RESUME
-                            } else {
-                                LookoutCaptureService.ACTION_PAUSE
-                            }
-                            LookoutCaptureService.sendCommand(context, action)
-                        },
-                        onStop = {
-                            if (state.trackedSeconds < 60 && state.screenshotCount < 1) {
-                                showShortStopDialog = true
-                            } else {
-                                LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
-                            }
-                        },
-                        onOpenUrl = ::openUrl,
-                        onCopyLink = { label, url -> copyToClipboard(label, url) },
-                        onGoConnect = { currentTab = StudioTab.CONNECT }
-                    )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                AnimatedVisibility(visible = bannerMessage != null) {
+                    bannerMessage?.let { msg ->
+                        ExpressiveToastBanner(
+                            message = msg,
+                            isError = bannerIsError,
+                            onDismiss = { bannerMessage = null }
+                        )
+                    }
                 }
 
-                StudioTab.SESSIONS -> {
-                    SessionsGalleryView(
-                        sessions = savedSessions,
-                        activeToken = state.token,
-                        onLoadSession = { s ->
-                            tokenInput = s.token
-                            currentTab = StudioTab.STUDIO
-                            scope.launch {
-                                runCatching { api.getSession(s.token) }
-                                    .onSuccess { info ->
-                                        LookoutCaptureService.updateFromExternalSession(s.token, info)
-                                        savedSessions = historyStore.upsert(s.token, s.programName, info)
-                                        setBanner("Loaded ${s.programName} session (${info.status.raw})")
-                                    }
-                                    .onFailure { setBanner("Couldn't refresh session: ${it.message}", isError = true) }
-                            }
-                        },
-                        onRefreshSession = { s ->
-                            scope.launch {
-                                runCatching { api.getSession(s.token) }
-                                    .onSuccess { info ->
-                                        savedSessions = historyStore.upsert(s.token, s.programName, info)
-                                        setBanner("Session synced: ${info.status.raw} (${info.trackedSeconds}s)")
-                                    }
-                                    .onFailure { setBanner("Refresh failed: ${it.message}", isError = true) }
-                            }
-                        },
-                        onOpenUrl = ::openUrl,
-                        onCopyLink = { label, url -> copyToClipboard(label, url) },
-                        onStartNew = {
-                            if (isPrimaryLinked) triggerInstantStart(primaryProgram, autoBeginCapture = true)
-                            else startPairingFlow(primaryProgram)
-                        }
-                    )
-                }
-
-                StudioTab.CONNECT -> {
-                    ConnectAccountsView(
-                        programs = programs,
-                        linkedPrograms = linkedPrograms,
-                        tokenInput = tokenInput,
-                        onTokenChange = { tokenInput = it },
-                        availableUpdate = availableUpdate,
-                        isUpdating = isUpdating,
-                        onPairProgram = ::startPairingFlow,
-                        onInstantStartProgram = { p -> triggerInstantStart(p, autoBeginCapture = true) },
-                        onUnlinkProgram = { p ->
-                            scope.launch {
-                                pairingManager.unlinkProgram(p.name)
-                                linkedPrograms = pairingManager.getLinkedPrograms()
-                                setBanner("Unlinked ${p.displayName}")
-                            }
-                        },
-                        onOpenWebProgram = { p -> openUrl(p.newSessionUrl) },
-                        onPasteClipboard = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
-                            if (clip.isNotBlank()) {
-                                tokenInput = clip
-                                setBanner("Pasted link from clipboard")
-                            } else {
-                                setBanner("Clipboard is empty", isError = true)
-                            }
-                        },
-                        onVerifyManualToken = {
-                            if (ProgramPairingManager.parsePairCallback(tokenInput) != null) {
-                                incomingPairCallbackFlow.value = tokenInput.trim()
-                                tokenInput = ""
-                                return@ConnectAccountsView
-                            }
-                            val tok = LookoutApiClient.extractToken(tokenInput)
-                            if (tok == null) {
-                                setBanner("Paste a valid Lookout session URL or 64-char token", isError = true)
-                            } else {
-                                scope.launch {
-                                    runCatching { api.getSession(tok) }
-                                        .onSuccess { info ->
-                                            LookoutCaptureService.updateFromExternalSession(tok, info)
-                                            savedSessions = historyStore.upsert(tok, "Lookout", info)
-                                            currentTab = StudioTab.STUDIO
-                                            setBanner("Session verified (${info.status.raw} â€¢ ${info.trackedSeconds}s)")
-                                        }
-                                        .onFailure { setBanner("Lookup failed: ${it.message}", isError = true) }
+                when (currentTab) {
+                    StudioTab.STUDIO -> {
+                        ExpressiveStudioView(
+                            state = state,
+                            captureSource = captureSource,
+                            onSelectSource = { captureSource = it },
+                            inspectedFrameIndex = inspectedFrameIndex,
+                            onInspectFrame = { idx ->
+                                inspectedFrameIndex = if (inspectedFrameIndex == idx) null else idx
+                            },
+                            loadedToken = LookoutApiClient.extractToken(tokenInput) ?: state.token.takeIf { it.isNotBlank() },
+                            primaryProgram = primaryProgram,
+                            isPrimaryLinked = isPrimaryLinked,
+                            isStartingInstant = isStartingInstant,
+                            isRecordingOrPaused = isRecordingOrPaused,
+                            onSignInPrimary = { startPairingFlow(primaryProgram) },
+                            onInstantStartPrimary = { triggerInstantStart(primaryProgram, autoBeginCapture = true) },
+                            onStartLoadedToken = { tok -> launchCaptureForToken(tok) },
+                            onPauseResume = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val action = if (state.status == SessionLifecycleStatus.PAUSED) {
+                                    LookoutCaptureService.ACTION_RESUME
+                                } else {
+                                    LookoutCaptureService.ACTION_PAUSE
                                 }
-                            }
-                        },
-                        onCheckUpdates = {
-                            scope.launch {
-                                setBanner("Checking GitHub Releases...")
-                                runCatching { updater.checkForUpdate(BuildConfig.VERSION_NAME) }
-                                    .onSuccess { update ->
-                                        availableUpdate = update
-                                        setBanner(
-                                            if (update != null) "Update available: ${update.versionTag}"
-                                            else "You're on the latest release (v${BuildConfig.VERSION_NAME})"
-                                        )
-                                    }
-                                    .onFailure { setBanner("Update check failed: ${it.message}", isError = true) }
-                            }
-                        },
-                        onInstallUpdate = { update ->
-                            scope.launch {
-                                isUpdating = true
-                                setBanner("Downloading ${update.versionTag}...")
-                                runCatching { updater.downloadAndTriggerInstall(context, update) }
-                                    .onSuccess { setBanner("Android installer opened for ${update.versionTag}") }
-                                    .onFailure { setBanner("Download failed: ${it.message}", isError = true) }
-                                isUpdating = false
-                            }
-                        },
-                        onOpenRepo = { openUrl("https://github.com/partofcosmos-site/lookout-android") }
-                    )
-                }
-            }
+                                LookoutCaptureService.sendCommand(context, action)
+                            },
+                            onStop = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (state.trackedSeconds < 60 && state.screenshotCount < 1) {
+                                    showShortStopDialog = true
+                                } else {
+                                    LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                                }
+                            },
+                            onOpenUrl = ::openUrl,
+                            onOpenPublishSheet = { url -> activeWebSheet = "Publish to Lapse" to url },
+                            onCopyLink = { label, url -> copyToClipboard(label, url) },
+                            onGoConnect = { currentTab = StudioTab.CONNECT }
+                        )
+                    }
 
-            Spacer(modifier = Modifier.height(12.dp))
+                    StudioTab.SESSIONS -> {
+                        ExpressiveLibraryView(
+                            sessions = savedSessions,
+                            activeToken = state.token,
+                            onLoadSession = { s ->
+                                tokenInput = s.token
+                                currentTab = StudioTab.STUDIO
+                                scope.launch {
+                                    runCatching { api.getSession(s.token) }
+                                        .onSuccess { info ->
+                                            LookoutCaptureService.updateFromExternalSession(s.token, info)
+                                            savedSessions = historyStore.upsert(s.token, s.programName, info)
+                                            setBanner("Loaded ${s.programName} (${info.status.raw})")
+                                        }
+                                        .onFailure { setBanner("Refresh failed: ${it.message}", isError = true) }
+                                }
+                            },
+                            onRefreshSession = { s ->
+                                scope.launch {
+                                    runCatching { api.getSession(s.token) }
+                                        .onSuccess { info ->
+                                            savedSessions = historyStore.upsert(s.token, s.programName, info)
+                                            setBanner("Synced ${s.programName}: ${info.trackedSeconds}s")
+                                        }
+                                        .onFailure { setBanner("Refresh failed: ${it.message}", isError = true) }
+                                }
+                            },
+                            onOpenUrl = ::openUrl,
+                            onOpenPublishSheet = { url -> activeWebSheet = "Publish to Lapse" to url },
+                            onCopyLink = { label, url -> copyToClipboard(label, url) },
+                            onStartNew = {
+                                if (isPrimaryLinked) triggerInstantStart(primaryProgram, autoBeginCapture = true)
+                                else startPairingFlow(primaryProgram)
+                            }
+                        )
+                    }
+
+                    StudioTab.CONNECT -> {
+                        ExpressiveConnectView(
+                            programs = programs,
+                            linkedPrograms = linkedPrograms,
+                            tokenInput = tokenInput,
+                            onTokenChange = { tokenInput = it },
+                            availableUpdate = availableUpdate,
+                            isUpdating = isUpdating,
+                            onPairProgram = ::startPairingFlow,
+                            onInstantStartProgram = { p -> triggerInstantStart(p, autoBeginCapture = true) },
+                            onUnlinkProgram = { p ->
+                                scope.launch {
+                                    pairingManager.unlinkProgram(p.name)
+                                    linkedPrograms = pairingManager.getLinkedPrograms()
+                                    setBanner("Unlinked ${p.displayName}")
+                                }
+                            },
+                            onOpenWebProgram = { p -> activeWebSheet = p.displayName to p.newSessionUrl },
+                            onPasteClipboard = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                                if (clip.isNotBlank()) {
+                                    tokenInput = clip
+                                    setBanner("Pasted from clipboard")
+                                } else {
+                                    setBanner("Clipboard is empty", isError = true)
+                                }
+                            },
+                            onVerifyManualToken = {
+                                if (ProgramPairingManager.parsePairCallback(tokenInput) != null) {
+                                    incomingPairCallbackFlow.value = tokenInput.trim()
+                                    tokenInput = ""
+                                    return@ExpressiveConnectView
+                                }
+                                val tok = LookoutApiClient.extractToken(tokenInput)
+                                if (tok == null) {
+                                    setBanner("Paste a valid Lookout session URL, token, or lookout://pair link", isError = true)
+                                } else {
+                                    scope.launch {
+                                        runCatching { api.getSession(tok) }
+                                            .onSuccess { info ->
+                                                LookoutCaptureService.updateFromExternalSession(tok, info)
+                                                savedSessions = historyStore.upsert(tok, "Lookout", info)
+                                                currentTab = StudioTab.STUDIO
+                                                setBanner("Session verified (${info.status.raw} • ${info.trackedSeconds}s)")
+                                            }
+                                            .onFailure { setBanner("Lookup failed: ${it.message}", isError = true) }
+                                    }
+                                }
+                            },
+                            onCheckUpdates = {
+                                scope.launch {
+                                    setBanner("Checking GitHub Releases...")
+                                    runCatching { updater.checkForUpdate(BuildConfig.VERSION_NAME) }
+                                        .onSuccess { update ->
+                                            availableUpdate = update
+                                            setBanner(
+                                                if (update != null) "Update ready: ${update.versionTag}"
+                                                else "Up to date (v${BuildConfig.VERSION_NAME})"
+                                            )
+                                        }
+                                        .onFailure { setBanner("Update check failed: ${it.message}", isError = true) }
+                                }
+                            },
+                            onInstallUpdate = { update ->
+                                scope.launch {
+                                    isUpdating = true
+                                    setBanner("Downloading ${update.versionTag}...")
+                                    runCatching { updater.downloadAndTriggerInstall(context, update) }
+                                        .onSuccess { setBanner("Installer opened for ${update.versionTag}") }
+                                        .onFailure { setBanner("Install failed: ${it.message}", isError = true) }
+                                    isUpdating = false
+                                }
+                            },
+                            onOpenRepo = { openUrl("https://github.com/partofcosmos-site/lookout-android") }
+                        )
+                    }
+                }
+
+                // Clearance for floating Metrolist pill nav bar
+                Spacer(modifier = Modifier.height(96.dp))
+            }
         }
+
+        // Detached Floating Metrolist-Style Pill Navigation Bar
+        FloatingPillNavBar(
+            selected = currentTab,
+            sessionCount = savedSessions.size,
+            isLinked = isPrimaryLinked,
+            onSelect = { tab ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                currentTab = tab
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+        )
     }
 }
 
 @Composable
-private fun StudioTopBar(
+private fun ExpressiveTopBar(
     isActive: Boolean,
     isPaused: Boolean,
     isLinked: Boolean,
     hasUpdate: Boolean,
     onUpdateTap: () -> Unit
 ) {
-    val pulseTransition = rememberInfiniteTransition(label = "rec_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
+    val pulse = rememberInfiniteTransition(label = "rec_pulse")
+    val pulseAlpha by pulse.animateFloat(
         initialValue = 1f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
+        targetValue = 0.2f,
+        animationSpec = infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "rec_alpha"
     )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(LookoutPalette.BgCanvas)
-            .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (isActive) LookoutPalette.Crimson else LookoutPalette.BgSurface)
-                    .border(1.dp, if (isActive) LookoutPalette.Crimson else LookoutPalette.BorderHairline, RoundedCornerShape(9.dp)),
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isActive) LookoutPalette.Crimson else Color(0xFF171722))
+                    .border(1.dp, if (isActive) LookoutPalette.Crimson else Color(0xFF2B2B3C), RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = LookoutIcons.RecordLens,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(LookoutIcons.RecordLens, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
             }
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
-                        text = "LOOKOUT",
+                        text = "Lookout",
                         color = LookoutPalette.InkPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        letterSpacing = 1.4.sp
+                        fontSize = 18.sp,
+                        letterSpacing = (-0.3).sp
                     )
-                    Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
-                        color = LookoutPalette.InkMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFF1A1A26)
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            color = LookoutPalette.InkSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
                 }
                 Text(
-                    text = if (isLinked) "Lapse Connected â€¢ Plug & Play" else "Hack Club Android Studio",
+                    text = if (isLinked) "Lapse Paired • Instant Start" else "Hack Club Timelapse Studio",
                     color = LookoutPalette.InkSecondary,
                     fontSize = 11.sp
                 )
@@ -744,7 +792,7 @@ private fun StudioTopBar(
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = LookoutPalette.AmberDim,
-                    border = BorderStroke(1.dp, LookoutPalette.Amber.copy(alpha = 0.5f)),
+                    border = BorderStroke(1.dp, LookoutPalette.Amber.copy(alpha = 0.55f)),
                     modifier = Modifier.clickable(onClick = onUpdateTap)
                 ) {
                     Text(
@@ -752,17 +800,16 @@ private fun StudioTopBar(
                         color = LookoutPalette.Amber,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                     )
                 }
             }
 
-            val (pillBg, dotColor, pillLabel) = when {
-                isActive -> Triple(LookoutPalette.CrimsonDim, LookoutPalette.Crimson, "REC")
+            val (pillBg, dotColor, label) = when {
+                isActive -> Triple(LookoutPalette.CrimsonDim, LookoutPalette.Crimson, "LIVE")
                 isPaused -> Triple(LookoutPalette.AmberDim, LookoutPalette.Amber, "PAUSED")
                 isLinked -> Triple(LookoutPalette.EmeraldDim, LookoutPalette.Emerald, "LINKED")
-                else -> Triple(LookoutPalette.BgSurface, LookoutPalette.InkMuted, "IDLE")
+                else -> Triple(Color(0xFF161620), LookoutPalette.InkMuted, "READY")
             }
 
             Surface(
@@ -771,7 +818,7 @@ private fun StudioTopBar(
                 border = BorderStroke(1.dp, dotColor.copy(alpha = 0.45f))
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -783,7 +830,7 @@ private fun StudioTopBar(
                             .background(dotColor)
                     )
                     Text(
-                        text = pillLabel,
+                        text = label,
                         color = dotColor,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -796,35 +843,38 @@ private fun StudioTopBar(
 }
 
 @Composable
-private fun StudioBottomNav(
+private fun FloatingPillNavBar(
     selected: StudioTab,
     sessionCount: Int,
     isLinked: Boolean,
-    onSelect: (StudioTab) -> Unit
+    onSelect: (StudioTab) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(LookoutPalette.BgElevated)
-            .navigationBarsPadding()
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = Color(0xEE14141E),
+        border = BorderStroke(1.dp, Color(0xFF2D2D3F)),
+        shadowElevation = 18.dp
     ) {
-        HorizontalDivider(color = LookoutPalette.BorderHairline, thickness = 1.dp)
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             StudioTab.entries.forEach { tab ->
-                val isSelected = tab == selected
-                val tint = if (isSelected) LookoutPalette.InkPrimary else LookoutPalette.InkMuted
-                val pillBg = if (isSelected) LookoutPalette.BgSurfaceHover else Color.Transparent
+                val active = tab == selected
+                val capsuleBg by animateColorAsState(
+                    targetValue = if (active) Color(0xFF282838) else Color.Transparent,
+                    animationSpec = tween(220),
+                    label = "nav_bg"
+                )
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(pillBg)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(capsuleBg)
                         .clickable { onSelect(tab) }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
@@ -832,7 +882,11 @@ private fun StudioBottomNav(
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
-                            tint = if (isSelected && tab == StudioTab.STUDIO) LookoutPalette.Crimson else tint,
+                            tint = when {
+                                active && tab == StudioTab.STUDIO -> LookoutPalette.Crimson
+                                active -> LookoutPalette.InkPrimary
+                                else -> LookoutPalette.InkMuted
+                            },
                             modifier = Modifier.size(18.dp)
                         )
                         if (tab == StudioTab.CONNECT && isLinked) {
@@ -846,10 +900,10 @@ private fun StudioBottomNav(
                         }
                     }
                     Text(
-                        text = if (tab == StudioTab.SESSIONS && sessionCount > 0) "${tab.label} ($sessionCount)" else tab.label,
-                        color = tint,
+                        text = if (tab == StudioTab.SESSIONS && sessionCount > 0) "${tab.label} · $sessionCount" else tab.label,
+                        color = if (active) LookoutPalette.InkPrimary else LookoutPalette.InkSecondary,
                         fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
                     )
                 }
             }
@@ -858,13 +912,11 @@ private fun StudioBottomNav(
 }
 
 @Composable
-private fun StatusBanner(message: String, isError: Boolean, onDismiss: () -> Unit) {
-    val bg = if (isError) LookoutPalette.CrimsonDim else LookoutPalette.BgSurface
-    val border = if (isError) LookoutPalette.Crimson.copy(alpha = 0.5f) else LookoutPalette.BorderHairline
-    val fg = if (isError) Color(0xFFFFB4BE) else LookoutPalette.InkPrimary
-
+private fun ExpressiveToastBanner(message: String, isError: Boolean, onDismiss: () -> Unit) {
+    val bg = if (isError) LookoutPalette.CrimsonDim else Color(0xFF171723)
+    val border = if (isError) LookoutPalette.Crimson.copy(alpha = 0.55f) else Color(0xFF2B2B3C)
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         color = bg,
         border = BorderStroke(1.dp, border),
         modifier = Modifier
@@ -873,18 +925,20 @@ private fun StatusBanner(message: String, isError: Boolean, onDismiss: () -> Uni
     ) {
         Text(
             text = message,
-            color = fg,
+            color = if (isError) Color(0xFFFFBCC6) else LookoutPalette.InkPrimary,
             fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+            modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp)
         )
     }
 }
 
 @Composable
-private fun StudioRecorderView(
-    state: com.partofcosmos.lookout.capture.RecorderUiState,
+private fun ExpressiveStudioView(
+    state: RecorderUiState,
     captureSource: CaptureSourceChoice,
     onSelectSource: (CaptureSourceChoice) -> Unit,
+    inspectedFrameIndex: Int?,
+    onInspectFrame: (Int) -> Unit,
     loadedToken: String?,
     primaryProgram: LookoutProgram,
     isPrimaryLinked: Boolean,
@@ -896,110 +950,169 @@ private fun StudioRecorderView(
     onPauseResume: () -> Unit,
     onStop: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenPublishSheet: (String) -> Unit,
     onCopyLink: (String, String) -> Unit,
     onGoConnect: () -> Unit
 ) {
-    val previewBitmap = remember(state.latestPreviewJpeg) {
-        state.latestPreviewJpeg?.let { bytes ->
+    val activeBytes = remember(state.latestPreviewJpeg, state.recentFrames, inspectedFrameIndex) {
+        if (inspectedFrameIndex != null && inspectedFrameIndex in state.recentFrames.indices) {
+            state.recentFrames[inspectedFrameIndex]
+        } else {
+            state.latestPreviewJpeg
+        }
+    }
+    val previewBitmap = remember(activeBytes) {
+        activeBytes?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
         }
     }
 
-    // 1. Hero Telemetry & Viewfinder Card
+    val ringProgress by animateFloatAsState(
+        targetValue = if (state.status == SessionLifecycleStatus.ACTIVE) {
+            (1f - (state.nextCaptureRemainingSec / 60f)).coerceIn(0f, 1f)
+        } else 0f,
+        animationSpec = tween(500),
+        label = "capture_ring"
+    )
+
+    // 1. Hero Cinema Viewfinder & Telemetry Card (24dp expressive corners)
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = LookoutPalette.BgElevated,
+        shape = RoundedCornerShape(26.dp),
+        color = Color(0xFF101018),
         border = BorderStroke(
             width = 1.dp,
             color = if (state.status == SessionLifecycleStatus.ACTIVE) {
-                LookoutPalette.Crimson.copy(alpha = 0.65f)
+                LookoutPalette.Crimson.copy(alpha = 0.6f)
             } else {
-                LookoutPalette.BorderHairline
+                Color(0xFF242434)
             }
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            // Top telemetry row: Timer + Live Next-Frame Countdown Ring
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${state.status.raw.uppercase()} â€¢ ${if (state.mode == CaptureMode.SCREEN) "SCREEN" else "CAMERA"}",
-                    color = if (state.status == SessionLifecycleStatus.ACTIVE) LookoutPalette.Crimson else LookoutPalette.InkSecondary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp
-                )
-                if (!loadedToken.isNullOrBlank()) {
+                Column {
                     Text(
-                        text = "#${loadedToken.take(8)}",
-                        color = LookoutPalette.InkMuted,
+                        text = buildString {
+                            append(state.status.raw.uppercase())
+                            append(" • ")
+                            append(if (state.mode == CaptureMode.SCREEN) "SCREEN" else "CAMERA")
+                            state.lastUploadLatencyMs?.let { append(" • ${it}ms") }
+                        },
+                        color = if (state.status == SessionLifecycleStatus.ACTIVE) LookoutPalette.Crimson else LookoutPalette.InkSecondary,
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = SessionTimerRatchet.formatDuration(state.displaySeconds),
+                        color = LookoutPalette.InkPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 44.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-1.5).sp
+                    )
+                }
+
+                // Live Next-Capture Countdown Ring (Beats PC Lookout!)
+                Box(
+                    modifier = Modifier.size(56.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawArc(
+                            color = Color(0xFF232333),
+                            startAngle = -90f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round)
+                        )
+                        if (ringProgress > 0f) {
+                            drawArc(
+                                color = LookoutPalette.Crimson,
+                                startAngle = -90f,
+                                sweepAngle = 360f * ringProgress,
+                                useCenter = false,
+                                style = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = if (state.status == SessionLifecycleStatus.ACTIVE) "${state.nextCaptureRemainingSec}s" else "--",
+                            color = LookoutPalette.InkPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "NEXT",
+                            color = LookoutPalette.InkMuted,
+                            fontSize = 8.sp,
+                            letterSpacing = 0.7.sp
+                        )
+                    }
                 }
             }
 
-            // Tabular Monospace Timer
-            Text(
-                text = SessionTimerRatchet.formatDuration(state.displaySeconds),
-                color = LookoutPalette.InkPrimary,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 48.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-1).sp
-            )
-
-            // Dual Metric Strip
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                MetricTile(
-                    label = "CONFIRMED FRAMES",
-                    value = state.screenshotCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-                MetricTile(
-                    label = "SERVER CREDITED",
-                    value = "${state.trackedSeconds}s",
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            // Live 16:9 Viewfinder / Preview Monitor
+            // 16:9 Cinema Monitor
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(LookoutPalette.BgCanvas)
-                    .border(1.dp, LookoutPalette.BorderHairline, RoundedCornerShape(12.dp)),
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF07070B))
+                    .border(1.dp, Color(0xFF222231), RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (previewBitmap != null) {
                     Image(
                         bitmap = previewBitmap,
-                        contentDescription = "Latest captured frame",
+                        contentDescription = "Captured frame monitor",
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
+                    if (inspectedFrameIndex != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0xCC0A0A0E),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .clickable { onInspectFrame(inspectedFrameIndex) }
+                        ) {
+                            Text(
+                                text = "FRAME #${state.screenshotCount - inspectedFrameIndex} • TAP LIVE",
+                                color = LookoutPalette.InkPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 } else {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = captureSource.icon,
-                            contentDescription = null,
-                            tint = LookoutPalette.InkMuted,
-                            modifier = Modifier.size(28.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF151520)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(captureSource.icon, contentDescription = null, tint = LookoutPalette.InkSecondary, modifier = Modifier.size(22.dp))
+                        }
                         Text(
-                            text = if (isRecordingOrPaused) "Awaiting next frame upload..." else "Live capture monitor ready",
+                            text = if (isRecordingOrPaused) "Capturing next frame..." else "Ready for ${captureSource.label.lowercase()} timelapse",
                             color = LookoutPalette.InkMuted,
                             fontSize = 12.sp
                         )
@@ -1007,43 +1120,82 @@ private fun StudioRecorderView(
                 }
             }
 
-            state.lastError?.let { err ->
-                Text(
-                    text = err,
-                    color = Color(0xFFFF9AA8),
-                    fontSize = 12.sp
+            // Live Filmstrip Scrubber (last 12 frames — tap any thumbnail to inspect!)
+            if (state.recentFrames.size > 1) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(state.recentFrames) { index, bytes ->
+                        val thumb = remember(bytes) {
+                            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                        }
+                        val selectedThumb = inspectedFrameIndex == index
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = "Frame thumbnail",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(72.dp)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(
+                                        width = if (selectedThumb) 2.dp else 1.dp,
+                                        color = if (selectedThumb) LookoutPalette.Crimson else Color(0xFF292938),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { onInspectFrame(index) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Compact Bento Telemetry Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                BentoStatPill(label = "FRAMES", value = state.screenshotCount.toString(), modifier = Modifier.weight(1f))
+                BentoStatPill(label = "CREDITED", value = "${state.trackedSeconds}s", modifier = Modifier.weight(1f))
+                BentoStatPill(
+                    label = "SESSION",
+                    value = loadedToken?.take(6)?.uppercase() ?: "NONE",
+                    modifier = Modifier.weight(1f)
                 )
+            }
+
+            state.lastError?.let { err ->
+                Text(text = err, color = Color(0xFFFF98A6), fontSize = 12.sp)
             }
         }
     }
 
-    // 2. Capture Source Segmented Selector (only editable when idle)
+    // 2. Expressive Pill Source Switcher
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = LookoutPalette.BgElevated,
-        border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
+        shape = RoundedCornerShape(999.dp),
+        color = Color(0xFF12121B),
+        border = BorderStroke(1.dp, Color(0xFF242434)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(5.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             CaptureSourceChoice.entries.forEach { option ->
                 val selected = captureSource == option
+                val bg by animateColorAsState(
+                    targetValue = if (selected) Color(0xFF252536) else Color.Transparent,
+                    animationSpec = tween(200),
+                    label = "src_bg"
+                )
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) LookoutPalette.BgSurfaceHover else Color.Transparent)
-                        .border(
-                            width = if (selected) 1.dp else 0.dp,
-                            color = if (selected) LookoutPalette.BorderStrong else Color.Transparent,
-                            shape = RoundedCornerShape(10.dp)
-                        )
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(bg)
                         .clickable(enabled = !isRecordingOrPaused) { onSelectSource(option) }
-                        .padding(vertical = 10.dp, horizontal = 6.dp),
+                        .padding(vertical = 11.dp, horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
@@ -1067,17 +1219,17 @@ private fun StudioRecorderView(
         }
     }
 
-    // 3. Primary Plug-and-Play Controls
+    // 3. Expressive Primary Transport Controls
     if (isRecordingOrPaused) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             OutlinedButton(
                 onClick = onPauseResume,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                contentPadding = PaddingValues(vertical = 15.dp),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, Color(0xFF35354A)),
+                contentPadding = PaddingValues(vertical = 17.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
@@ -1096,19 +1248,14 @@ private fun StudioRecorderView(
 
             Button(
                 onClick = onStop,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                contentPadding = PaddingValues(vertical = 15.dp),
+                contentPadding = PaddingValues(vertical = 17.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                Icon(
-                    imageVector = LookoutIcons.StopSquare,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
+                Icon(LookoutIcons.StopSquare, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Stop & Compile", fontWeight = FontWeight.SemiBold)
+                Text("Stop & Compile", fontWeight = FontWeight.Bold)
             }
         }
     } else {
@@ -1119,13 +1266,13 @@ private fun StudioRecorderView(
             ) {
                 Button(
                     onClick = { onStartLoadedToken(loadedToken) },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                    contentPadding = PaddingValues(vertical = 16.dp),
+                    contentPadding = PaddingValues(vertical = 18.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(LookoutIcons.RecordLens, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(LookoutIcons.RecordLens, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(9.dp))
                     Text("Start ${captureSource.label} Timelapse", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
 
@@ -1133,115 +1280,106 @@ private fun StudioRecorderView(
                     OutlinedButton(
                         enabled = !isStartingInstant,
                         onClick = onInstantStartPrimary,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
-                        contentPadding = PaddingValues(vertical = 13.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF282839)),
+                        contentPadding = PaddingValues(vertical = 14.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(LookoutIcons.Bolt, contentDescription = null, tint = LookoutPalette.Amber, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(7.dp))
-                        Text("New ${primaryProgram.displayName} Session", color = LookoutPalette.InkPrimary)
+                        Text("Start Fresh ${primaryProgram.displayName} Session", color = LookoutPalette.InkPrimary)
                     }
                 }
             } else if (isPrimaryLinked) {
                 Button(
                     enabled = !isStartingInstant,
                     onClick = onInstantStartPrimary,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                    contentPadding = PaddingValues(vertical = 16.dp),
+                    contentPadding = PaddingValues(vertical = 18.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (isStartingInstant) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("Creating ${primaryProgram.displayName} Session...", fontWeight = FontWeight.Bold)
+                        Text("Starting ${primaryProgram.displayName}...", fontWeight = FontWeight.Bold)
                     } else {
-                        Icon(LookoutIcons.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(LookoutIcons.Bolt, contentDescription = null, modifier = Modifier.size(19.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Instant Start â€¢ ${primaryProgram.displayName} (${captureSource.label})",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
-                        )
+                        Text("Instant Start • ${primaryProgram.displayName}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                 }
             } else {
-                // First-run Plug-and-Play Sign-in CTA
                 Button(
                     onClick = onSignInPrimary,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                    contentPadding = PaddingValues(vertical = 16.dp),
+                    contentPadding = PaddingValues(vertical = 18.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(LookoutIcons.PlugConnect, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Sign in with ${primaryProgram.displayName}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Icon(LookoutIcons.PlugConnect, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(9.dp))
+                    Text("Sign in with ${primaryProgram.displayName}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 }
 
                 OutlinedButton(
                     onClick = onGoConnect,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
-                    contentPadding = PaddingValues(vertical = 13.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, Color(0xFF262636)),
+                    contentPadding = PaddingValues(vertical = 14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Or paste a session URL / token", color = LookoutPalette.InkSecondary)
+                    Text("Paste session URL or pairing link", color = LookoutPalette.InkSecondary, fontSize = 13.sp)
                 }
             }
         }
     }
 
-    // 4. Compiled Timelapse / Share Result Card (solves Hack Club Lookout #273!)
+    // 4. Compiled Timelapse + In-App Publish Panel Card
     if (state.compiledVideoUrl != null || state.redirectUrl != null) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(22.dp),
             color = LookoutPalette.EmeraldDim,
             border = BorderStroke(1.dp, LookoutPalette.Emerald.copy(alpha = 0.45f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(LookoutIcons.CheckCircle, contentDescription = null, tint = LookoutPalette.Emerald, modifier = Modifier.size(18.dp))
-                    Text("Timelapse Ready", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Icon(LookoutIcons.CheckCircle, contentDescription = null, tint = LookoutPalette.Emerald, modifier = Modifier.size(19.dp))
+                    Text("Timelapse Ready to Publish", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     state.compiledVideoUrl?.let { videoUrl ->
                         Button(
                             onClick = { onOpenUrl(videoUrl) },
                             colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Emerald),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(LookoutIcons.ExternalLink, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(LookoutIcons.Play, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text("Watch", color = Color.Black, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { onCopyLink("Timelapse link", state.redirectUrl ?: videoUrl) },
+                            onClick = { onCopyLink("Lapse link", state.redirectUrl ?: videoUrl) },
                             border = BorderStroke(1.dp, LookoutPalette.Emerald.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(LookoutIcons.Copy, contentDescription = null, tint = LookoutPalette.InkPrimary, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(LookoutIcons.Copy, contentDescription = null, tint = LookoutPalette.InkPrimary, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text("Copy Link", color = LookoutPalette.InkPrimary)
                         }
                     }
                 }
                 state.redirectUrl?.let { redirect ->
-                    OutlinedButton(
-                        onClick = { onOpenUrl(redirect) },
-                        border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                        shape = RoundedCornerShape(10.dp),
+                    Button(
+                        onClick = { onOpenPublishSheet(redirect) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2E22)),
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Open Program Submission", color = LookoutPalette.InkPrimary)
+                        Text("Publish to Lapse (In-App)", color = LookoutPalette.Emerald, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1250,69 +1388,75 @@ private fun StudioRecorderView(
 }
 
 @Composable
-private fun MetricTile(label: String, value: String, modifier: Modifier = Modifier) {
+private fun BentoStatPill(label: String, value: String, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(LookoutPalette.BgSurface)
-            .border(1.dp, LookoutPalette.BorderHairline, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF171722))
+            .border(1.dp, Color(0xFF252535), RoundedCornerShape(16.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Text(
-            text = label,
-            color = LookoutPalette.InkMuted,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.8.sp
-        )
+        Text(text = label, color = LookoutPalette.InkMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = value,
             color = LookoutPalette.InkPrimary,
             fontFamily = FontFamily.Monospace,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
         )
     }
 }
 
 @Composable
-private fun SessionsGalleryView(
+private fun ExpressiveLibraryView(
     sessions: List<SavedSession>,
-    activeToken: String?,
+    activeToken: String,
     onLoadSession: (SavedSession) -> Unit,
     onRefreshSession: (SavedSession) -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenPublishSheet: (String) -> Unit,
     onCopyLink: (String, String) -> Unit,
     onStartNew: () -> Unit
 ) {
+    val totalSeconds = remember(sessions) { sessions.sumOf { it.trackedSeconds } }
+    val totalFrames = remember(sessions) { sessions.sumOf { it.screenshotCount } }
+
+    // Metrolist-style Stats Hero Row
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        BentoStatPill(label = "TRACKED", value = SessionTimerRatchet.formatDuration(totalSeconds), modifier = Modifier.weight(1.2f))
+        BentoStatPill(label = "SESSIONS", value = sessions.size.toString(), modifier = Modifier.weight(0.8f))
+        BentoStatPill(label = "FRAMES", value = totalFrames.toString(), modifier = Modifier.weight(0.8f))
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("Recent Sessions", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+        Text("Timelapse Library", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         TextButton(onClick = onStartNew) {
-            Text("+ New Session", color = LookoutPalette.Crimson, fontWeight = FontWeight.SemiBold)
+            Text("+ New", color = LookoutPalette.Crimson, fontWeight = FontWeight.Bold)
         }
     }
 
     if (sessions.isEmpty()) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = LookoutPalette.BgElevated,
-            border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xFF101018),
+            border = BorderStroke(1.dp, Color(0xFF242434)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(28.dp),
+                modifier = Modifier.padding(30.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(LookoutIcons.Filmstrip, contentDescription = null, tint = LookoutPalette.InkMuted, modifier = Modifier.size(30.dp))
-                Text("No sessions yet", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold)
+                Icon(LookoutIcons.Filmstrip, contentDescription = null, tint = LookoutPalette.InkMuted, modifier = Modifier.size(32.dp))
+                Text("No timelapses yet", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Connect Lapse or paste a Lookout session link to start tracking timelapses.",
+                    "Sign in with Lapse on Studio or Connect to start recording in 1 tap.",
                     color = LookoutPalette.InkSecondary,
                     fontSize = 12.sp
                 )
@@ -1324,15 +1468,15 @@ private fun SessionsGalleryView(
     sessions.forEach { session ->
         val isCurrent = session.token == activeToken
         Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = LookoutPalette.BgElevated,
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF101018),
             border = BorderStroke(
                 1.dp,
-                if (isCurrent) LookoutPalette.Crimson.copy(alpha = 0.6f) else LookoutPalette.BorderHairline
+                if (isCurrent) LookoutPalette.Crimson.copy(alpha = 0.6f) else Color(0xFF242434)
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1340,13 +1484,13 @@ private fun SessionsGalleryView(
                 ) {
                     Column {
                         Text(
-                            text = "${session.programName} â€¢ #${session.token.take(8)}",
+                            text = "${session.programName} • #${session.token.take(8)}",
                             color = LookoutPalette.InkPrimary,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp
                         )
                         Text(
-                            text = "${SessionTimerRatchet.formatDuration(session.trackedSeconds)} tracked â€¢ ${session.screenshotCount} captures",
+                            text = "${SessionTimerRatchet.formatDuration(session.trackedSeconds)} • ${session.screenshotCount} frames",
                             color = LookoutPalette.InkSecondary,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
@@ -1362,8 +1506,7 @@ private fun SessionsGalleryView(
                                 else -> LookoutPalette.InkSecondary
                             },
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
+                            fontWeight = FontWeight.Bold
                         )
                         IconButton(onClick = { onRefreshSession(session) }) {
                             Icon(LookoutIcons.Refresh, contentDescription = "Refresh", tint = LookoutPalette.InkSecondary, modifier = Modifier.size(16.dp))
@@ -1374,34 +1517,39 @@ private fun SessionsGalleryView(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = { onLoadSession(session) },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF333348)),
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Load", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
-                    }
+                    ) { Text("Load", color = LookoutPalette.InkPrimary, fontSize = 12.sp) }
+
                     val shareLink = session.redirectUrl ?: session.videoUrl
                     if (shareLink != null) {
                         OutlinedButton(
                             onClick = { onCopyLink("Lapse link", shareLink) },
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, Color(0xFF28283A)),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(LookoutIcons.Copy, contentDescription = null, tint = LookoutPalette.InkPrimary, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(LookoutIcons.Copy, contentDescription = null, tint = LookoutPalette.InkPrimary, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text("Copy", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
                         }
                     }
-                    session.videoUrl?.let { vUrl ->
+
+                    if (session.redirectUrl != null) {
                         Button(
-                            onClick = { onOpenUrl(vUrl) },
-                            colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.BgSurfaceHover),
-                            shape = RoundedCornerShape(10.dp),
+                            onClick = { onOpenPublishSheet(session.redirectUrl) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232334)),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Watch", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
-                        }
+                        ) { Text("Publish", color = LookoutPalette.InkPrimary, fontSize = 12.sp) }
+                    } else if (session.videoUrl != null) {
+                        Button(
+                            onClick = { onOpenUrl(session.videoUrl) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF232334)),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Watch", color = LookoutPalette.InkPrimary, fontSize = 12.sp) }
                     }
                 }
             }
@@ -1410,7 +1558,7 @@ private fun SessionsGalleryView(
 }
 
 @Composable
-private fun ConnectAccountsView(
+private fun ExpressiveConnectView(
     programs: List<LookoutProgram>,
     linkedPrograms: List<LinkedProgram>,
     tokenInput: String,
@@ -1427,9 +1575,9 @@ private fun ConnectAccountsView(
     onInstallUpdate: (ReleaseUpdate) -> Unit,
     onOpenRepo: () -> Unit
 ) {
-    Text("Connected Programs", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+    Text("Connected Accounts", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
     Text(
-        "Link your Hack Club Lapse account once via PKCE pairing for 1-tap instant timelapsesâ€”no token pasting required.",
+        "Built-in PKCE login intercepts lookout://pair inside the app so Android browsers never block your sign-in.",
         color = LookoutPalette.InkSecondary,
         fontSize = 12.sp
     )
@@ -1437,15 +1585,15 @@ private fun ConnectAccountsView(
     programs.forEach { prog ->
         val linked = linkedPrograms.any { it.program == prog.name }
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = LookoutPalette.BgElevated,
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xFF101018),
             border = BorderStroke(
                 1.dp,
-                if (linked) LookoutPalette.Emerald.copy(alpha = 0.45f) else LookoutPalette.BorderHairline
+                if (linked) LookoutPalette.Emerald.copy(alpha = 0.45f) else Color(0xFF242434)
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1454,13 +1602,13 @@ private fun ConnectAccountsView(
                     Column {
                         Text(prog.displayName, color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         Text(
-                            text = if (linked) "Paired â€¢ 1-Tap Instant Start active" else "Supports PKCE instant device login",
+                            text = if (linked) "Paired • 1-Tap Instant Start active" else "In-App PKCE login supported",
                             color = if (linked) LookoutPalette.Emerald else LookoutPalette.InkSecondary,
                             fontSize = 12.sp
                         )
                     }
                     if (linked) {
-                        Icon(LookoutIcons.CheckCircle, contentDescription = null, tint = LookoutPalette.Emerald, modifier = Modifier.size(20.dp))
+                        Icon(LookoutIcons.CheckCircle, contentDescription = null, tint = LookoutPalette.Emerald, modifier = Modifier.size(21.dp))
                     }
                 }
 
@@ -1469,62 +1617,59 @@ private fun ConnectAccountsView(
                         Button(
                             onClick = { onInstantStartProgram(prog) },
                             colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(LookoutIcons.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Instant Start", fontWeight = FontWeight.SemiBold)
+                            Text("Instant Start", fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
                             onClick = { onUnlinkProgram(prog) },
-                            border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Unlink", color = LookoutPalette.InkSecondary)
-                        }
+                            border = BorderStroke(1.dp, Color(0xFF333348)),
+                            shape = RoundedCornerShape(999.dp)
+                        ) { Text("Unlink", color = LookoutPalette.InkSecondary) }
                     } else if (prog.isLinkable) {
                         Button(
                             onClick = { onPairProgram(prog) },
                             colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(LookoutIcons.PlugConnect, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Sign in & Link ${prog.displayName}", fontWeight = FontWeight.SemiBold)
+                            Text("Sign in & Link ${prog.displayName}", fontWeight = FontWeight.Bold)
                         }
                     } else {
                         OutlinedButton(
                             onClick = { onOpenWebProgram(prog) },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Open ${prog.displayName}", color = LookoutPalette.InkPrimary)
-                        }
+                        ) { Text("Open ${prog.displayName}", color = LookoutPalette.InkPrimary) }
                     }
                 }
             }
         }
     }
 
-    // Manual Session Fallback
+    // Manual Session or Pairing Fallback
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = LookoutPalette.BgElevated,
-        border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFF101018),
+        border = BorderStroke(1.dp, Color(0xFF242434)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Manual Session URL or Token", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Manual Session or Pairing Link", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             OutlinedTextField(
                 value = tokenInput,
                 onValueChange = onTokenChange,
-                placeholder = { Text("https://lookout.hackclub.com/session?token=...", color = LookoutPalette.InkMuted, fontSize = 12.sp) },
+                placeholder = { Text("lookout://pair?... or session URL", color = LookoutPalette.InkMuted, fontSize = 12.sp) },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = LookoutPalette.Crimson,
-                    unfocusedBorderColor = LookoutPalette.BorderHairline,
+                    unfocusedBorderColor = Color(0xFF28283A),
                     focusedTextColor = LookoutPalette.InkPrimary,
                     unfocusedTextColor = LookoutPalette.InkPrimary
                 ),
@@ -1533,44 +1678,38 @@ private fun ConnectAccountsView(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = onPasteClipboard,
-                    border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Color(0xFF333348)),
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text("Paste", color = LookoutPalette.InkPrimary)
-                }
+                ) { Text("Paste", color = LookoutPalette.InkPrimary) }
                 Button(
                     onClick = onVerifyManualToken,
-                    colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.BgSurfaceHover),
-                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF242436)),
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.weight(1f)
-                ) {
-                    Text("Load Session", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold)
-                }
+                ) { Text("Load / Link", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold) }
             }
         }
     }
 
-    // FOSS Auto-Updater & Repo Card
+    // FOSS Updates & Quick Settings Tip
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = LookoutPalette.BgElevated,
-        border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFF101018),
+        border = BorderStroke(1.dp, Color(0xFF242434)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("Lookout Android v${BuildConfig.VERSION_NAME}", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("100% FOSS â€¢ GitHub Releases Auto-Updater", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
+                    Text("Lookout Android v${BuildConfig.VERSION_NAME}", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text("100% FOSS • Quick Settings Tile • Auto-Updater", color = LookoutPalette.InkSecondary, fontSize = 11.sp)
                 }
-                TextButton(onClick = onOpenRepo) {
-                    Text("GitHub", color = LookoutPalette.Sky, fontSize = 12.sp)
-                }
+                TextButton(onClick = onOpenRepo) { Text("GitHub", color = LookoutPalette.Sky, fontSize = 12.sp) }
             }
 
             if (availableUpdate != null) {
@@ -1578,7 +1717,7 @@ private fun ConnectAccountsView(
                     enabled = !isUpdating,
                     onClick = { onInstallUpdate(availableUpdate) },
                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Amber),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -1590,12 +1729,10 @@ private fun ConnectAccountsView(
             } else {
                 OutlinedButton(
                     onClick = onCheckUpdates,
-                    border = BorderStroke(1.dp, LookoutPalette.BorderHairline),
-                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Color(0xFF28283A)),
+                    shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Check for Updates", color = LookoutPalette.InkPrimary)
-                }
+                ) { Text("Check GitHub Releases", color = LookoutPalette.InkPrimary) }
             }
         }
     }

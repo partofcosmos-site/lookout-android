@@ -67,8 +67,11 @@ data class RecorderUiState(
     val screenshotCount: Int = 0,
     val lastCaptureIso: String? = null,
     val nextExpectedAtIso: String? = null,
+    val nextCaptureRemainingSec: Int = 0,
+    val lastUploadLatencyMs: Long? = null,
     val lastError: String? = null,
     val latestPreviewJpeg: ByteArray? = null,
+    val recentFrames: List<ByteArray> = emptyList(),
     val compiledVideoUrl: String? = null,
     val redirectUrl: String? = null
 )
@@ -194,7 +197,7 @@ class LookoutCaptureService : Service() {
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LookoutAndroid:TimelapseCapture").apply {
             setReferenceCounted(false)
-            acquire(8 * 60 * 60 * 1000L) // 8h safety cap
+            acquire(8 * 60 * 60 * 1000L)
         }
     }
 
@@ -220,7 +223,6 @@ class LookoutCaptureService : Service() {
         }
         mediaProjection = projection
 
-        // Required on Android 14+ (API 34+) BEFORE createVirtualDisplay()
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
                 scope.launch {
@@ -310,7 +312,11 @@ class LookoutCaptureService : Service() {
         tickerJob = scope.launch {
             while (isActive) {
                 val secs = ratchet.getDisplaySeconds()
-                _state.update { it.copy(displaySeconds = secs) }
+                val nextIso = _state.value.nextExpectedAtIso
+                val remaining = if (nextIso != null && _state.value.status == SessionLifecycleStatus.ACTIVE) {
+                    (LookoutApiClient.computeDelayMs(nextIso) / 1000L).toInt().coerceIn(0, 60)
+                } else 0
+                _state.update { it.copy(displaySeconds = secs, nextCaptureRemainingSec = remaining) }
                 delay(1_000L)
             }
         }
@@ -323,19 +329,24 @@ class LookoutCaptureService : Service() {
                 try {
                     val frame = grabActiveFrame()
                     if (frame != null) {
+                        val t0 = System.currentTimeMillis()
                         val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
+                        val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                         ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                         val newCount = _state.value.screenshotCount + 1
                         val displaySecs = ratchet.getDisplaySeconds()
-                        _state.update {
-                            it.copy(
+                        _state.update { cur ->
+                            val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                            cur.copy(
                                 status = SessionLifecycleStatus.ACTIVE,
                                 trackedSeconds = confirm.trackedSeconds,
                                 displaySeconds = displaySecs,
                                 screenshotCount = newCount,
                                 lastCaptureIso = frame.capturedAtIso,
                                 nextExpectedAtIso = confirm.nextExpectedAt,
+                                lastUploadLatencyMs = latencyMs,
                                 latestPreviewJpeg = frame.jpegBytes,
+                                recentFrames = updatedStrip,
                                 lastError = null
                             )
                         }
@@ -355,6 +366,7 @@ class LookoutCaptureService : Service() {
                     _state.update {
                         it.copy(
                             status = SessionLifecycleStatus.PAUSED,
+                            nextCaptureRemainingSec = 0,
                             lastError = e.message
                         )
                     }
@@ -410,10 +422,6 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    /**
-     * Opens Camera2 on-demand for a single JPEG frame and closes it immediately after capture
-     * so battery drain and thermals stay minimal during multi-hour desk/hardware timelapses.
-     */
     @SuppressLint("MissingPermission")
     private suspend fun grabCamera2Frame(): CapturedFrame? {
         val camId = activeCameraId ?: return null
@@ -532,7 +540,8 @@ class LookoutCaptureService : Service() {
                 it.copy(
                     status = SessionLifecycleStatus.PAUSED,
                     trackedSeconds = info.trackedSeconds,
-                    displaySeconds = secs
+                    displaySeconds = secs,
+                    nextCaptureRemainingSec = 0
                 )
             }
             updateNotification("Paused • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
@@ -581,6 +590,7 @@ class LookoutCaptureService : Service() {
                     status = stopInfo.status,
                     trackedSeconds = stopInfo.trackedSeconds,
                     displaySeconds = ratchet.getDisplaySeconds(),
+                    nextCaptureRemainingSec = 0,
                     compiledVideoUrl = stopInfo.videoUrl,
                     redirectUrl = stopInfo.redirectUrl
                 )
@@ -588,7 +598,6 @@ class LookoutCaptureService : Service() {
             teardownCaptureResources()
             updateNotification("Compiling timelapse...", isPaused = true)
 
-            // Poll /status up to 60s so user receives compiled videoUrl & redirectUrl directly
             var latest = stopInfo
             repeat(20) {
                 if (latest.status == SessionLifecycleStatus.COMPLETE || latest.status == SessionLifecycleStatus.FAILED) {
@@ -646,6 +655,7 @@ class LookoutCaptureService : Service() {
     companion object {
         private const val CHANNEL_ID = "lookout_capture_channel"
         private const val NOTIFICATION_ID = 4042
+        private const val MAX_FILMSTRIP_FRAMES = 12
 
         const val ACTION_START_SCREEN = "com.partofcosmos.lookout.START_SCREEN"
         const val ACTION_START_CAMERA = "com.partofcosmos.lookout.START_CAMERA"

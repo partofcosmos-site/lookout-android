@@ -1,0 +1,3 @@
+- Metrolist / Material 3 Expressive OLED UI: pure black canvas with dynamic ambient status glow, floating pill navigation bar, 26dp expressive hero cinema card, and haptic feedback
+- Pro telemetry features beyond PC Lookout: live Next-Capture countdown ring, real R2 upload latency readout (ms), horizontal 12-frame Live Filmstrip Scrubber (tap any frame to inspect), and Library stats hero
+- Native Android Quick Settings Tile (LookoutTileService) for 1-tap Pause/Resume from anywhere + In-App Publish to Lapse sheet
