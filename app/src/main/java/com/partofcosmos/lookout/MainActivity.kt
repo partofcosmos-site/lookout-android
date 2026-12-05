@@ -1,4 +1,4 @@
-package com.partofcosmos.lookout
+﻿package com.partofcosmos.lookout
 
 import android.Manifest
 import android.app.Activity
@@ -262,9 +262,9 @@ private fun LookoutRootApp(
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val sub = buildString {
                 if (frames > 0) append("$frames frames")
-                if (fps > 0) append(" • ${fps}fps")
-                if (durationSec > 0f) append(" • %.1fs".format(durationSec))
-                append(" • LOOPING")
+                if (fps > 0) append(" â€¢ ${fps}fps")
+                if (durationSec > 0f) append(" â€¢ %.1fs".format(durationSec))
+                append(" â€¢ LOOPING")
             }
             videoPlayer = VideoPlayerRequest(
                 title = title,
@@ -274,8 +274,8 @@ private fun LookoutRootApp(
             )
         } else {
             val sub = buildString {
-                if (frames > 0) append("$frames frames • ")
-                append("CLOUD MP4 • LOOPING")
+                if (frames > 0) append("$frames frames â€¢ ")
+                append("CLOUD MP4 â€¢ LOOPING")
             }
             videoPlayer = VideoPlayerRequest(
                 title = title,
@@ -327,7 +327,7 @@ private fun LookoutRootApp(
             ContextCompat.startForegroundService(context, intent)
             val scopeLabel = if (screenScope == ScreenCaptureScope.FULL_SCREEN) "Full Screen" else "Single App"
             val modeLabel = if (LookoutApiClient.isLocalToken(token)) "Local (${localIntervalSec}s)" else activeProgramName
-            showToast("$scopeLabel live • $modeLabel")
+            showToast("$scopeLabel live â€¢ $modeLabel")
             if (!launchPkg.isNullOrBlank()) {
                 scope.launch {
                     delay(350L)
@@ -472,7 +472,7 @@ private fun LookoutRootApp(
             res.onSuccess { linked ->
                 linkedPrograms = pairingManager.getLinkedPrograms()
                 webSheet = null
-                showToast("Paired ${linked.displayName} — Instant Start ready")
+                showToast("Paired ${linked.displayName} â€” Instant Start ready")
             }.onFailure { err ->
                 showToast("Pairing failed: ${err.message}")
             }
@@ -779,6 +779,22 @@ private fun LookoutRootApp(
             }
         }
 
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(116.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color(0xCC06090B),
+                            Color(0xF506090B)
+                        )
+                    )
+                )
+        )
+
         YumaFloatingNavDock(
             activeTab = activeTab,
             hasLinked = linkedPrograms.isNotEmpty(),
@@ -899,9 +915,9 @@ private fun YumaTopHeader(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = when {
-                    isLocalMode -> "Lookout • Local Studio • $orientationLabel"
-                    linkedCount > 0 -> "Lookout • Paired ($linkedCount) • Auto-Rotate"
-                    else -> "Lookout • Full-Screen Timelapse Studio"
+                    isLocalMode -> "Lookout â€¢ Local Studio â€¢ $orientationLabel"
+                    linkedCount > 0 -> "Lookout â€¢ Paired ($linkedCount) â€¢ Auto-Rotate"
+                    else -> "Lookout â€¢ Full-Screen Timelapse Studio"
                 },
                 color = LookoutPalette.InkSecondary,
                 fontSize = 12.sp,
@@ -1024,9 +1040,9 @@ private fun StudioTab(
                         Column {
                             val telemetryLine = buildString {
                                 append(recorder.status.raw.uppercase())
-                                append(" • ")
+                                append(" â€¢ ")
                                 append(if (recorder.isLocalMode) "LOCAL ${recorder.localIntervalSec}s" else recorder.mode.name)
-                                recorder.lastUploadLatencyMs?.let { append(" • ${it}ms") }
+                                recorder.lastUploadLatencyMs?.let { append(" â€¢ ${it}ms") }
                             }
                             Text(
                                 text = telemetryLine,
@@ -1114,7 +1130,7 @@ private fun StudioTab(
                                     color = Color(0xB306090B)
                                 ) {
                                     Text(
-                                        text = "${recorder.latestFrameWidth}×${recorder.latestFrameHeight} • ${recorder.orientationLabel}",
+                                        text = "${recorder.latestFrameWidth}Ã—${recorder.latestFrameHeight} â€¢ ${recorder.orientationLabel}",
                                         color = LookoutPalette.Cyan,
                                         fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace,
@@ -1216,7 +1232,7 @@ private fun StudioTab(
                         )
                         StatTile(
                             label = "SESSION",
-                            value = if (recorder.token.isBlank()) "—" else recorder.token.takeLast(6).uppercase(),
+                            value = if (recorder.token.isBlank()) "â€”" else recorder.token.takeLast(6).uppercase(),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -1441,7 +1457,7 @@ private fun StudioTab(
                             modifier = Modifier.size(17.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("Record Locally (${localIntervalSec}s • On-Device MP4)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("Record Locally (${localIntervalSec}s â€¢ On-Device MP4)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                 }
             }
@@ -1479,7 +1495,7 @@ private fun StudioTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "All Apps →",
+                            text = "All Apps â†’",
                             color = LookoutPalette.Cyan,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1566,7 +1582,7 @@ private fun CompilationStatusCard(
                     Column {
                         Text(
                             text = when {
-                                recorder.isLocalMode && playableMp4 != null -> "MP4 Ready (${recorder.screenshotCount} frames • %.1fs)".format(recorder.encodedDurationSec)
+                                recorder.isLocalMode && playableMp4 != null -> "MP4 Ready (${recorder.screenshotCount} frames â€¢ %.1fs)".format(recorder.encodedDurationSec)
                                 recorder.isLocalMode -> "Local Session Saved (${recorder.screenshotCount} frames)"
                                 isComplete -> "Timelapse Compiled & Ready"
                                 recorder.status == SessionLifecycleStatus.FAILED -> "Cloud Compilation Failed"
@@ -1884,7 +1900,7 @@ private fun AllAppsWorkspaceTab(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${app.category} • ${app.packageName}",
+                                    text = "${app.category} â€¢ ${app.packageName}",
                                     color = LookoutPalette.InkMuted,
                                     fontSize = 11.sp,
                                     maxLines = 1,
@@ -2006,13 +2022,13 @@ private fun LibraryTab(
                         ) {
                             Column {
                                 Text(
-                                    text = "${s.programName} • #${s.token.takeLast(6).uppercase()}",
+                                    text = "${s.programName} â€¢ #${s.token.takeLast(6).uppercase()}",
                                     color = LookoutPalette.InkPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "${s.screenshotCount} frames • ${SessionTimerRatchet.formatDuration(s.trackedSeconds)} • ${s.status.raw.uppercase()}",
+                                    text = "${s.screenshotCount} frames â€¢ ${SessionTimerRatchet.formatDuration(s.trackedSeconds)} â€¢ ${s.status.raw.uppercase()}",
                                     color = LookoutPalette.InkSecondary,
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace
@@ -2164,7 +2180,7 @@ private fun ConnectTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(prog.displayName, color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Text(
-                            text = if (linked) "Paired • 1-Tap Instant Start Active"
+                            text = if (linked) "Paired â€¢ 1-Tap Instant Start Active"
                             else if (prog.isLinkable) "Supports Instant PKCE Pairing"
                             else "Web Session Launch",
                             color = if (linked) LookoutPalette.Mint else LookoutPalette.InkSecondary,

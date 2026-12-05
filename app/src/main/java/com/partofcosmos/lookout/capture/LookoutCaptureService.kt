@@ -1,4 +1,4 @@
-package com.partofcosmos.lookout.capture
+﻿package com.partofcosmos.lookout.capture
 
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.PixelFormat
@@ -31,6 +33,8 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.view.Surface
+import android.view.WindowManager
 import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -149,7 +153,7 @@ class LookoutCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (data == null) return START_NOT_STICKY
-                startForegroundCompat("Recording full screen • 00:00", isCamera = false, isPaused = false)
+                startForegroundCompat("Recording full screen â€¢ 00:00", isCamera = false, isPaused = false)
                 startScreenSession(token, resultCode, data, intervalSec)
             }
             ACTION_START_CAMERA -> {
@@ -157,7 +161,7 @@ class LookoutCaptureService : Service() {
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
                 localCadenceMs = intervalSec * 1000L
-                startForegroundCompat("Recording camera • 00:00", isCamera = true, isPaused = false)
+                startForegroundCompat("Recording camera â€¢ 00:00", isCamera = true, isPaused = false)
                 startCameraSession(token, useFront, intervalSec)
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
@@ -510,7 +514,7 @@ class LookoutCaptureService : Service() {
                                 )
                             }
                             updateNotification(
-                                "Local Studio • ${SessionTimerRatchet.formatDuration(displaySecs)} • $newCount frames",
+                                "Local Studio â€¢ ${SessionTimerRatchet.formatDuration(displaySecs)} â€¢ $newCount frames",
                                 isPaused = false
                             )
                             delay(localCadenceMs)
@@ -539,7 +543,7 @@ class LookoutCaptureService : Service() {
                             }
                             val modeTag = if (activeMode == CaptureMode.CAMERA) "Camera" else "Screen"
                             updateNotification(
-                                "$modeTag • ${SessionTimerRatchet.formatDuration(displaySecs)} • $newCount captures",
+                                "$modeTag â€¢ ${SessionTimerRatchet.formatDuration(displaySecs)} â€¢ $newCount captures",
                                 isPaused = false
                             )
                             val waitMs = LookoutApiClient.computeDelayMs(confirm.nextExpectedAt)
@@ -668,13 +672,18 @@ class LookoutCaptureService : Service() {
                     val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
                         val buf = img.planes[0].buffer
-                        val bytes = ByteArray(buf.remaining())
-                        buf.get(bytes)
+                        val rawBytes = ByteArray(buf.remaining())
+                        buf.get(rawBytes)
+                        val sensorOrient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                        val isFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                        val displayRotDeg = currentDisplayRotationDegrees()
+                        val rotDeg = computeCameraRotationDegrees(sensorOrient, displayRotDeg, isFront)
+                        val oriented = normalizeCameraJpeg(rawBytes, rotDeg, mirrorHorizontal = isFront)
                         finish(
                             CapturedFrame(
-                                jpegBytes = bytes,
-                                width = img.width,
-                                height = img.height,
+                                jpegBytes = oriented.first,
+                                width = oriented.second,
+                                height = oriented.third,
                                 capturedAtIso = Instant.now().toString()
                             )
                         )
@@ -705,6 +714,9 @@ class LookoutCaptureService : Service() {
                                                     CameraDevice.TEMPLATE_STILL_CAPTURE
                                                 ).apply {
                                                     addTarget(jpegReader.surface)
+                                                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                                    set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                                     set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY.toByte())
                                                 }.build()
@@ -759,7 +771,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Local Paused • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                updateNotification("Local Paused â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             } else {
                 grabValidFrameWithRetry()?.let { frame ->
                     runCatching {
@@ -779,7 +791,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Paused • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                updateNotification("Paused â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             }
         } catch (e: CancellationException) {
             throw e
@@ -803,7 +815,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Local Studio • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                updateNotification("Local Studio â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 200L)
             } else {
                 val info = api.resumeSession(token)
@@ -819,7 +831,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Recording • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                updateNotification("Recording â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 250L)
             }
         } catch (e: CancellationException) {
@@ -972,7 +984,63 @@ class LookoutCaptureService : Service() {
         super.onDestroy()
     }
 
+    private fun currentDisplayRotationDegrees(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { display?.rotation }.getOrNull()
+        } else null
+        val fallbackRot = rot ?: runCatching {
+            @Suppress("DEPRECATION")
+            getSystemService(WindowManager::class.java)?.defaultDisplay?.rotation
+        }.getOrNull() ?: Surface.ROTATION_0
+        return when (fallbackRot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    private fun normalizeCameraJpeg(
+        rawBytes: ByteArray,
+        rotationDegrees: Int,
+        mirrorHorizontal: Boolean
+    ): Triple<ByteArray, Int, Int> {
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            ?: return Triple(rawBytes, 0, 0)
+        if (rotationDegrees == 0 && !mirrorHorizontal) {
+            val w = decoded.width
+            val h = decoded.height
+            decoded.recycle()
+            return Triple(rawBytes, w, h)
+        }
+        val matrix = Matrix().apply {
+            if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+            if (mirrorHorizontal) postScale(-1f, 1f)
+        }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) decoded.recycle()
+        val out = ByteArrayOutputStream()
+        rotated.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+        val w = rotated.width
+        val h = rotated.height
+        rotated.recycle()
+        return Triple(out.toByteArray(), w, h)
+    }
+
     companion object {
+        fun computeCameraRotationDegrees(
+            sensorOrientation: Int,
+            displayRotationDegrees: Int,
+            isFrontCamera: Boolean
+        ): Int {
+            val s = ((sensorOrientation % 360) + 360) % 360
+            val d = ((displayRotationDegrees % 360) + 360) % 360
+            return if (isFrontCamera) {
+                (s + d) % 360
+            } else {
+                (s - d + 360) % 360
+            }
+        }
         private const val CHANNEL_ID = "lookout_capture_channel"
         private const val NOTIFICATION_ID = 4042
         private const val MAX_FILMSTRIP_FRAMES = 12
