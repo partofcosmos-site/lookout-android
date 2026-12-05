@@ -12,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -87,6 +88,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
+import com.partofcosmos.lookout.capture.TopDotOverlayController
 import com.partofcosmos.lookout.capture.RecorderUiState
 import com.partofcosmos.lookout.protocol.InstantStartResult
 import com.partofcosmos.lookout.protocol.LinkedProgram
@@ -184,6 +186,10 @@ private fun LookoutRootApp(
     val api = remember { LookoutApiClient() }
     val pairingManager = remember { ProgramPairingManager(context) }
     val historyStore = remember { SessionHistoryStore(context) }
+    val topDotController = remember { TopDotOverlayController(context.applicationContext) }
+    var topDotEnabled by remember {
+        mutableStateOf(TopDotOverlayController.isEnabled(context) && Settings.canDrawOverlays(context))
+    }
     val updater = remember { GitHubAutoUpdater() }
 
     var activeTab by remember { mutableStateOf(AppTab.STUDIO) }
@@ -598,7 +604,37 @@ private fun LookoutRootApp(
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
+            LaunchedEffect(topDotEnabled, recorder.status, recorder.displaySeconds, recorder.screenshotCount) {
+                if (topDotEnabled && Settings.canDrawOverlays(context)) {
+                    topDotController.showOrUpdate(recorder)
+                } else {
+                    topDotController.hide()
+                }
+            }
+
             YumaTopHeader(
+                topDotEnabled = topDotEnabled,
+                onToggleTopDot = {
+                    if (!Settings.canDrawOverlays(context)) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                        showToast("Grant 'Appear on top' then tap DOT again")
+                    } else {
+                        val next = !topDotEnabled
+                        TopDotOverlayController.setEnabled(context, next)
+                        topDotEnabled = next
+                        if (next) {
+                            topDotController.showOrUpdate(recorder)
+                            showToast("Top Dot Controller ON — tap dot to expand")
+                        } else {
+                            topDotController.hide()
+                            showToast("Top Dot Controller OFF")
+                        }
+                    }
+                },
                 status = recorder.status,
                 linkedCount = linkedPrograms.size,
                 isLocalMode = recorder.isLocalMode,
@@ -859,6 +895,8 @@ private fun LookoutRootApp(
 
 @Composable
 private fun YumaTopHeader(
+    topDotEnabled: Boolean,
+    onToggleTopDot: () -> Unit,
     status: SessionLifecycleStatus,
     linkedCount: Int,
     isLocalMode: Boolean,
@@ -928,8 +966,37 @@ private fun YumaTopHeader(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (topDotEnabled) LookoutPalette.MintDim else LookoutPalette.BgSurface,
+                border = BorderStroke(
+                    1.dp,
+                    if (topDotEnabled) LookoutPalette.Mint.copy(alpha = 0.55f) else LookoutPalette.BorderHairline
+                ),
+                modifier = Modifier.clickable(onClick = onToggleTopDot)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (topDotEnabled) LookoutPalette.Mint else LookoutPalette.InkSecondary)
+                    )
+                    Text(
+                        text = "DOT",
+                        color = if (topDotEnabled) LookoutPalette.Mint else LookoutPalette.InkSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = statusBg,
