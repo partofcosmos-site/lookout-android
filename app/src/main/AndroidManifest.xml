@@ -12,9 +12,30 @@
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <!-- Android Code Editors & Dev Workspaces discovery (Android 11+ package visibility) -->
+    <queries>
+        <package android:name="com.termux" />
+        <package android:name="com.termux.x11" />
+        <package android:name="com.tom.rv2ide" />
+        <package android:name="com.itsaky.androidide" />
+        <package android:name="com.rhmsoft.code" />
+        <package android:name="com.rhmsoft.edit" />
+        <package android:name="com.replit.app" />
+        <package android:name="com.foxdebug.acodefree" />
+        <package android:name="com.foxdebug.acode" />
+        <package android:name="io.spck" />
+        <package android:name="ru.iiec.pydroid3" />
+        <package android:name="com.github.android" />
+        <package android:name="com.paprbit.dcoder" />
+        <package android:name="com.venter.easyweb" />
+        <package android:name="org.qpython.qpy3" />
+    </queries>
+
     <application
         android:allowBackup="true"
-        android:label="Lookout Android"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="Lookout"
         android:supportsRtl="true"
         android:theme="@style/Theme.LookoutAndroid">
 
