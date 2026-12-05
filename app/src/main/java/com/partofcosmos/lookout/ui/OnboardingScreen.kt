@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun OnboardingScreen(
     isLinked: Boolean,
+    errorBanner: String? = null,
     onSignInLapse: () -> Unit,
     onContinueToStudio: (preferCloud: Boolean) -> Unit
 ) {
@@ -111,6 +112,20 @@ fun OnboardingScreen(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (!errorBanner.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF2D161C),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = errorBanner,
+                        color = Color(0xFFFF8A98),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
             if (isLinked) {
                 Button(
                     onClick = { onContinueToStudio(true) },

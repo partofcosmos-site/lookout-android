@@ -72,6 +72,7 @@ fun NativePublishDialog(
     var projects by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedProject by remember { mutableStateOf("") }
     var handle by remember { mutableStateOf("") }
+    var alreadySubmitted by remember { mutableStateOf(false) }
     var publishResult by remember { mutableStateOf<LapsePublishResult?>(null) }
 
     LaunchedEffect(panelToken) {
@@ -83,6 +84,7 @@ fun NativePublishDialog(
             info to projs
         }.onSuccess { (info, projs) ->
             handle = info.handle
+            alreadySubmitted = info.alreadySubmitted
             if (title.isBlank() && !info.suggestedName.isNullOrBlank()) {
                 title = info.suggestedName
             }
@@ -163,6 +165,32 @@ fun NativePublishDialog(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222530), contentColor = Color(0xFFF3F4F6)),
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Done") }
+                } else if (alreadySubmitted) {
+                    Text(
+                        text = "Already published to Lapse",
+                        color = Color(0xFF22C55E),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "This timelapse has already been submitted to Lapse.",
+                        color = Color(0xFF9398AA),
+                        fontSize = 13.sp
+                    )
+                    if (!fallbackWebUrl.isNullOrBlank()) {
+                        Button(
+                            onClick = { onOpenWebFallback(fallbackWebUrl) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222530), contentColor = Color(0xFFF3F4F6)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Open in Browser") }
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEC3750), contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Done", fontWeight = FontWeight.Bold) }
                 } else {
                     errorMsg?.let { err ->
                         Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp)

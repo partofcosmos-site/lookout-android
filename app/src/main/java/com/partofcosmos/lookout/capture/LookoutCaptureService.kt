@@ -278,7 +278,9 @@ class LookoutCaptureService : Service() {
     private fun resetStateIfNewToken(token: String, mode: CaptureMode, intervalSec: Int) {
         val isNew = activeToken != null && activeToken != token
         val isLocal = LookoutApiClient.isLocalToken(token)
-        if (isNew || _state.value.token != token) {
+        val existing = _state.value
+        if (isNew || existing.token != token) {
+            val preserveUrls = existing.token == token
             ratchet.reset()
             _state.update {
                 RecorderUiState(
@@ -286,7 +288,9 @@ class LookoutCaptureService : Service() {
                     mode = mode,
                     status = SessionLifecycleStatus.ACTIVE,
                     isLocalMode = isLocal,
-                    localIntervalSec = intervalSec
+                    localIntervalSec = intervalSec,
+                    panelUrl = if (preserveUrls) existing.panelUrl else null,
+                    redirectUrl = if (preserveUrls) existing.redirectUrl else null
                 )
             }
         }
@@ -988,7 +992,7 @@ class LookoutCaptureService : Service() {
                         nextCaptureRemainingSec = 0,
                         compiledVideoUrl = stopInfo.videoUrl ?: it.compiledVideoUrl,
                         redirectUrl = stopInfo.redirectUrl,
-                        panelUrl = stopInfo.panelUrl ?: it.panelUrl ?: it.redirectUrl,
+                        panelUrl = stopInfo.panelUrl ?: it.panelUrl,
                         isCompilingPollActive = stopInfo.status != SessionLifecycleStatus.COMPLETE &&
                             stopInfo.status != SessionLifecycleStatus.FAILED,
                         lastError = null
@@ -1057,11 +1061,16 @@ class LookoutCaptureService : Service() {
     }
 
     private fun ensureTopDot(): TopDotOverlayController {
-        return topDotOverlay ?: TopDotOverlayController(applicationContext).also { topDotOverlay = it }
+        return TopDotOverlayController.getInstance(applicationContext).also { topDotOverlay = it }
     }
 
     override fun onDestroy() {
-        if (!TopDotOverlayController.isEnabled(this)) topDotOverlay?.hide()
+        val overlay = TopDotOverlayController.getInstance(applicationContext)
+        if (TopDotOverlayController.isEnabled(this)) {
+            overlay.showOrUpdate(_state.value)
+        } else {
+            overlay.hide()
+        }
         teardownCaptureResources()
         scope.cancel()
         super.onDestroy()

@@ -32,7 +32,7 @@ import kotlin.math.abs
  * work reliably on Android 12-17 / One UI without ever getting hijacked by the
  * status bar or camera cutout.
  */
-class TopDotOverlayController(private val context: Context) {
+class TopDotOverlayController private constructor(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -90,6 +90,12 @@ class TopDotOverlayController(private val context: Context) {
         rootView = null
         pillContainer = null
         layoutParams = null
+        dotView = null
+        compactTimerView = null
+        expandedRow = null
+        expandedTimerView = null
+        pauseResumeBtn = null
+        stopBtn = null
         isExpanded = false
         userManuallyCollapsed = false
         lastLifecycle = SessionLifecycleStatus.IDLE
@@ -376,6 +382,14 @@ class TopDotOverlayController(private val context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var instance: TopDotOverlayController? = null
+
+        fun getInstance(context: Context): TopDotOverlayController =
+            instance ?: synchronized(this) {
+                instance ?: TopDotOverlayController(context.applicationContext).also { instance = it }
+            }
+
         private const val PREFS_NAME = "lookout_overlay_prefs"
         private const val KEY_ENABLED = "top_dot_enabled"
         private const val KEY_OFFSET_X = "top_dot_offset_x"

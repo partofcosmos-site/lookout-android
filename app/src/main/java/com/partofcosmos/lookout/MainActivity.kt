@@ -242,7 +242,7 @@ private fun LookoutAppRoot(
     val updater = remember { GitHubAutoUpdater() }
     val pairingManager = remember { ProgramPairingManager(context) }
     val historyStore = remember { SessionHistoryStore(context) }
-    val topDotController = remember { TopDotOverlayController(context.applicationContext) }
+    val topDotController = remember { TopDotOverlayController.getInstance(context.applicationContext) }
 
     val state by LookoutCaptureService.state.collectAsState()
     val incomingToken by incomingTokenFlow.collectAsState()
@@ -408,7 +408,7 @@ private fun LookoutAppRoot(
     }
 
     fun startLocalSession(launchPkg: String? = null) {
-        val localTok = "local_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val localTok = LookoutApiClient.generateLocalToken()
         LookoutCaptureService.clearSession()
         launchCapture(localTok, launchPkg)
     }
@@ -468,7 +468,7 @@ private fun LookoutAppRoot(
     }
 
     // Save history updates
-    LaunchedEffect(state.token, state.status, state.screenshotCount, state.compiledVideoUrl, state.localMp4Path) {
+    LaunchedEffect(state.token, state.status, state.screenshotCount, state.compiledVideoUrl, state.localMp4Path, state.panelUrl, state.redirectUrl) {
         if (state.token.isNotBlank() && state.status != SessionLifecycleStatus.IDLE) {
             savedSessions = historyStore.upsert(
                 token = state.token,
@@ -574,6 +574,7 @@ private fun LookoutAppRoot(
     if (!onboardingDone) {
         OnboardingScreen(
             isLinked = isLinked,
+            errorBanner = toastMsg,
             onSignInLapse = { beginPairing(primaryProgram) },
             onContinueToStudio = { preferCloud ->
                 recordToCloud = preferCloud
