@@ -1,0 +1,3 @@
+- Studio Obsidian UI overhaul: 3-tab bottom navigation (Studio, Sessions, Connect), tabular monospace telemetry timer, pulsing REC badge, 3-way segmented source picker (Screen, Rear Cam, Front Cam), and custom vector iconography
+- Official Hack Club Lapse PKCE Device Pairing ("Sign in with Lapse") via lookout://pair callback + 1-Tap Instant Start (POST /lookout/start) with zero manual token pasting
+- Live Program Registry sync (GET /api/programs) and persistent Sessions Gallery with 1-tap Load, Refresh, Watch, and Copy Timelapse Link

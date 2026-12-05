@@ -1,4 +1,4 @@
-package com.partofcosmos.lookout.protocol
+﻿package com.partofcosmos.lookout.protocol
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -208,7 +208,7 @@ class LookoutApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://lookout.hackclub.com"
-        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.3.0-beta (Android)"
+        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.4.0 (Android)"
 
         fun extractToken(input: String): String? {
             val trimmed = input.trim()
