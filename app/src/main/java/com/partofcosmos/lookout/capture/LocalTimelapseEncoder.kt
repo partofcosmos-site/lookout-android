@@ -29,15 +29,11 @@ data class EncodedTimelapseResult(
 
 /**
  * Pure on-device H.264 MP4 timelapse stitcher using Android MediaCodec + MediaMuxer.
- * Handles mixed portrait & landscape frames cleanly by fitting each frame into a
- * 16-pixel-aligned canvas over obsidian #06090B without distortion or cropping.
+ * Uses deterministic monotonic presentation timestamps (frameIdx * 1_000_000L / fps)
+ * so short 1fps/2fps clips play at exact intended duration on every Android/web player.
  */
 object LocalTimelapseEncoder {
 
-    /**
-     * Picks a logical frame rate so short clips are clearly watchable (never < 2 seconds)
-     * and longer coding sessions play smoothly.
-     */
     fun chooseAdaptiveFps(frameCount: Int): Int = when {
         frameCount <= 4 -> 1
         frameCount <= 14 -> 2
@@ -46,7 +42,6 @@ object LocalTimelapseEncoder {
         else -> 15
     }
 
-    /** Aligns video dimensions to multiples of 16 for universal hardware H.264 encoder compatibility. */
     fun alignTo16(value: Int, minVal: Int = 320, maxVal: Int = 1280): Int {
         val clamped = value.coerceIn(minVal, maxVal)
         return ((clamped + 8) / 16 * 16).coerceIn(minVal, maxVal)
@@ -62,7 +57,6 @@ object LocalTimelapseEncoder {
 
         if (frames.isEmpty()) return@withContext null
 
-        // Inspect first frame to determine dominant orientation
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(frames.first().absolutePath, opts)
         val srcW = opts.outWidth.takeIf { it > 0 } ?: 720
@@ -74,9 +68,9 @@ object LocalTimelapseEncoder {
         val videoH = alignTo16((srcH * scale).roundToInt())
 
         val fps = chooseAdaptiveFps(frames.size)
-        // Repeat frames if <= 2 frames so the MP4 is at least 2 seconds long for every media player
         val repeatPerFrame = if (frames.size == 1) 2 else 1
         val totalOutputFrames = frames.size * repeatPerFrame
+        val frameDurationUs = 1_000_000L / fps.toLong()
         val bitrate = (videoW * videoH * 4).coerceIn(1_500_000, 6_000_000)
 
         if (outputFile.exists()) outputFile.delete()
@@ -92,6 +86,7 @@ object LocalTimelapseEncoder {
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var trackIndex = -1
+        var writtenSamples = 0L
 
         try {
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -123,7 +118,17 @@ object LocalTimelapseEncoder {
                             if (encoded != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
                                 encoded.position(bufferInfo.offset)
                                 encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                muxer.writeSampleData(trackIndex, encoded, bufferInfo)
+                                // Deterministic PTS eliminates Surface wall-clock jitter and preserves true 1fps-15fps duration
+                                val deterministicInfo = MediaCodec.BufferInfo().apply {
+                                    set(
+                                        bufferInfo.offset,
+                                        bufferInfo.size,
+                                        writtenSamples * frameDurationUs,
+                                        bufferInfo.flags
+                                    )
+                                }
+                                muxer.writeSampleData(trackIndex, encoded, deterministicInfo)
+                                writtenSamples++
                             }
                             codec.releaseOutputBuffer(outIndex, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -154,8 +159,7 @@ object LocalTimelapseEncoder {
                             inputSurface.unlockCanvasAndPost(canvas)
                         }
                         drainEncoder(endOfStream = false)
-                        // Pace surface timestamps so MediaCodec encodes distinct PTS intervals
-                        Thread.sleep((1000L / fps).coerceIn(40L, 250L))
+                        Thread.sleep(25L)
                     }
                 } finally {
                     bmp.recycle()
