@@ -22,6 +22,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -659,10 +661,15 @@ class LookoutCaptureService : Service() {
         return withTimeoutOrNull(12_000L) {
             suspendCancellableCoroutine { cont ->
                 val jpegReader = ImageReader.newInstance(chosen.width, chosen.height, ImageFormat.JPEG, 2)
+                val warmupReader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2)
+                warmupReader.setOnImageAvailableListener({ r ->
+                    runCatching { r.acquireLatestImage()?.close() }
+                }, handler)
                 var openedDevice: CameraDevice? = null
 
                 fun finish(result: CapturedFrame?) {
                     try { openedDevice?.close() } catch (_: Throwable) {}
+                    try { warmupReader.close() } catch (_: Throwable) {}
                     try { jpegReader.close() } catch (_: Throwable) {}
                     if (cont.isActive) cont.resume(result)
                 }
@@ -695,6 +702,7 @@ class LookoutCaptureService : Service() {
 
                 cont.invokeOnCancellation {
                     try { openedDevice?.close() } catch (_: Throwable) {}
+                    try { warmupReader.close() } catch (_: Throwable) {}
                     try { jpegReader.close() } catch (_: Throwable) {}
                 }
 
@@ -705,21 +713,65 @@ class LookoutCaptureService : Service() {
                             try {
                                 @Suppress("DEPRECATION")
                                 camera.createCaptureSession(
-                                    listOf(jpegReader.surface),
+                                    listOf(warmupReader.surface, jpegReader.surface),
                                     object : CameraCaptureSession.StateCallback() {
                                         override fun onConfigured(session: CameraCaptureSession) {
                                             try {
-                                                val req = camera.createCaptureRequest(
-                                                    CameraDevice.TEMPLATE_STILL_CAPTURE
+                                                var stillFired = false
+                                                var warmupFrames = 0
+                                                fun fireStill() {
+                                                    if (stillFired) return
+                                                    stillFired = true
+                                                    runCatching { session.stopRepeating() }
+                                                    val stillReq = camera.createCaptureRequest(
+                                                        CameraDevice.TEMPLATE_STILL_CAPTURE
+                                                    ).apply {
+                                                        addTarget(jpegReader.surface)
+                                                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                                        set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY.toByte())
+                                                    }.build()
+                                                    session.capture(stillReq, null, handler)
+                                                }
+
+                                                val previewReq = camera.createCaptureRequest(
+                                                    CameraDevice.TEMPLATE_PREVIEW
                                                 ).apply {
-                                                    addTarget(jpegReader.surface)
+                                                    addTarget(warmupReader.surface)
                                                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                                                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                                     set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                                                    set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY.toByte())
                                                 }.build()
-                                                session.capture(req, null, handler)
+
+                                                session.setRepeatingRequest(
+                                                    previewReq,
+                                                    object : CameraCaptureSession.CaptureCallback() {
+                                                        override fun onCaptureCompleted(
+                                                            s: CameraCaptureSession,
+                                                            request: CaptureRequest,
+                                                            result: TotalCaptureResult
+                                                        ) {
+                                                            if (stillFired) return
+                                                            warmupFrames++
+                                                            val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                                                            val aeReady = ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                                                                ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                                                                ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                                                            if ((aeReady && warmupFrames >= 3) || warmupFrames >= 10) {
+                                                                try { fireStill() } catch (_: Throwable) { finish(null) }
+                                                            }
+                                                        }
+                                                    },
+                                                    handler
+                                                )
+                                                handler.postDelayed({
+                                                    if (!stillFired) {
+                                                        try { fireStill() } catch (_: Throwable) { finish(null) }
+                                                    }
+                                                }, 750L)
                                             } catch (_: Throwable) {
                                                 finish(null)
                                             }
