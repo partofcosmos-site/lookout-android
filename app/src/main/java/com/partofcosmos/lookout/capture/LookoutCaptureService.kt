@@ -36,7 +36,6 @@ import android.os.PowerManager
 import android.view.Surface
 import android.view.WindowManager
 import android.view.Display
-import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.partofcosmos.lookout.BuildConfig
 import com.partofcosmos.lookout.MainActivity
