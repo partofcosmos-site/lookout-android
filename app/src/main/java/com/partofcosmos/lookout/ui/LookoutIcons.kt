@@ -10,24 +10,30 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 object LookoutPalette {
-    val BgCanvas = Color(0xFF0A0A0E)
-    val BgElevated = Color(0xFF13131A)
-    val BgSurface = Color(0xFF1A1A23)
-    val BgSurfaceHover = Color(0xFF232330)
-    val BorderHairline = Color(0xFF282836)
-    val BorderStrong = Color(0xFF3A3A4D)
+    val BgCanvas = Color(0xFF06090B)
+    val BgElevated = Color(0xFF0E1418)
+    val BgSurface = Color(0xFF141C22)
+    val BgSurfaceHover = Color(0xFF1C2730)
+    val GlassCard = Color(0xCC12191F)
+    val GlassDock = Color(0xEB0E151B)
+    val BorderHairline = Color(0xFF22303A)
+    val BorderStrong = Color(0xFF314452)
 
     val Crimson = Color(0xFFEC3750)
-    val CrimsonDim = Color(0xFF3A151D)
+    val CrimsonDim = Color(0xFF3A131C)
+    val Cyan = Color(0xFF22D3EE)
+    val CyanDim = Color(0xFF0D2E36)
+    val Mint = Color(0xFF34D399)
+    val MintDim = Color(0xFF0F2D23)
     val Amber = Color(0xFFFF8C37)
     val AmberDim = Color(0xFF332012)
     val Emerald = Color(0xFF22C55E)
     val EmeraldDim = Color(0xFF112A1C)
     val Sky = Color(0xFF38BDF8)
 
-    val InkPrimary = Color(0xFFF5F5F8)
-    val InkSecondary = Color(0xFFA0A0B2)
-    val InkMuted = Color(0xFF6B6B7D)
+    val InkPrimary = Color(0xFFF3F7F9)
+    val InkSecondary = Color(0xFF9FB0BC)
+    val InkMuted = Color(0xFF667885)
 }
 
 object LookoutIcons {
@@ -47,6 +53,28 @@ object LookoutIcons {
                 moveTo(12f, 8.2f)
                 arcTo(3.8f, 3.8f, 0f, true, true, 11.99f, 8.2f)
                 close()
+            }
+        }.build()
+    }
+
+    val CodeTerminal: ImageVector by lazy {
+        ImageVector.Builder("CodeTerminal", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 5f)
+                horizontalLineTo(20f)
+                verticalLineTo(19f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(8f, 9.5f)
+                lineTo(11f, 12f)
+                lineTo(8f, 14.5f)
+                moveTo(13f, 14.5f)
+                horizontalLineTo(16.5f)
             }
         }.build()
     }
@@ -277,6 +305,55 @@ object LookoutIcons {
                 moveTo(8.5f, 12.2f)
                 lineTo(10.8f, 14.5f)
                 lineTo(15.8f, 9.5f)
+            }
+        }.build()
+    }
+
+    val Share: ImageVector by lazy {
+        ImageVector.Builder("Share", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(18f, 5f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 5f)
+                close()
+                moveTo(6f, 12f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 5.99f, 12f)
+                close()
+                moveTo(18f, 19f)
+                arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 19f)
+                close()
+                moveTo(8.2f, 10.8f)
+                lineTo(15.8f, 6.2f)
+                moveTo(8.2f, 13.2f)
+                lineTo(15.8f, 17.8f)
+            }
+        }.build()
+    }
+
+    val ExpandFull: ImageVector by lazy {
+        ImageVector.Builder("ExpandFull", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 9f)
+                verticalLineTo(4f)
+                horizontalLineTo(9f)
+                moveTo(20f, 9f)
+                verticalLineTo(4f)
+                horizontalLineTo(15f)
+                moveTo(4f, 15f)
+                verticalLineTo(20f)
+                horizontalLineTo(9f)
+                moveTo(20f, 15f)
+                verticalLineTo(20f)
+                horizontalLineTo(15f)
             }
         }.build()
     }

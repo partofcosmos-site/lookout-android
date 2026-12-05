@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout
 
+import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.ProgramPairingManager
@@ -28,7 +29,30 @@ class LookoutProtocolTest {
         assertEquals(raw, LookoutApiClient.extractToken("lookout://session?token=$raw"))
         assertEquals(raw, LookoutApiClient.extractToken("lookout://session/$raw"))
         assertEquals(raw, LookoutApiClient.extractToken(raw))
+        assertTrue(LookoutApiClient.isLocalToken(LookoutApiClient.generateLocalToken()))
         assertNull(LookoutApiClient.extractToken("not-a-token"))
+    }
+
+    @Test
+    fun fullScreenScaler_preservesPortraitAndLandscapeAspectRatioWithoutCropping() {
+        // Galaxy M56 portrait 1080x2340 -> should scale long edge to 1280, width ~590 (not squashed to 498x1080)
+        val (pw, ph) = LookoutCaptureService.scaleByLongEdge(1080, 2340, 1280)
+        assertEquals(1280, ph)
+        assertTrue(pw in 588..592)
+        assertEquals(0, pw % 2)
+        assertEquals(0, ph % 2)
+
+        // Landscape 2340x1080 -> 1280x590
+        val (lw, lh) = LookoutCaptureService.scaleByLongEdge(2340, 1080, 1280)
+        assertEquals(1280, lw)
+        assertTrue(lh in 588..592)
+    }
+
+    @Test
+    fun blankFrameGuard_rejectsPureBlackAndAcceptsRealUiFrames() {
+        assertTrue(LookoutCaptureService.isBlankLumaSamples(IntArray(144) { 0 }))
+        assertTrue(LookoutCaptureService.isBlankLumaSamples(IntArray(144) { 3 }))
+        assertFalse(LookoutCaptureService.isBlankLumaSamples(IntArray(144) { 18 }))
     }
 
     @Test
@@ -75,8 +99,8 @@ class LookoutProtocolTest {
             val client = LookoutApiClient(baseUrl = base)
             val frame = CapturedFrame(
                 jpegBytes = byteArrayOf(1, 2, 3, 4),
-                width = 1920,
-                height = 1080,
+                width = 590,
+                height = 1280,
                 capturedAtIso = "2026-12-05T02:09:00Z"
             )
             val resp = client.uploadFrameEndToEnd("5b70dd2299aa11bb22cc33dd", frame)
@@ -162,7 +186,7 @@ class LookoutProtocolTest {
     fun autoUpdater_comparesSemanticVersionsCorrectly() {
         assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.0"))
         assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.1"))
-        assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0", "v1.0.0"))
+        assertTrue(GitHubAutoUpdater.isNewerVersion("0.6.1", "v1.0.0"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0", "v0.3.0-beta"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.2.9"))
     }
