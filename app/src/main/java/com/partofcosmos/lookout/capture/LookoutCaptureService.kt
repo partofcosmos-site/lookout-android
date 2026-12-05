@@ -1197,6 +1197,10 @@ class LookoutCaptureService : Service() {
             }
         }
 
+        fun clearSession() {
+            _state.value = RecorderUiState()
+        }
+
         fun sendCommand(context: Context, action: String) {
             val intent = Intent(context, LookoutCaptureService::class.java).apply {
                 this.action = action
