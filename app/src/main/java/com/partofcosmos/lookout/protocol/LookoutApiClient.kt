@@ -1,9 +1,10 @@
-﻿package com.partofcosmos.lookout.protocol
+package com.partofcosmos.lookout.protocol
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,9 +20,11 @@ class LookoutApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val clientInfo: String = DEFAULT_CLIENT_INFO,
     private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -185,7 +188,7 @@ class LookoutApiClient(
 
     private suspend fun <T> withRetry(
         maxAttempts: Int = 3,
-        initialBackoffMs: Long = 2_000L,
+        initialBackoffMs: Long = 1_500L,
         block: suspend () -> T
     ): T {
         var attempt = 0
@@ -211,11 +214,21 @@ class LookoutApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://lookout.hackclub.com"
-        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.6.1 (Android)"
+        const val DEFAULT_CLIENT_INFO = "Lookout Android/1.0.0 (Android)"
+        const val LOCAL_TOKEN_PREFIX = "local-"
+
+        fun isLocalToken(token: String?): Boolean =
+            !token.isNullOrBlank() && token.startsWith(LOCAL_TOKEN_PREFIX)
+
+        fun generateLocalToken(): String {
+            val stamp = System.currentTimeMillis().toString(36).uppercase()
+            return "${LOCAL_TOKEN_PREFIX}STUDIO-$stamp"
+        }
 
         fun extractToken(input: String): String? {
             val trimmed = input.trim()
             if (trimmed.isBlank()) return null
+            if (isLocalToken(trimmed)) return trimmed
             val tokenParamRegex = Regex("[?&]token=([A-Za-z0-9_-]{16,128})")
             tokenParamRegex.find(trimmed)?.let { return it.groupValues[1] }
             val pathTokenRegex = Regex("lookout://(?:session|record)/([A-Za-z0-9_-]{16,128})")
