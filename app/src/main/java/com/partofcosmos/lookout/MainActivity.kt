@@ -104,7 +104,7 @@ import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LookoutIcons
 import com.partofcosmos.lookout.ui.LookoutPalette
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
-import com.partofcosmos.lookout.update.ReleaseInfo
+import com.partofcosmos.lookout.update.ReleaseUpdate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -173,7 +173,7 @@ private fun LookoutRootApp(
     val api = remember { LookoutApiClient() }
     val pairingManager = remember { ProgramPairingManager(context) }
     val historyStore = remember { SessionHistoryStore(context) }
-    val updater = remember { GitHubAutoUpdater(context) }
+    val updater = remember { GitHubAutoUpdater() }
 
     var activeTab by remember { mutableStateOf(AppTab.STUDIO) }
     var selectedSource by remember { mutableStateOf(CaptureSource.SCREEN) }
@@ -188,7 +188,7 @@ private fun LookoutRootApp(
     var linkedPrograms by remember { mutableStateOf(pairingManager.getLinkedPrograms()) }
     var savedSessions by remember { mutableStateOf(historyStore.list()) }
     var codingWorkspaces by remember { mutableStateOf(CodingWorkspaceRegistry.discoverWorkspaces(context)) }
-    var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var availableRelease by remember { mutableStateOf<ReleaseUpdate?>(null) }
     var updateDownloading by remember { mutableStateOf(false) }
 
     var webSheet by remember { mutableStateOf<WebSheetRequest?>(null) }
@@ -676,7 +676,7 @@ private fun LookoutRootApp(
                         onInstallUpdate = { rel ->
                             scope.launch {
                                 updateDownloading = true
-                                val ok = updater.downloadAndInstall(rel)
+                                val ok = runCatching { updater.downloadAndTriggerInstall(context, rel) }.isSuccess
                                 updateDownloading = false
                                 if (!ok) showToast("Update download failed")
                             }
@@ -1825,14 +1825,14 @@ private fun ConnectTab(
     sessionInput: String,
     onSessionInputChange: (String) -> Unit,
     isBusy: Boolean,
-    availableRelease: ReleaseInfo?,
+    availableRelease: ReleaseUpdate?,
     updateDownloading: Boolean,
     onPairProgram: (LookoutProgram) -> Unit,
     onOpenWebProgram: (LookoutProgram) -> Unit,
     onUnlinkProgram: (String) -> Unit,
     onLoadManualSession: () -> Unit,
     onStartLocalStudio: () -> Unit,
-    onInstallUpdate: (ReleaseInfo) -> Unit
+    onInstallUpdate: (ReleaseUpdate) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1853,7 +1853,7 @@ private fun ConnectTab(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Update Available: ${availableRelease.tagName}", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("Update Available: ${availableRelease.versionTag}", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text("Tap to download and install the latest APK.", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
                         }
                         Button(
