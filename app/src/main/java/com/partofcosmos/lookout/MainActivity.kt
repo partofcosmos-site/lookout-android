@@ -397,34 +397,40 @@ private fun LookoutStudioApp(
     }
 
     LaunchedEffect(incomingPairCallback) {
-        if (incomingPairCallback.isNotBlank()) {
+        val callback = incomingPairCallback
+        if (callback.isNotBlank()) {
             incomingPairCallbackFlow.value = ""
-            setBanner("Completing Lapse PKCE link...")
-            pairingManager.completePairing(incomingPairCallback)
-                .onSuccess { linked ->
-                    linkedPrograms = pairingManager.getLinkedPrograms()
-                    setBanner("${linked.displayName} linked — 1-Tap Instant Start ready")
-                    val matched = programs.firstOrNull { it.name == linked.program } ?: FALLBACK_LAPSE
-                    triggerInstantStart(matched, autoBeginCapture = false)
-                }
-                .onFailure { err ->
-                    setBanner("Linking failed: ${err.message}", isError = true)
-                }
+            scope.launch {
+                setBanner("Completing Lapse PKCE link...")
+                pairingManager.completePairing(callback)
+                    .onSuccess { linked ->
+                        linkedPrograms = pairingManager.getLinkedPrograms()
+                        setBanner("${linked.displayName} linked — 1-Tap Instant Start ready")
+                        val matched = programs.firstOrNull { it.name == linked.program } ?: FALLBACK_LAPSE
+                        triggerInstantStart(matched, autoBeginCapture = false)
+                    }
+                    .onFailure { err ->
+                        setBanner("Linking failed: ${err.message}", isError = true)
+                    }
+            }
         }
     }
 
     LaunchedEffect(incomingToken) {
-        if (incomingToken.isNotBlank()) {
-            tokenInput = incomingToken
+        val token = incomingToken
+        if (token.isNotBlank()) {
+            tokenInput = token
             incomingTokenFlow.value = ""
             currentTab = StudioTab.STUDIO
-            runCatching { api.getSession(incomingToken) }
-                .onSuccess { info ->
-                    LookoutCaptureService.updateFromExternalSession(incomingToken, info)
-                    savedSessions = historyStore.upsert(incomingToken, "Lapse", info)
-                    setBanner("Session loaded (${info.status.raw} • ${info.trackedSeconds}s)")
-                }
-                .onFailure { setBanner("Session token ready (${it.message})", isError = true) }
+            scope.launch {
+                runCatching { api.getSession(token) }
+                    .onSuccess { info ->
+                        LookoutCaptureService.updateFromExternalSession(token, info)
+                        savedSessions = historyStore.upsert(token, "Lapse", info)
+                        setBanner("Session loaded (${info.status.raw} • ${info.trackedSeconds}s)")
+                    }
+                    .onFailure { setBanner("Session token ready (${it.message})", isError = true) }
+            }
         }
     }
 
@@ -1335,8 +1341,12 @@ private fun ExpressiveStudioView(
         }
     }
 
-    // 4. Compiled Timelapse + In-App Publish Panel Card
-    if (state.compiledVideoUrl != null || state.redirectUrl != null) {
+    // 4. Compiled Timelapse + In-App Publish Panel Card (only after recording stops/completes)
+    val showPublishCard = !isRecordingOrPaused && (
+        state.compiledVideoUrl != null ||
+            (state.redirectUrl != null && (state.status == SessionLifecycleStatus.COMPLETE || state.status == SessionLifecycleStatus.STOPPED))
+        )
+    if (showPublishCard) {
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = LookoutPalette.EmeraldDim,

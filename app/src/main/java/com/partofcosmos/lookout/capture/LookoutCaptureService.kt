@@ -38,7 +38,11 @@ import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.SessionConflictException
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -95,6 +99,7 @@ class LookoutCaptureService : Service() {
     private var activeMode: CaptureMode = CaptureMode.SCREEN
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private val lifecycleMutex = Mutex()
     private var loopJob: Job? = null
     private var tickerJob: Job? = null
     private var activeToken: String? = null
@@ -208,8 +213,23 @@ class LookoutCaptureService : Service() {
         wakeLock = null
     }
 
+    private fun resetStateIfNewToken(token: String, mode: CaptureMode) {
+        val isNew = activeToken != null && activeToken != token
+        if (isNew || _state.value.token != token) {
+            ratchet.reset()
+            _state.update {
+                RecorderUiState(
+                    token = token,
+                    mode = mode,
+                    status = SessionLifecycleStatus.ACTIVE
+                )
+            }
+        }
+    }
+
     private fun startScreenSession(token: String, resultCode: Int, data: Intent) {
         teardownCaptureResources()
+        resetStateIfNewToken(token, CaptureMode.SCREEN)
         activeToken = token
         activeMode = CaptureMode.SCREEN
 
@@ -269,6 +289,7 @@ class LookoutCaptureService : Service() {
 
     private fun startCameraSession(token: String, useFront: Boolean) {
         teardownCaptureResources()
+        resetStateIfNewToken(token, CaptureMode.CAMERA)
         activeToken = token
         activeMode = CaptureMode.CAMERA
 
@@ -360,7 +381,18 @@ class LookoutCaptureService : Service() {
                     } else {
                         delay(2_000L)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: SessionConflictException) {
+                    val isPausedConflict = e.message?.contains("paused", ignoreCase = true) == true
+                    if (isPausedConflict && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                        val resumed = runCatching { api.resumeSession(token) }.isSuccess
+                        if (resumed) {
+                            _state.update { it.copy(lastError = null) }
+                            delay(500L)
+                            continue
+                        }
+                    }
                     ratchet.onSessionInactive()
                     releaseWakeLock()
                     _state.update {
@@ -373,6 +405,7 @@ class LookoutCaptureService : Service() {
                     updateNotification("Paused (server conflict)", isPaused = true)
                     break
                 } catch (t: Throwable) {
+                    if (!isActive) break
                     _state.update { it.copy(lastError = t.message ?: "Capture error") }
                     delay(5_000L)
                 }
@@ -524,14 +557,17 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private suspend fun pauseActiveSession() {
+    private suspend fun pauseActiveSession() = lifecycleMutex.withLock {
         val token = activeToken ?: return
-        loopJob?.cancel()
+        loopJob?.cancelAndJoin()
+        loopJob = null
         releaseWakeLock()
         try {
             grabActiveFrame()?.let { frame ->
-                val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
-                ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+                runCatching {
+                    val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
+                    ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+                }
             }
             val info = api.pauseSession(token)
             ratchet.onSessionInactive(info.trackedSeconds)
@@ -539,45 +575,54 @@ class LookoutCaptureService : Service() {
             _state.update {
                 it.copy(
                     status = SessionLifecycleStatus.PAUSED,
-                    trackedSeconds = info.trackedSeconds,
+                    trackedSeconds = maxOf(it.trackedSeconds, info.trackedSeconds),
                     displaySeconds = secs,
-                    nextCaptureRemainingSec = 0
+                    nextCaptureRemainingSec = 0,
+                    lastError = null
                 )
             }
             updateNotification("Paused • ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
         }
     }
 
-    private suspend fun resumeActiveSession() {
+    private suspend fun resumeActiveSession() = lifecycleMutex.withLock {
         val token = activeToken ?: return
         try {
             val info = api.resumeSession(token)
             acquireWakeLock()
             ratchet.onServerTrackedSeconds(info.trackedSeconds)
             ratchet.startTicking()
+            val secs = ratchet.getDisplaySeconds()
             _state.update {
                 it.copy(
                     status = SessionLifecycleStatus.ACTIVE,
-                    trackedSeconds = info.trackedSeconds,
+                    trackedSeconds = maxOf(it.trackedSeconds, info.trackedSeconds),
+                    displaySeconds = secs,
                     lastError = null
                 )
             }
             updateNotification(
-                "Recording • ${SessionTimerRatchet.formatDuration(ratchet.getDisplaySeconds())}",
+                "Recording • ${SessionTimerRatchet.formatDuration(secs)}",
                 isPaused = false
             )
             startCaptureLoop(token)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
         }
     }
 
-    private suspend fun stopActiveSession() {
+    private suspend fun stopActiveSession() = lifecycleMutex.withLock {
         val token = activeToken ?: return
-        loopJob?.cancel()
-        tickerJob?.cancel()
+        loopJob?.cancelAndJoin()
+        loopJob = null
+        tickerJob?.cancelAndJoin()
+        tickerJob = null
         releaseWakeLock()
         try {
             grabActiveFrame()?.let { frame ->
@@ -588,11 +633,12 @@ class LookoutCaptureService : Service() {
             _state.update {
                 it.copy(
                     status = stopInfo.status,
-                    trackedSeconds = stopInfo.trackedSeconds,
+                    trackedSeconds = maxOf(it.trackedSeconds, stopInfo.trackedSeconds),
                     displaySeconds = ratchet.getDisplaySeconds(),
                     nextCaptureRemainingSec = 0,
-                    compiledVideoUrl = stopInfo.videoUrl,
-                    redirectUrl = stopInfo.redirectUrl
+                    compiledVideoUrl = stopInfo.videoUrl ?: it.compiledVideoUrl,
+                    redirectUrl = stopInfo.redirectUrl ?: it.redirectUrl,
+                    lastError = null
                 )
             }
             teardownCaptureResources()
@@ -619,6 +665,8 @@ class LookoutCaptureService : Service() {
                     )
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             _state.update { it.copy(lastError = t.message) }
         } finally {
