@@ -85,9 +85,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.capture.RecorderUiState
-import com.partofcosmos.lookout.protocol.CaptureMode
 import com.partofcosmos.lookout.protocol.InstantStartResult
 import com.partofcosmos.lookout.protocol.LinkedProgram
 import com.partofcosmos.lookout.protocol.LookoutApiClient
@@ -100,22 +100,33 @@ import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import com.partofcosmos.lookout.ui.CodingWorkspaceApp
 import com.partofcosmos.lookout.ui.CodingWorkspaceRegistry
 import com.partofcosmos.lookout.ui.ConstellationMeshBackground
+import com.partofcosmos.lookout.ui.InAppVideoPlayerDialog
 import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LookoutIcons
 import com.partofcosmos.lookout.ui.LookoutPalette
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import com.partofcosmos.lookout.update.ReleaseUpdate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Calendar
 
-private enum class AppTab { STUDIO, CODE, LIBRARY, CONNECT }
+private enum class AppTab { STUDIO, APPS, LIBRARY, CONNECT }
 private enum class CaptureSource { SCREEN, REAR_CAMERA, FRONT_CAMERA }
 private enum class ScreenCaptureScope { FULL_SCREEN, SINGLE_APP }
+private enum class AppFilter { DEV_AND_PINNED, PINNED_ONLY, ALL_APPS }
 
 private data class WebSheetRequest(val title: String, val url: String)
+private data class VideoPlayerRequest(
+    val title: String,
+    val uri: Uri,
+    val subtitle: String,
+    val localFile: File? = null,
+    val externalUrl: String? = null
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -178,6 +189,7 @@ private fun LookoutRootApp(
     var activeTab by remember { mutableStateOf(AppTab.STUDIO) }
     var selectedSource by remember { mutableStateOf(CaptureSource.SCREEN) }
     var screenScope by remember { mutableStateOf(ScreenCaptureScope.FULL_SCREEN) }
+    var localIntervalSec by remember { mutableIntStateOf(5) }
     var sessionInput by remember { mutableStateOf("") }
     var verifiedToken by remember { mutableStateOf<String?>(null) }
     var activeProgramName by remember { mutableStateOf("Lapse") }
@@ -187,14 +199,14 @@ private fun LookoutRootApp(
     var programs by remember { mutableStateOf<List<LookoutProgram>>(emptyList()) }
     var linkedPrograms by remember { mutableStateOf(pairingManager.getLinkedPrograms()) }
     var savedSessions by remember { mutableStateOf(historyStore.list()) }
-    var codingWorkspaces by remember { mutableStateOf(CodingWorkspaceRegistry.discoverWorkspaces(context)) }
+    var allApps by remember { mutableStateOf<List<CodingWorkspaceApp>>(emptyList()) }
     var availableRelease by remember { mutableStateOf<ReleaseUpdate?>(null) }
     var updateDownloading by remember { mutableStateOf(false) }
 
     var webSheet by remember { mutableStateOf<WebSheetRequest?>(null) }
     var lightboxFrame by remember { mutableStateOf<ByteArray?>(null) }
+    var videoPlayer by remember { mutableStateOf<VideoPlayerRequest?>(null) }
 
-    // Pending actions waiting for permissions / MediaProjection consent
     var pendingScreenToken by remember { mutableStateOf<String?>(null) }
     var pendingLaunchPackage by remember { mutableStateOf<String?>(null) }
     var pendingCameraAction by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -215,23 +227,62 @@ private fun LookoutRootApp(
         showToast("Copied $label")
     }
 
-    fun shareLatestFrame() {
-        val path = recorder.latestFramePath
-        val file = if (!path.isNullOrBlank()) File(path) else File(context.cacheDir, "local_sessions/latest_frame.jpg")
+    fun shareFile(file: File, mimeType: String, chooserTitle: String) {
         if (!file.exists()) {
-            showToast("No captured frame saved yet")
+            showToast("File not available yet")
             return
         }
         runCatching {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/jpeg"
+                type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(shareIntent, "Share Lookout Frame"))
+            context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
         }.onFailure {
             showToast("Share failed: ${it.message}")
+        }
+    }
+
+    fun shareLatestFrame() {
+        val path = recorder.latestFramePath
+        val file = if (!path.isNullOrBlank()) File(path) else File(context.cacheDir, "local_sessions/latest_frame.jpg")
+        shareFile(file, "image/jpeg", "Share Lookout Frame")
+    }
+
+    fun openVideoInApp(videoTarget: String, title: String, frames: Int, fps: Int = 0, durationSec: Float = 0f) {
+        val isLocalFilePath = !videoTarget.startsWith("http://") && !videoTarget.startsWith("https://")
+        if (isLocalFilePath) {
+            val file = File(videoTarget.removePrefix("file://"))
+            if (!file.exists()) {
+                showToast("Local MP4 file no longer exists")
+                return
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val sub = buildString {
+                if (frames > 0) append("$frames frames")
+                if (fps > 0) append(" • ${fps}fps")
+                if (durationSec > 0f) append(" • %.1fs".format(durationSec))
+                append(" • LOOPING")
+            }
+            videoPlayer = VideoPlayerRequest(
+                title = title,
+                uri = uri,
+                subtitle = sub,
+                localFile = file
+            )
+        } else {
+            val sub = buildString {
+                if (frames > 0) append("$frames frames • ")
+                append("CLOUD MP4 • LOOPING")
+            }
+            videoPlayer = VideoPlayerRequest(
+                title = title,
+                uri = Uri.parse(videoTarget),
+                subtitle = sub,
+                externalUrl = videoTarget
+            )
         }
     }
 
@@ -242,6 +293,14 @@ private fun LookoutRootApp(
             context.startActivity(launchIntent)
         } else {
             showToast("App not installed: $pkg")
+        }
+    }
+
+    fun reloadInstalledApps() {
+        scope.launch {
+            allApps = withContext(Dispatchers.IO) {
+                CodingWorkspaceRegistry.discoverWorkspaces(context)
+            }
         }
     }
 
@@ -263,11 +322,12 @@ private fun LookoutRootApp(
                 putExtra(LookoutCaptureService.EXTRA_TOKEN, token)
                 putExtra(LookoutCaptureService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(LookoutCaptureService.EXTRA_RESULT_DATA, result.data)
+                putExtra(LookoutCaptureService.EXTRA_LOCAL_INTERVAL_SEC, localIntervalSec)
             }
             ContextCompat.startForegroundService(context, intent)
             val scopeLabel = if (screenScope == ScreenCaptureScope.FULL_SCREEN) "Full Screen" else "Single App"
-            val modeLabel = if (LookoutApiClient.isLocalToken(token)) "Local Studio" else activeProgramName
-            showToast("$scopeLabel recording live ($modeLabel)")
+            val modeLabel = if (LookoutApiClient.isLocalToken(token)) "Local (${localIntervalSec}s)" else activeProgramName
+            showToast("$scopeLabel live • $modeLabel")
             if (!launchPkg.isNullOrBlank()) {
                 scope.launch {
                     delay(350L)
@@ -290,6 +350,7 @@ private fun LookoutRootApp(
                 action = LookoutCaptureService.ACTION_START_CAMERA
                 putExtra(LookoutCaptureService.EXTRA_TOKEN, token)
                 putExtra(LookoutCaptureService.EXTRA_USE_FRONT_CAMERA, useFront)
+                putExtra(LookoutCaptureService.EXTRA_LOCAL_INTERVAL_SEC, localIntervalSec)
             }
             ContextCompat.startForegroundService(context, intent)
             showToast("Camera timelapse live")
@@ -328,6 +389,7 @@ private fun LookoutRootApp(
                         action = LookoutCaptureService.ACTION_START_CAMERA
                         putExtra(LookoutCaptureService.EXTRA_TOKEN, token)
                         putExtra(LookoutCaptureService.EXTRA_USE_FRONT_CAMERA, useFront)
+                        putExtra(LookoutCaptureService.EXTRA_LOCAL_INTERVAL_SEC, localIntervalSec)
                     }
                     ContextCompat.startForegroundService(context, intent)
                     showToast("Camera timelapse live")
@@ -390,7 +452,7 @@ private fun LookoutRootApp(
                 savedSessions = historyStore.upsert(token, activeProgramName, updated)
                 showToast(
                     when (updated.status) {
-                        SessionLifecycleStatus.COMPLETE -> "Timelapse ready to publish!"
+                        SessionLifecycleStatus.COMPLETE -> "Cloud timelapse ready!"
                         SessionLifecycleStatus.COMPILING -> "Still compiling on server..."
                         SessionLifecycleStatus.FAILED -> "Server compilation failed"
                         else -> "Status: ${updated.status.raw.uppercase()}"
@@ -463,14 +525,18 @@ private fun LookoutRootApp(
                 triggerInstantStart(firstLinked, pkg)
             }
             else -> {
-                // Zero-friction fallback: start Local Studio immediately!
                 startLocalOfflineSession(pkg)
             }
         }
     }
 
-    // Load programs & check GitHub updates on boot
+    // Boot discovery: installed apps, Lookout programs, GitHub releases
     LaunchedEffect(Unit) {
+        launch {
+            allApps = withContext(Dispatchers.IO) {
+                CodingWorkspaceRegistry.discoverWorkspaces(context)
+            }
+        }
         launch {
             runCatching { pairingManager.fetchPrograms() }
                 .onSuccess { programs = it }
@@ -481,8 +547,8 @@ private fun LookoutRootApp(
         }
     }
 
-    // Persist session updates to Library automatically
-    LaunchedEffect(recorder.token, recorder.status, recorder.screenshotCount, recorder.compiledVideoUrl) {
+    // Persist session updates to Library automatically (including local MP4 path!)
+    LaunchedEffect(recorder.token, recorder.status, recorder.screenshotCount, recorder.compiledVideoUrl, recorder.localMp4Path) {
         if (recorder.token.isNotBlank() && recorder.status != SessionLifecycleStatus.IDLE) {
             savedSessions = historyStore.upsert(
                 token = recorder.token,
@@ -491,14 +557,13 @@ private fun LookoutRootApp(
                     status = recorder.status,
                     trackedSeconds = recorder.trackedSeconds,
                     screenshotCount = recorder.screenshotCount,
-                    videoUrl = recorder.compiledVideoUrl,
+                    videoUrl = recorder.compiledVideoUrl ?: recorder.localMp4Path,
                     redirectUrl = recorder.redirectUrl
                 )
             )
         }
     }
 
-    // Consume incoming deep-links
     LaunchedEffect(pendingUri) {
         val uri = pendingUri ?: return@LaunchedEffect
         onConsumeIncomingUri()
@@ -511,7 +576,6 @@ private fun LookoutRootApp(
         }
     }
 
-    // Auto-dismiss transient toast
     LaunchedEffect(toastMessage) {
         if (toastMessage != null) {
             delay(4_500L)
@@ -527,7 +591,6 @@ private fun LookoutRootApp(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Yuma-inspired Obsidian Constellation Wireframe Background
         ConstellationMeshBackground(accentColor = accentColor)
 
         Column(
@@ -535,15 +598,14 @@ private fun LookoutRootApp(
                 .fillMaxSize()
                 .statusBarsPadding()
         ) {
-            // Yuma-style Top Bar with Time Greeting + Cyberpunk Anime Girl Mascot Avatar
             YumaTopHeader(
                 status = recorder.status,
                 linkedCount = linkedPrograms.size,
                 isLocalMode = recorder.isLocalMode,
+                orientationLabel = recorder.orientationLabel,
                 onAvatarClick = { activeTab = AppTab.CONNECT }
             )
 
-            // Non-clipped inline toast / error banner
             val bannerText = toastMessage ?: recorder.lastError
             if (!bannerText.isNullOrBlank()) {
                 val isError = toastMessage == null && recorder.lastError != null
@@ -587,7 +649,6 @@ private fun LookoutRootApp(
                 }
             }
 
-            // Tab Content with generous bottom clearance (132.dp) above floating dock
             Box(modifier = Modifier.weight(1f)) {
                 when (activeTab) {
                     AppTab.STUDIO -> StudioTab(
@@ -596,9 +657,11 @@ private fun LookoutRootApp(
                         onSelectSource = { selectedSource = it },
                         screenScope = screenScope,
                         onSelectScreenScope = { screenScope = it },
+                        localIntervalSec = localIntervalSec,
+                        onSelectLocalInterval = { localIntervalSec = it },
                         programs = programs,
                         linkedPrograms = linkedPrograms,
-                        installedWorkspaces = codingWorkspaces.filter { it.installed },
+                        quickApps = allApps.filter { it.isPinned || it.isDevPriority }.take(6),
                         isBusy = isBusy,
                         onInstantStart = { prog -> triggerInstantStart(prog) },
                         onStartLocal = { startLocalOfflineSession() },
@@ -612,29 +675,59 @@ private fun LookoutRootApp(
                         onRefreshStatus = { refreshActiveSessionStatus() },
                         onOpenLightbox = { lightboxFrame = it },
                         onShareFrame = { shareLatestFrame() },
+                        onWatchMp4 = { target ->
+                            openVideoInApp(
+                                videoTarget = target,
+                                title = if (recorder.isLocalMode) "Local Timelapse" else "Lookout Timelapse",
+                                frames = recorder.screenshotCount,
+                                fps = recorder.encodedFps,
+                                durationSec = recorder.encodedDurationSec
+                            )
+                        },
+                        onSaveMp4ToGallery = { path ->
+                            scope.launch {
+                                val ok = LocalTimelapseEncoder.saveMp4ToGallery(
+                                    context,
+                                    File(path),
+                                    "Lookout_${recorder.token.takeLast(6)}"
+                                )
+                                showToast(if (ok) "Saved MP4 to Movies/Lookout" else "Could not save to Gallery")
+                            }
+                        },
                         onOpenPublishSheet = { url -> webSheet = WebSheetRequest("Publish Timelapse", url) },
-                        onOpenExternal = { openExternalUrl(it) },
                         onCopyLink = { copyToClipboard("Timelapse URL", it) },
                         onRecordAndLaunchApp = { app -> startRecordingForWorkspace(app.packageName) },
-                        onGoToConnect = { activeTab = AppTab.CONNECT }
+                        onGoToConnect = { activeTab = AppTab.CONNECT },
+                        onGoToAllApps = { activeTab = AppTab.APPS }
                     )
 
-                    AppTab.CODE -> CodeWorkspacesTab(
-                        workspaces = codingWorkspaces,
+                    AppTab.APPS -> AllAppsWorkspaceTab(
+                        apps = allApps,
                         recorder = recorder,
                         hasLinkedCloud = linkedPrograms.isNotEmpty(),
                         onRecordAndLaunch = { app -> startRecordingForWorkspace(app.packageName) },
-                        onLaunchOnly = { app -> launchWorkspacePackage(app.packageName) },
                         onStartLocalRecordAndLaunch = { app -> startLocalOfflineSession(app.packageName) },
+                        onLaunchOnly = { app -> launchWorkspacePackage(app.packageName) },
+                        onTogglePin = { app ->
+                            CodingWorkspaceRegistry.togglePin(context, app.packageName)
+                            reloadInstalledApps()
+                            showToast(if (app.isPinned) "Unpinned ${app.displayName}" else "Pinned ${app.displayName} to Studio")
+                        },
                         onRefreshApps = {
-                            codingWorkspaces = CodingWorkspaceRegistry.discoverWorkspaces(context)
-                            showToast("Refreshed installed code editors")
+                            reloadInstalledApps()
+                            showToast("Refreshed installed apps")
                         }
                     )
 
                     AppTab.LIBRARY -> LibraryTab(
                         sessions = savedSessions,
-                        onOpenVideo = { openExternalUrl(it) },
+                        onOpenVideo = { s, url ->
+                            openVideoInApp(
+                                videoTarget = url,
+                                title = "${s.programName} #${s.token.takeLast(6).uppercase()}",
+                                frames = s.screenshotCount
+                            )
+                        },
                         onPublish = { url -> webSheet = WebSheetRequest("Publish Timelapse", url) },
                         onCopyUrl = { copyToClipboard("Video URL", it) },
                         onDelete = { token ->
@@ -686,10 +779,8 @@ private fun LookoutRootApp(
             }
         }
 
-        // Yuma-style Floating Frosted Glass Pill Navigation Dock
         YumaFloatingNavDock(
             activeTab = activeTab,
-            libraryCount = savedSessions.size,
             hasLinked = linkedPrograms.isNotEmpty(),
             onSelectTab = { activeTab = it },
             modifier = Modifier
@@ -699,7 +790,6 @@ private fun LookoutRootApp(
         )
     }
 
-    // In-App WebView Sheet for PKCE Pairing & Lapse Publish
     webSheet?.let { req ->
         InAppWebSheet(
             title = req.title,
@@ -716,12 +806,37 @@ private fun LookoutRootApp(
         )
     }
 
-    // Full-Screen Uncropped Lightbox Preview Modal
     lightboxFrame?.let { bytes ->
         FullScreenFrameLightbox(
             jpegBytes = bytes,
             onShare = { shareLatestFrame() },
             onDismiss = { lightboxFrame = null }
+        )
+    }
+
+    videoPlayer?.let { vp ->
+        InAppVideoPlayerDialog(
+            title = vp.title,
+            videoUri = vp.uri,
+            subtitle = vp.subtitle,
+            canSaveToGallery = vp.localFile != null,
+            onSaveToGallery = vp.localFile?.let { f ->
+                {
+                    scope.launch {
+                        val ok = LocalTimelapseEncoder.saveMp4ToGallery(
+                            context,
+                            f,
+                            "Lookout_${System.currentTimeMillis()}"
+                        )
+                        showToast(if (ok) "Saved to Movies/Lookout" else "Gallery save failed")
+                    }
+                }
+            },
+            onShareVideo = vp.localFile?.let { f ->
+                { shareFile(f, "video/mp4", "Share Lookout Timelapse") }
+            },
+            onOpenExternal = vp.externalUrl?.let { ext -> { openExternalUrl(ext) } },
+            onDismiss = { videoPlayer = null }
         )
     }
 }
@@ -731,6 +846,7 @@ private fun YumaTopHeader(
     status: SessionLifecycleStatus,
     linkedCount: Int,
     isLocalMode: Boolean,
+    orientationLabel: String,
     onAvatarClick: () -> Unit
 ) {
     val greeting = remember {
@@ -783,9 +899,9 @@ private fun YumaTopHeader(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = when {
-                    isLocalMode -> "Lookout • Local Offline Studio"
-                    linkedCount > 0 -> "Lookout • Cloud Paired ($linkedCount) • Full Screen"
-                    else -> "Lookout • Code & Screen Timelapse Studio"
+                    isLocalMode -> "Lookout • Local Studio • $orientationLabel"
+                    linkedCount > 0 -> "Lookout • Paired ($linkedCount) • Auto-Rotate"
+                    else -> "Lookout • Full-Screen Timelapse Studio"
                 },
                 color = LookoutPalette.InkSecondary,
                 fontSize = 12.sp,
@@ -824,7 +940,6 @@ private fun YumaTopHeader(
                 }
             }
 
-            // Cyberpunk Anime Girl Mascot Avatar (Yuma-style top-right badge)
             Box(
                 modifier = Modifier
                     .size(42.dp)
@@ -856,9 +971,11 @@ private fun StudioTab(
     onSelectSource: (CaptureSource) -> Unit,
     screenScope: ScreenCaptureScope,
     onSelectScreenScope: (ScreenCaptureScope) -> Unit,
+    localIntervalSec: Int,
+    onSelectLocalInterval: (Int) -> Unit,
     programs: List<LookoutProgram>,
     linkedPrograms: List<LinkedProgram>,
-    installedWorkspaces: List<CodingWorkspaceApp>,
+    quickApps: List<CodingWorkspaceApp>,
     isBusy: Boolean,
     onInstantStart: (LookoutProgram) -> Unit,
     onStartLocal: () -> Unit,
@@ -869,11 +986,13 @@ private fun StudioTab(
     onRefreshStatus: () -> Unit,
     onOpenLightbox: (ByteArray) -> Unit,
     onShareFrame: () -> Unit,
+    onWatchMp4: (String) -> Unit,
+    onSaveMp4ToGallery: (String) -> Unit,
     onOpenPublishSheet: (String) -> Unit,
-    onOpenExternal: (String) -> Unit,
     onCopyLink: (String) -> Unit,
     onRecordAndLaunchApp: (CodingWorkspaceApp) -> Unit,
-    onGoToConnect: () -> Unit
+    onGoToConnect: () -> Unit,
+    onGoToAllApps: () -> Unit
 ) {
     val isLive = recorder.status == SessionLifecycleStatus.ACTIVE
     val isPaused = recorder.status == SessionLifecycleStatus.PAUSED
@@ -888,7 +1007,7 @@ private fun StudioTab(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 132.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Primary Studio Monitor Card (Uncropped ContentScale.Fit + Tap to Expand)
+        // 1. Primary Studio Monitor Card
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -906,7 +1025,7 @@ private fun StudioTab(
                             val telemetryLine = buildString {
                                 append(recorder.status.raw.uppercase())
                                 append(" • ")
-                                append(if (recorder.isLocalMode) "LOCAL" else recorder.mode.name)
+                                append(if (recorder.isLocalMode) "LOCAL ${recorder.localIntervalSec}s" else recorder.mode.name)
                                 recorder.lastUploadLatencyMs?.let { append(" • ${it}ms") }
                             }
                             Text(
@@ -927,7 +1046,6 @@ private fun StudioTab(
                             )
                         }
 
-                        // Next capture countdown ring
                         Surface(
                             shape = CircleShape,
                             color = LookoutPalette.BgSurface,
@@ -961,7 +1079,6 @@ private fun StudioTab(
 
                     Spacer(Modifier.height(14.dp))
 
-                    // Uncropped Full-Screen Preview Monitor
                     val previewBitmap = remember(recorder.latestPreviewJpeg) {
                         recorder.latestPreviewJpeg?.let { bytes ->
                             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
@@ -988,7 +1105,6 @@ private fun StudioTab(
                                     .fillMaxWidth()
                                     .heightIn(min = 210.dp, max = 330.dp)
                             )
-                            // Top-left resolution pill
                             if (recorder.latestFrameWidth > 0 && recorder.latestFrameHeight > 0) {
                                 Surface(
                                     modifier = Modifier
@@ -998,7 +1114,7 @@ private fun StudioTab(
                                     color = Color(0xB306090B)
                                 ) {
                                     Text(
-                                        text = "${recorder.latestFrameWidth}×${recorder.latestFrameHeight} • FULL",
+                                        text = "${recorder.latestFrameWidth}×${recorder.latestFrameHeight} • ${recorder.orientationLabel}",
                                         color = LookoutPalette.Cyan,
                                         fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace,
@@ -1006,7 +1122,6 @@ private fun StudioTab(
                                     )
                                 }
                             }
-                            // Top-right expand hint
                             Surface(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -1036,14 +1151,14 @@ private fun StudioTab(
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    text = "Full-Screen Monitor Standby",
+                                    text = "Full-Screen Auto-Rotate Monitor",
                                     color = LookoutPalette.InkPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "Captures your entire mobile screen edge-to-edge with zero black frames.",
+                                    text = "Adapts live between portrait & landscape and stitches playable MP4s.",
                                     color = LookoutPalette.InkSecondary,
                                     fontSize = 12.sp
                                 )
@@ -1051,7 +1166,6 @@ private fun StudioTab(
                         }
                     }
 
-                    // Live Filmstrip (Uncropped thumbnails, zero black frames)
                     if (recorder.recentFrames.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1086,7 +1200,6 @@ private fun StudioTab(
 
                     Spacer(Modifier.height(14.dp))
 
-                    // 3 Telemetry Stat Tiles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1111,7 +1224,7 @@ private fun StudioTab(
             }
         }
 
-        // 2. Capture Source & Full-Screen vs Single-App Scope Selector
+        // 2. Capture Source, Scope & Local Cadence Controls
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(
@@ -1173,10 +1286,36 @@ private fun StudioTab(
                         )
                     }
                 }
+
+                // Local Studio capture cadence selector
+                if (!isRecording) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Local Speed:",
+                            color = LookoutPalette.InkSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                        listOf(2, 5, 10, 30).forEach { sec ->
+                            ScopeToggleChip(
+                                label = "${sec}s",
+                                selected = localIntervalSec == sec,
+                                enabled = true,
+                                onClick = { onSelectLocalInterval(sec) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // 3. Primary Action Controls (Start / Pause-Resume-Stop / Local Offline)
+        // 3. Primary Action Controls
         item {
             if (isRecording) {
                 Row(
@@ -1223,9 +1362,9 @@ private fun StudioTab(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (recorder.isLocalMode) "Finish Local" else "Stop & Compile",
+                            text = if (recorder.isLocalMode) "Stop & Render MP4" else "Stop & Compile",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
+                            fontSize = 14.sp
                         )
                     }
                 }
@@ -1282,7 +1421,6 @@ private fun StudioTab(
                         }
                     }
 
-                    // Always-available Local Offline Studio Mode button (works without Lapse!)
                     OutlinedButton(
                         onClick = onStartLocal,
                         enabled = !isBusy,
@@ -1303,13 +1441,13 @@ private fun StudioTab(
                             modifier = Modifier.size(17.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("Record Locally (Offline • Instant 10s)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("Record Locally (${localIntervalSec}s • On-Device MP4)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                 }
             }
         }
 
-        // 4. Honest Compilation & Publish Panel (Zero 3-minute stuck spinner!)
+        // 4. Compilation, Built-In MP4 Player & Publish Panel
         if (isPostStop && recorder.token.isNotBlank()) {
             item {
                 CompilationStatusCard(
@@ -1317,24 +1455,38 @@ private fun StudioTab(
                     isBusy = isBusy,
                     onRefreshStatus = onRefreshStatus,
                     onPublish = { url -> onOpenPublishSheet(url) },
-                    onOpenVideo = { onOpenExternal(it) },
+                    onWatchMp4 = onWatchMp4,
+                    onSaveMp4ToGallery = onSaveMp4ToGallery,
                     onCopyVideo = { onCopyLink(it) },
                     onShareFrame = onShareFrame
                 )
             }
         }
 
-        // 5. Yuma-style 2-Column Quick-Launch Coding Workspaces Grid
-        if (installedWorkspaces.isNotEmpty()) {
+        // 5. Yuma-style 2-Column Quick Record & Launch Grid (Pinned + Dev Apps with real icons!)
+        if (quickApps.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Quick Record & Code",
-                        color = LookoutPalette.InkPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    val rows = installedWorkspaces.take(6).chunked(2)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Quick Record & Launch",
+                            color = LookoutPalette.InkPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "All Apps →",
+                            color = LookoutPalette.Cyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable(onClick = onGoToAllApps)
+                        )
+                    }
+                    val rows = quickApps.chunked(2)
                     rows.forEach { pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1364,7 +1516,8 @@ private fun CompilationStatusCard(
     isBusy: Boolean,
     onRefreshStatus: () -> Unit,
     onPublish: (String) -> Unit,
-    onOpenVideo: (String) -> Unit,
+    onWatchMp4: (String) -> Unit,
+    onSaveMp4ToGallery: (String) -> Unit,
     onCopyVideo: (String) -> Unit,
     onShareFrame: () -> Unit
 ) {
@@ -1374,8 +1527,11 @@ private fun CompilationStatusCard(
         recorder.isCompilingPollActive
     val isShortCloudClip = !recorder.isLocalMode && (recorder.screenshotCount < 2 || recorder.trackedSeconds < 60)
 
+    // Prefer local stitched MP4 when present so Watch MP4 ALWAYS loops smoothly in-app!
+    val playableMp4 = recorder.localMp4Path ?: recorder.compiledVideoUrl
+
     val borderCol = when {
-        isComplete -> LookoutPalette.Mint.copy(alpha = 0.5f)
+        isComplete || playableMp4 != null -> LookoutPalette.Mint.copy(alpha = 0.5f)
         recorder.status == SessionLifecycleStatus.FAILED -> LookoutPalette.Crimson.copy(alpha = 0.55f)
         else -> LookoutPalette.Cyan.copy(alpha = 0.45f)
     }
@@ -1403,21 +1559,32 @@ private fun CompilationStatusCard(
                         Icon(
                             imageVector = LookoutIcons.CheckCircle,
                             contentDescription = null,
-                            tint = if (isComplete) LookoutPalette.Mint else LookoutPalette.Amber,
+                            tint = if (isComplete || playableMp4 != null) LookoutPalette.Mint else LookoutPalette.Amber,
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    Text(
-                        text = when {
-                            recorder.isLocalMode -> "Local Session Saved (${recorder.screenshotCount} frames)"
-                            isComplete -> "Timelapse Compiled & Ready"
-                            recorder.status == SessionLifecycleStatus.FAILED -> "Compilation Failed"
-                            else -> "Compiling on Server..."
-                        },
-                        color = LookoutPalette.InkPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column {
+                        Text(
+                            text = when {
+                                recorder.isLocalMode && playableMp4 != null -> "MP4 Ready (${recorder.screenshotCount} frames • %.1fs)".format(recorder.encodedDurationSec)
+                                recorder.isLocalMode -> "Local Session Saved (${recorder.screenshotCount} frames)"
+                                isComplete -> "Timelapse Compiled & Ready"
+                                recorder.status == SessionLifecycleStatus.FAILED -> "Cloud Compilation Failed"
+                                else -> "Compiling on Cloud Server..."
+                            },
+                            color = LookoutPalette.InkPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (recorder.encodedFps > 0) {
+                            Text(
+                                text = "On-device H.264 MP4 rendered @ ${recorder.encodedFps}fps",
+                                color = LookoutPalette.Cyan,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1428,7 +1595,7 @@ private fun CompilationStatusCard(
                     border = BorderStroke(1.dp, LookoutPalette.Amber.copy(alpha = 0.4f))
                 ) {
                     Text(
-                        text = "Short clip (${recorder.screenshotCount} frame(s), ${recorder.trackedSeconds}s credited). Lapse needs 2+ frames (~60s+) to render a cloud video. For quick captures, use Local Offline mode.",
+                        text = "Short cloud clip (${recorder.screenshotCount} frame(s), ${recorder.trackedSeconds}s credited). Lapse needs 60s+ to compile on cloud, but your local MP4 is ready below.",
                         color = LookoutPalette.InkPrimary,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(10.dp)
@@ -1436,37 +1603,70 @@ private fun CompilationStatusCard(
                 }
             }
 
-            if (!recorder.isLocalMode) {
-                if (isComplete && !recorder.redirectUrl.isNullOrBlank()) {
+            // Primary Watch MP4 button (opens looping In-App Video Player!)
+            if (!playableMp4.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
-                        onClick = { onPublish(recorder.redirectUrl) },
+                        onClick = { onWatchMp4(playableMp4) },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Mint),
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1.2f)
                             .height(48.dp)
                     ) {
-                        Icon(LookoutIcons.ExternalLink, contentDescription = null, tint = Color(0xFF04140D), modifier = Modifier.size(17.dp))
+                        Icon(LookoutIcons.Play, contentDescription = null, tint = Color(0xFF04140D), modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Watch MP4", color = Color(0xFF04140D), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    if (!recorder.localMp4Path.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = { onSaveMp4ToGallery(recorder.localMp4Path) },
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, LookoutPalette.Mint.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                        ) {
+                            Text("Save Gallery", color = LookoutPalette.Mint, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            if (!recorder.isLocalMode) {
+                if (isComplete && !recorder.redirectUrl.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = { onPublish(recorder.redirectUrl) },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, LookoutPalette.Cyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                    ) {
+                        Icon(LookoutIcons.ExternalLink, contentDescription = null, tint = LookoutPalette.Cyan, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Publish to Lapse (In-App)", color = Color(0xFF04140D), fontWeight = FontWeight.Bold)
+                        Text("Publish to Lapse (In-App)", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold)
                     }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Button(
+                        OutlinedButton(
                             onClick = onRefreshStatus,
                             enabled = !isBusy,
                             shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Cyan),
+                            border = BorderStroke(1.dp, LookoutPalette.Cyan.copy(alpha = 0.5f)),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .height(44.dp)
                         ) {
-                            Icon(LookoutIcons.Refresh, contentDescription = null, tint = Color(0xFF041318), modifier = Modifier.size(16.dp))
+                            Icon(LookoutIcons.Refresh, contentDescription = null, tint = LookoutPalette.Cyan, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Refresh Status", color = Color(0xFF041318), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Refresh Cloud", color = LookoutPalette.Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                         if (!recorder.redirectUrl.isNullOrBlank()) {
                             OutlinedButton(
@@ -1475,9 +1675,9 @@ private fun CompilationStatusCard(
                                 border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(46.dp)
+                                    .height(44.dp)
                             ) {
-                                Text("Open Anyway", color = LookoutPalette.InkSecondary, fontSize = 13.sp)
+                                Text("Lapse Panel", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
                             }
                         }
                     }
@@ -1488,15 +1688,7 @@ private fun CompilationStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (!recorder.compiledVideoUrl.isNullOrBlank()) {
-                    OutlinedButton(
-                        onClick = { onOpenVideo(recorder.compiledVideoUrl) },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Watch MP4", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
-                    }
+                if (!recorder.compiledVideoUrl.isNullOrBlank() && recorder.compiledVideoUrl.startsWith("http")) {
                     OutlinedButton(
                         onClick = { onCopyVideo(recorder.compiledVideoUrl) },
                         shape = RoundedCornerShape(12.dp),
@@ -1505,7 +1697,7 @@ private fun CompilationStatusCard(
                     ) {
                         Icon(LookoutIcons.Copy, contentDescription = null, tint = LookoutPalette.InkSecondary, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("Copy Link", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
+                        Text("Copy Cloud Link", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
                     }
                 }
                 OutlinedButton(
@@ -1524,22 +1716,40 @@ private fun CompilationStatusCard(
 }
 
 @Composable
-private fun CodeWorkspacesTab(
-    workspaces: List<CodingWorkspaceApp>,
+private fun AllAppsWorkspaceTab(
+    apps: List<CodingWorkspaceApp>,
     recorder: RecorderUiState,
     hasLinkedCloud: Boolean,
     onRecordAndLaunch: (CodingWorkspaceApp) -> Unit,
-    onLaunchOnly: (CodingWorkspaceApp) -> Unit,
     onStartLocalRecordAndLaunch: (CodingWorkspaceApp) -> Unit,
+    onLaunchOnly: (CodingWorkspaceApp) -> Unit,
+    onTogglePin: (CodingWorkspaceApp) -> Unit,
     onRefreshApps: () -> Unit
 ) {
-    val installed = workspaces.filter { it.installed }
-    val suggested = workspaces.filterNot { it.installed }
+    var searchQuery by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(AppFilter.DEV_AND_PINNED) }
+
+    val filteredApps = remember(apps, searchQuery, filter) {
+        val q = searchQuery.trim().lowercase()
+        apps.filter { app ->
+            val matchesQuery = q.isBlank() ||
+                app.displayName.lowercase().contains(q) ||
+                app.packageName.lowercase().contains(q) ||
+                app.category.lowercase().contains(q)
+            val matchesFilter = when {
+                q.isNotBlank() -> true // Searching searches ALL installed apps!
+                filter == AppFilter.DEV_AND_PINNED -> app.isPinned || app.isDevPriority
+                filter == AppFilter.PINNED_ONLY -> app.isPinned
+                else -> true
+            }
+            matchesQuery && matchesFilter
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 132.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
             Row(
@@ -1549,13 +1759,13 @@ private fun CodeWorkspacesTab(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Android Code Editors",
+                        text = "Record Any App (${apps.size})",
                         color = LookoutPalette.InkPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "1-tap full-screen timelapse recording while coding on mobile.",
+                        text = "Pin any code editor, browser, or creative app to Studio.",
                         color = LookoutPalette.InkSecondary,
                         fontSize = 12.sp
                     )
@@ -1566,7 +1776,53 @@ private fun CodeWorkspacesTab(
             }
         }
 
-        if (installed.isEmpty()) {
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                singleLine = true,
+                placeholder = { Text("Search all installed apps (Termux, Code Studio, Chrome...)", color = LookoutPalette.InkMuted, fontSize = 12.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = LookoutPalette.Cyan,
+                    unfocusedBorderColor = LookoutPalette.BorderHairline,
+                    focusedTextColor = LookoutPalette.InkPrimary,
+                    unfocusedTextColor = LookoutPalette.InkPrimary
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ScopeToggleChip(
+                    label = "Code & Dev",
+                    selected = filter == AppFilter.DEV_AND_PINNED,
+                    enabled = true,
+                    onClick = { filter = AppFilter.DEV_AND_PINNED },
+                    modifier = Modifier.weight(1f)
+                )
+                ScopeToggleChip(
+                    label = "Pinned",
+                    selected = filter == AppFilter.PINNED_ONLY,
+                    enabled = true,
+                    onClick = { filter = AppFilter.PINNED_ONLY },
+                    modifier = Modifier.weight(1f)
+                )
+                ScopeToggleChip(
+                    label = "All Apps",
+                    selected = filter == AppFilter.ALL_APPS,
+                    enabled = true,
+                    onClick = { filter = AppFilter.ALL_APPS },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (filteredApps.isEmpty()) {
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -1574,7 +1830,8 @@ private fun CodeWorkspacesTab(
                     border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
                 ) {
                     Text(
-                        text = "No supported code editors detected yet. Install Termux, Android Code Studio, Code Editor, or Replit and tap refresh.",
+                        text = if (filter == AppFilter.PINNED_ONLY) "No pinned apps yet. Tap Pin on any app under All Apps or Code & Dev."
+                        else "No matching apps found.",
                         color = LookoutPalette.InkSecondary,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp)
@@ -1582,12 +1839,15 @@ private fun CodeWorkspacesTab(
                 }
             }
         } else {
-            items(installed, key = { it.packageName }) { app ->
+            items(filteredApps, key = { it.packageName }) { app ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
                     color = LookoutPalette.GlassCard,
-                    border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
+                    border = BorderStroke(
+                        1.dp,
+                        if (app.isPinned) LookoutPalette.Cyan.copy(alpha = 0.45f) else LookoutPalette.BorderHairline
+                    )
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
@@ -1595,27 +1855,33 @@ private fun CodeWorkspacesTab(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(app.accentColor.copy(alpha = 0.16f))
-                                    .border(1.dp, app.accentColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = LookoutIcons.CodeTerminal,
-                                    contentDescription = null,
-                                    tint = app.accentColor,
-                                    modifier = Modifier.size(20.dp)
+                            if (app.iconBitmap != null) {
+                                Image(
+                                    bitmap = app.iconBitmap,
+                                    contentDescription = app.displayName,
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(RoundedCornerShape(11.dp))
                                 )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(app.accentColor.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(LookoutIcons.CodeTerminal, contentDescription = null, tint = app.accentColor, modifier = Modifier.size(20.dp))
+                                }
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = app.displayName,
                                     color = LookoutPalette.InkPrimary,
                                     fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = "${app.category} • ${app.packageName}",
@@ -1623,6 +1889,14 @@ private fun CodeWorkspacesTab(
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = { onTogglePin(app) }) {
+                                Text(
+                                    text = if (app.isPinned) "Pinned" else "Pin",
+                                    color = if (app.isPinned) LookoutPalette.Cyan else LookoutPalette.InkSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
@@ -1637,13 +1911,13 @@ private fun CodeWorkspacesTab(
                                 colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
                                 modifier = Modifier
                                     .weight(1.3f)
-                                    .height(42.dp)
+                                    .height(40.dp)
                             ) {
-                                Icon(LookoutIcons.RecordLens, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Icon(LookoutIcons.RecordLens, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (recorder.status == SessionLifecycleStatus.ACTIVE) "Switch to Editor"
-                                    else if (hasLinkedCloud) "Record & Launch"
+                                    text = if (recorder.status == SessionLifecycleStatus.ACTIVE) "Switch App"
+                                    else if (hasLinkedCloud) "Record & Open"
                                     else "Local Record & Open",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold
@@ -1656,9 +1930,9 @@ private fun CodeWorkspacesTab(
                                     border = BorderStroke(1.dp, LookoutPalette.Cyan.copy(alpha = 0.4f)),
                                     modifier = Modifier
                                         .weight(0.9f)
-                                        .height(42.dp)
+                                        .height(40.dp)
                                 ) {
-                                    Text("Offline", color = LookoutPalette.Cyan, fontSize = 12.sp)
+                                    Text("Local MP4", color = LookoutPalette.Cyan, fontSize = 12.sp)
                                 }
                             } else {
                                 OutlinedButton(
@@ -1667,44 +1941,12 @@ private fun CodeWorkspacesTab(
                                     border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
                                     modifier = Modifier
                                         .weight(0.8f)
-                                        .height(42.dp)
+                                        .height(40.dp)
                                 ) {
                                     Text("Open", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        if (suggested.isNotEmpty()) {
-            item {
-                Text(
-                    text = "Also Supported on Android",
-                    color = LookoutPalette.InkSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 6.dp)
-                )
-            }
-            items(suggested, key = { it.packageName }) { app ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = LookoutPalette.BgElevated.copy(alpha = 0.7f),
-                    border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column {
-                            Text(app.displayName, color = LookoutPalette.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Text(app.category, color = LookoutPalette.InkMuted, fontSize = 11.sp)
-                        }
-                        Text("Not installed", color = LookoutPalette.InkMuted, fontSize = 11.sp)
                     }
                 }
             }
@@ -1715,7 +1957,7 @@ private fun CodeWorkspacesTab(
 @Composable
 private fun LibraryTab(
     sessions: List<SavedSession>,
-    onOpenVideo: (String) -> Unit,
+    onOpenVideo: (SavedSession, String) -> Unit,
     onPublish: (String) -> Unit,
     onCopyUrl: (String) -> Unit,
     onDelete: (String) -> Unit
@@ -1741,7 +1983,7 @@ private fun LibraryTab(
                     border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
                 ) {
                     Text(
-                        text = "Your cloud and local coding timelapses appear here automatically.",
+                        text = "Your cloud and local MP4 timelapses appear here automatically.",
                         color = LookoutPalette.InkSecondary,
                         fontSize = 13.sp,
                         modifier = Modifier.padding(16.dp)
@@ -1782,32 +2024,34 @@ private fun LibraryTab(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (s.status == SessionLifecycleStatus.COMPLETE && !s.redirectUrl.isNullOrBlank()) {
+                            if (!s.videoUrl.isNullOrBlank()) {
                                 Button(
-                                    onClick = { onPublish(s.redirectUrl) },
+                                    onClick = { onOpenVideo(s, s.videoUrl) },
                                     shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Mint),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Publish", color = Color(0xFF04140D), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text("Watch MP4", color = Color(0xFF04140D), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                                if (s.videoUrl.startsWith("http")) {
+                                    OutlinedButton(
+                                        onClick = { onCopyUrl(s.videoUrl) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Copy", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
+                                    }
                                 }
                             }
-                            if (!s.videoUrl.isNullOrBlank()) {
+                            if (s.status == SessionLifecycleStatus.COMPLETE && !s.redirectUrl.isNullOrBlank()) {
                                 OutlinedButton(
-                                    onClick = { onOpenVideo(s.videoUrl) },
+                                    onClick = { onPublish(s.redirectUrl) },
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
+                                    border = BorderStroke(1.dp, LookoutPalette.Cyan.copy(alpha = 0.5f)),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Watch MP4", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { onCopyUrl(s.videoUrl) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                ) {
-                                    Text("Copy", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
+                                    Text("Publish", color = LookoutPalette.Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -1877,7 +2121,6 @@ private fun ConnectTab(
             )
         }
 
-        // Local Offline Studio Card
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -1892,7 +2135,7 @@ private fun ConnectTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Local Offline Studio", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text("No Lapse account needed. Captures full-screen frames locally every 10s.", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
+                        Text("No account needed. Renders playable H.264 MP4s on-device.", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
                     }
                     Button(
                         onClick = onStartLocalStudio,
@@ -1957,7 +2200,6 @@ private fun ConnectTab(
             }
         }
 
-        // Manual Session Link / Token Paste
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -1999,7 +2241,6 @@ private fun ConnectTab(
 @Composable
 private fun YumaFloatingNavDock(
     activeTab: AppTab,
-    libraryCount: Int,
     hasLinked: Boolean,
     onSelectTab: (AppTab) -> Unit,
     modifier: Modifier = Modifier
@@ -2027,15 +2268,15 @@ private fun YumaFloatingNavDock(
                 modifier = Modifier.weight(1f)
             )
             NavDockItem(
-                label = "Code",
+                label = "Apps",
                 icon = LookoutIcons.CodeTerminal,
-                selected = activeTab == AppTab.CODE,
+                selected = activeTab == AppTab.APPS,
                 accent = LookoutPalette.Cyan,
-                onClick = { onSelectTab(AppTab.CODE) },
+                onClick = { onSelectTab(AppTab.APPS) },
                 modifier = Modifier.weight(1f)
             )
             NavDockItem(
-                label = if (libraryCount > 0) "Library" else "Library",
+                label = "Library",
                 icon = LookoutIcons.Filmstrip,
                 selected = activeTab == AppTab.LIBRARY,
                 accent = LookoutPalette.Mint,
@@ -2104,26 +2345,34 @@ private fun YumaCompactWorkspaceTile(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp),
         color = LookoutPalette.GlassCard,
-        border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
+        border = BorderStroke(
+            1.dp,
+            if (app.isPinned) LookoutPalette.Cyan.copy(alpha = 0.4f) else LookoutPalette.BorderHairline
+        )
     ) {
         Row(
             modifier = Modifier.padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(app.accentColor.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = LookoutIcons.CodeTerminal,
-                    contentDescription = null,
-                    tint = app.accentColor,
-                    modifier = Modifier.size(17.dp)
+            if (app.iconBitmap != null) {
+                Image(
+                    bitmap = app.iconBitmap,
+                    contentDescription = app.displayName,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
                 )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(app.accentColor.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(LookoutIcons.CodeTerminal, contentDescription = null, tint = app.accentColor, modifier = Modifier.size(17.dp))
+                }
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -2233,7 +2482,7 @@ private fun ScopeToggleChip(
         )
     ) {
         Box(
-            modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(

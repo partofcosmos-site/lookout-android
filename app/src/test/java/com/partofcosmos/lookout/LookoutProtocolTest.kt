@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout
 
+import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.LookoutApiClient
@@ -35,17 +36,30 @@ class LookoutProtocolTest {
 
     @Test
     fun fullScreenScaler_preservesPortraitAndLandscapeAspectRatioWithoutCropping() {
-        // Galaxy M56 portrait 1080x2340 -> should scale long edge to 1280, width ~590 (not squashed to 498x1080)
         val (pw, ph) = LookoutCaptureService.scaleByLongEdge(1080, 2340, 1280)
         assertEquals(1280, ph)
         assertTrue(pw in 588..592)
         assertEquals(0, pw % 2)
         assertEquals(0, ph % 2)
 
-        // Landscape 2340x1080 -> 1280x590
         val (lw, lh) = LookoutCaptureService.scaleByLongEdge(2340, 1080, 1280)
         assertEquals(1280, lw)
         assertTrue(lh in 588..592)
+    }
+
+    @Test
+    fun localTimelapseEncoder_adaptiveFpsAnd16pxAlignmentAreValid() {
+        assertEquals(1, LocalTimelapseEncoder.chooseAdaptiveFps(2))
+        assertEquals(2, LocalTimelapseEncoder.chooseAdaptiveFps(10))
+        assertEquals(5, LocalTimelapseEncoder.chooseAdaptiveFps(30))
+        assertEquals(10, LocalTimelapseEncoder.chooseAdaptiveFps(80))
+        assertEquals(15, LocalTimelapseEncoder.chooseAdaptiveFps(200))
+
+        val w = LocalTimelapseEncoder.alignTo16(590)
+        val h = LocalTimelapseEncoder.alignTo16(1080)
+        assertEquals(0, w % 16)
+        assertEquals(0, h % 16)
+        assertTrue(w >= 320 && h >= 320)
     }
 
     @Test
@@ -186,7 +200,7 @@ class LookoutProtocolTest {
     fun autoUpdater_comparesSemanticVersionsCorrectly() {
         assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.0"))
         assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.3.1"))
-        assertTrue(GitHubAutoUpdater.isNewerVersion("0.6.1", "v1.0.0"))
+        assertTrue(GitHubAutoUpdater.isNewerVersion("1.0.0", "v1.1.0"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0", "v0.3.0-beta"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.2.9"))
     }

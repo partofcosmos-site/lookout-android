@@ -10,6 +10,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageFormat
@@ -30,6 +31,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.partofcosmos.lookout.BuildConfig
@@ -81,10 +83,15 @@ data class RecorderUiState(
     val latestFrameWidth: Int = 0,
     val latestFrameHeight: Int = 0,
     val latestFramePath: String? = null,
+    val localMp4Path: String? = null,
+    val encodedDurationSec: Float = 0f,
+    val encodedFps: Int = 0,
+    val orientationLabel: String = "PORTRAIT",
     val recentFrames: List<ByteArray> = emptyList(),
     val compiledVideoUrl: String? = null,
     val redirectUrl: String? = null,
     val isLocalMode: Boolean = false,
+    val localIntervalSec: Int = 5,
     val isCompilingPollActive: Boolean = false,
     val skippedBlankFrames: Int = 0
 )
@@ -97,15 +104,21 @@ class LookoutCaptureService : Service() {
     )
     private val ratchet = SessionTimerRatchet()
 
+    private val captureLock = Any()
     private var mediaProjection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var currentCaptureW: Int = 0
+    private var currentCaptureH: Int = 0
+    private var currentCaptureDpi: Int = 0
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var activeCameraId: String? = null
     private var activeMode: CaptureMode = CaptureMode.SCREEN
+    private var localCadenceMs: Long = 5_000L
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val lifecycleMutex = Mutex()
@@ -115,11 +128,20 @@ class LookoutCaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (activeMode == CaptureMode.SCREEN && virtualDisplay != null) {
+            scope.launch { syncVirtualDisplayOrientationIfNeeded() }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_SCREEN -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
+                localCadenceMs = intervalSec * 1000L
                 val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
@@ -128,13 +150,15 @@ class LookoutCaptureService : Service() {
                 }
                 if (data == null) return START_NOT_STICKY
                 startForegroundCompat("Recording full screen • 00:00", isCamera = false, isPaused = false)
-                startScreenSession(token, resultCode, data)
+                startScreenSession(token, resultCode, data, intervalSec)
             }
             ACTION_START_CAMERA -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
+                val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
+                localCadenceMs = intervalSec * 1000L
                 startForegroundCompat("Recording camera • 00:00", isCamera = true, isPaused = false)
-                startCameraSession(token, useFront)
+                startCameraSession(token, useFront, intervalSec)
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
             ACTION_RESUME -> scope.launch { resumeActiveSession() }
@@ -222,7 +246,7 @@ class LookoutCaptureService : Service() {
         wakeLock = null
     }
 
-    private fun resetStateIfNewToken(token: String, mode: CaptureMode) {
+    private fun resetStateIfNewToken(token: String, mode: CaptureMode, intervalSec: Int) {
         val isNew = activeToken != null && activeToken != token
         val isLocal = LookoutApiClient.isLocalToken(token)
         if (isNew || _state.value.token != token) {
@@ -232,17 +256,13 @@ class LookoutCaptureService : Service() {
                     token = token,
                     mode = mode,
                     status = SessionLifecycleStatus.ACTIVE,
-                    isLocalMode = isLocal
+                    isLocalMode = isLocal,
+                    localIntervalSec = intervalSec
                 )
             }
         }
     }
 
-    /**
-     * Computes full physical screen dimensions (edge-to-edge including status & navigation bars)
-     * and scales proportionally by max long edge (1280px) so portrait & landscape mobile screens
-     * are never cropped or squashed.
-     */
     private fun computeFullScreenCaptureSize(): Pair<Int, Int> {
         val (rawW, rawH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val wm = getSystemService(WindowManager::class.java)
@@ -255,9 +275,64 @@ class LookoutCaptureService : Service() {
         return scaleByLongEdge(rawW, rawH, MAX_CAPTURE_LONG_EDGE)
     }
 
-    private fun startScreenSession(token: String, resultCode: Int, data: Intent) {
+    /**
+     * Dynamically resizes VirtualDisplay + ImageReader whenever the device rotates
+     * between portrait and landscape mid-session, with thread-safe captureLock isolation.
+     */
+    private fun syncVirtualDisplayOrientationIfNeeded(): Boolean {
+        val vd = virtualDisplay ?: return false
+        val (newW, newH) = computeFullScreenCaptureSize()
+        val newDpi = resources.displayMetrics.densityDpi
+        if (newW == currentCaptureW && newH == currentCaptureH) return false
+
+        synchronized(captureLock) {
+            if (newW == currentCaptureW && newH == currentCaptureH) return false
+            val oldReader = imageReader
+            val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 3)
+            runCatching {
+                vd.resize(newW, newH, newDpi)
+                vd.surface = newReader.surface
+                imageReader = newReader
+                currentCaptureW = newW
+                currentCaptureH = newH
+                currentCaptureDpi = newDpi
+                oldReader?.close()
+                _state.update {
+                    it.copy(orientationLabel = if (newW > newH) "LANDSCAPE" else "PORTRAIT")
+                }
+            }.onFailure {
+                runCatching { newReader.close() }
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun registerDisplayRotationListener() {
+        val dm = getSystemService(DisplayManager::class.java)
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY && activeMode == CaptureMode.SCREEN) {
+                    scope.launch { syncVirtualDisplayOrientationIfNeeded() }
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+    }
+
+    private fun unregisterDisplayRotationListener() {
+        displayListener?.let { l ->
+            runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(l) }
+        }
+        displayListener = null
+    }
+
+    private fun startScreenSession(token: String, resultCode: Int, data: Intent, intervalSec: Int) {
         teardownCaptureResources()
-        resetStateIfNewToken(token, CaptureMode.SCREEN)
+        resetStateIfNewToken(token, CaptureMode.SCREEN, intervalSec)
         activeToken = token
         activeMode = CaptureMode.SCREEN
 
@@ -287,17 +362,23 @@ class LookoutCaptureService : Service() {
         val (targetW, targetH) = computeFullScreenCaptureSize()
         val densityDpi = resources.displayMetrics.densityDpi
 
-        imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 3)
-        virtualDisplay = projection.createVirtualDisplay(
-            "LookoutFullScreen",
-            targetW,
-            targetH,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
-            null,
-            null
-        )
+        synchronized(captureLock) {
+            currentCaptureW = targetW
+            currentCaptureH = targetH
+            currentCaptureDpi = densityDpi
+            imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 3)
+            virtualDisplay = projection.createVirtualDisplay(
+                "LookoutFullScreen",
+                targetW,
+                targetH,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                null
+            )
+        }
+        registerDisplayRotationListener()
 
         acquireWakeLock()
         ratchet.startTicking()
@@ -307,6 +388,8 @@ class LookoutCaptureService : Service() {
                 mode = CaptureMode.SCREEN,
                 status = SessionLifecycleStatus.ACTIVE,
                 isLocalMode = LookoutApiClient.isLocalToken(token),
+                localIntervalSec = intervalSec,
+                orientationLabel = if (targetW > targetH) "LANDSCAPE" else "PORTRAIT",
                 isCompilingPollActive = false,
                 lastError = null
             )
@@ -315,9 +398,9 @@ class LookoutCaptureService : Service() {
         startCaptureLoop(token, initialWarmupMs = 450L)
     }
 
-    private fun startCameraSession(token: String, useFront: Boolean) {
+    private fun startCameraSession(token: String, useFront: Boolean, intervalSec: Int) {
         teardownCaptureResources()
-        resetStateIfNewToken(token, CaptureMode.CAMERA)
+        resetStateIfNewToken(token, CaptureMode.CAMERA, intervalSec)
         activeToken = token
         activeMode = CaptureMode.CAMERA
 
@@ -350,6 +433,7 @@ class LookoutCaptureService : Service() {
                 mode = CaptureMode.CAMERA,
                 status = SessionLifecycleStatus.ACTIVE,
                 isLocalMode = LookoutApiClient.isLocalToken(token),
+                localIntervalSec = intervalSec,
                 isCompilingPollActive = false,
                 lastError = null
             )
@@ -373,19 +457,20 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private fun persistLocalFrame(token: String, frameIndex: Int, jpegBytes: ByteArray): String? {
+    private fun sessionDirFor(token: String): File {
+        val safe = token.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
+        return File(File(cacheDir, "local_sessions"), safe).apply { mkdirs() }
+    }
+
+    /** Always persists frames locally so Watch MP4 & Save to Gallery work for BOTH local & cloud sessions! */
+    private fun persistFrameToDisk(token: String, frameIndex: Int, jpegBytes: ByteArray): String? {
         return runCatching {
             val sessionsRoot = File(cacheDir, "local_sessions").apply { mkdirs() }
-            val latestFile = File(sessionsRoot, "latest_frame.jpg")
-            latestFile.writeBytes(jpegBytes)
-            if (LookoutApiClient.isLocalToken(token)) {
-                val dir = File(sessionsRoot, token).apply { mkdirs() }
-                val f = File(dir, "frame_%04d.jpg".format(frameIndex))
-                f.writeBytes(jpegBytes)
-                f.absolutePath
-            } else {
-                latestFile.absolutePath
-            }
+            File(sessionsRoot, "latest_frame.jpg").writeBytes(jpegBytes)
+            val dir = sessionDirFor(token)
+            val f = File(dir, "frame_%04d.jpg".format(frameIndex))
+            f.writeBytes(jpegBytes)
+            f.absolutePath
         }.getOrNull()
     }
 
@@ -400,12 +485,12 @@ class LookoutCaptureService : Service() {
                     if (frame != null) {
                         val t0 = System.currentTimeMillis()
                         val newCount = _state.value.screenshotCount + 1
-                        val savedPath = persistLocalFrame(token, newCount, frame.jpegBytes)
+                        val savedPath = persistFrameToDisk(token, newCount, frame.jpegBytes)
 
                         if (isLocal) {
                             val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                             val displaySecs = ratchet.getDisplaySeconds()
-                            val nextIso = Instant.now().plusMillis(LOCAL_CADENCE_MS).toString()
+                            val nextIso = Instant.now().plusMillis(localCadenceMs).toString()
                             _state.update { cur ->
                                 val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                                 cur.copy(
@@ -428,7 +513,7 @@ class LookoutCaptureService : Service() {
                                 "Local Studio • ${SessionTimerRatchet.formatDuration(displaySecs)} • $newCount frames",
                                 isPaused = false
                             )
-                            delay(LOCAL_CADENCE_MS)
+                            delay(localCadenceMs)
                         } else {
                             val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
                             val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -461,7 +546,7 @@ class LookoutCaptureService : Service() {
                             delay(waitMs)
                         }
                     } else {
-                        delay(1_500L)
+                        delay(1_200L)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -495,11 +580,10 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    /**
-     * Retries up to 3 times if the virtual display surface returns a blank/black frame,
-     * preventing black thumbnails from entering the filmstrip or cloud timelapse.
-     */
     private suspend fun grabValidFrameWithRetry(): CapturedFrame? {
+        if (activeMode == CaptureMode.SCREEN && syncVirtualDisplayOrientationIfNeeded()) {
+            delay(350L) // Let rotated surface render before capture
+        }
         repeat(3) { attempt ->
             val frame = when (activeMode) {
                 CaptureMode.SCREEN -> grabScreenFrame()
@@ -512,43 +596,45 @@ class LookoutCaptureService : Service() {
     }
 
     private fun grabScreenFrame(): CapturedFrame? {
-        val reader = imageReader ?: return null
-        val image = reader.acquireLatestImage() ?: return null
-        return try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val bitmap = Bitmap.createBitmap(
-                image.width + rowPadding / pixelStride,
-                image.height,
-                Bitmap.Config.ARGB_8888
-            )
-            bitmap.copyPixelsFromBuffer(buffer)
-            val cropped = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
-            bitmap.recycle()
+        return synchronized(captureLock) {
+            val reader = imageReader ?: return null
+            val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+            try {
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * image.width
+                val bitmap = Bitmap.createBitmap(
+                    image.width + rowPadding / pixelStride,
+                    image.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                bitmap.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
+                bitmap.recycle()
 
-            if (isBlankBitmap(cropped)) {
+                if (isBlankBitmap(cropped)) {
+                    cropped.recycle()
+                    _state.update { it.copy(skippedBlankFrames = it.skippedBlankFrames + 1) }
+                    return null
+                }
+
+                val out = ByteArrayOutputStream()
+                cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                val w = cropped.width
+                val h = cropped.height
                 cropped.recycle()
-                _state.update { it.copy(skippedBlankFrames = it.skippedBlankFrames + 1) }
-                return null
+
+                CapturedFrame(
+                    jpegBytes = out.toByteArray(),
+                    width = w,
+                    height = h,
+                    capturedAtIso = Instant.now().toString()
+                )
+            } finally {
+                runCatching { image.close() }
             }
-
-            val out = ByteArrayOutputStream()
-            cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-            val w = cropped.width
-            val h = cropped.height
-            cropped.recycle()
-
-            CapturedFrame(
-                jpegBytes = out.toByteArray(),
-                width = w,
-                height = h,
-                capturedAtIso = Instant.now().toString()
-            )
-        } finally {
-            image.close()
         }
     }
 
@@ -752,21 +838,44 @@ class LookoutCaptureService : Service() {
         tickerJob = null
         releaseWakeLock()
         try {
-            if (isLocal) {
-                grabValidFrameWithRetry()?.let { frame ->
-                    val newCount = _state.value.screenshotCount + 1
-                    val savedPath = persistLocalFrame(token, newCount, frame.jpegBytes)
-                    _state.update { cur ->
-                        cur.copy(
-                            screenshotCount = newCount,
-                            latestPreviewJpeg = frame.jpegBytes,
-                            latestFrameWidth = frame.width,
-                            latestFrameHeight = frame.height,
-                            latestFramePath = savedPath,
-                            recentFrames = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
-                        )
-                    }
+            // Grab one final frame before releasing VirtualDisplay
+            grabValidFrameWithRetry()?.let { frame ->
+                val newCount = _state.value.screenshotCount + 1
+                val savedPath = persistFrameToDisk(token, newCount, frame.jpegBytes)
+                _state.update { cur ->
+                    cur.copy(
+                        screenshotCount = newCount,
+                        latestPreviewJpeg = frame.jpegBytes,
+                        latestFrameWidth = frame.width,
+                        latestFrameHeight = frame.height,
+                        latestFramePath = savedPath,
+                        recentFrames = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                    )
                 }
+                if (!isLocal) {
+                    runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
+                }
+            }
+
+            teardownCaptureResources()
+
+            // Stitch an on-device MP4 immediately so Watch MP4 ALWAYS works cleanly!
+            updateNotification("Rendering local MP4...", isPaused = true)
+            val encoded = runCatching {
+                LocalTimelapseEncoder.encodeSessionToMp4(sessionDirFor(token))
+            }.getOrNull()
+
+            if (encoded != null) {
+                _state.update {
+                    it.copy(
+                        localMp4Path = encoded.mp4File.absolutePath,
+                        encodedDurationSec = encoded.durationSec,
+                        encodedFps = encoded.fps
+                    )
+                }
+            }
+
+            if (isLocal) {
                 ratchet.onSessionInactive()
                 val secs = ratchet.getDisplaySeconds()
                 _state.update {
@@ -775,15 +884,12 @@ class LookoutCaptureService : Service() {
                         trackedSeconds = secs,
                         displaySeconds = secs,
                         nextCaptureRemainingSec = 0,
+                        compiledVideoUrl = encoded?.mp4File?.absolutePath,
                         isCompilingPollActive = false,
                         lastError = null
                     )
                 }
-                teardownCaptureResources()
             } else {
-                grabValidFrameWithRetry()?.let { frame ->
-                    runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
-                }
                 val stopInfo = api.stopSession(token)
                 ratchet.onSessionInactive(stopInfo.trackedSeconds)
                 _state.update {
@@ -799,8 +905,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                teardownCaptureResources()
-                updateNotification("Compiling timelapse...", isPaused = true)
+                updateNotification("Compiling cloud timelapse...", isPaused = true)
 
                 var latest = stopInfo
                 repeat(30) {
@@ -839,16 +944,21 @@ class LookoutCaptureService : Service() {
     }
 
     private fun teardownCaptureResources() {
+        unregisterDisplayRotationListener()
         releaseWakeLock()
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
+        synchronized(captureLock) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            runCatching { imageReader?.close() }
+            imageReader = null
+            currentCaptureW = 0
+            currentCaptureH = 0
+        }
         mediaProjectionCallback?.let { cb ->
             try { mediaProjection?.unregisterCallback(cb) } catch (_: Throwable) {}
         }
         mediaProjectionCallback = null
-        mediaProjection?.stop()
+        runCatching { mediaProjection?.stop() }
         mediaProjection = null
         cameraThread?.quitSafely()
         cameraThread = null
@@ -868,7 +978,6 @@ class LookoutCaptureService : Service() {
         private const val MAX_FILMSTRIP_FRAMES = 12
         private const val MAX_CAPTURE_LONG_EDGE = 1280
         private const val JPEG_QUALITY = 80
-        private const val LOCAL_CADENCE_MS = 10_000L
 
         const val ACTION_START_SCREEN = "com.partofcosmos.lookout.START_SCREEN"
         const val ACTION_START_CAMERA = "com.partofcosmos.lookout.START_CAMERA"
@@ -880,11 +989,11 @@ class LookoutCaptureService : Service() {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_USE_FRONT_CAMERA = "extra_use_front_camera"
+        const val EXTRA_LOCAL_INTERVAL_SEC = "extra_local_interval_sec"
 
         private val _state = MutableStateFlow(RecorderUiState())
         val state: StateFlow<RecorderUiState> = _state.asStateFlow()
 
-        /** Pure dimension scaler preserving full portrait/landscape aspect ratio with even bounds. */
         fun scaleByLongEdge(rawW: Int, rawH: Int, maxLongEdge: Int = MAX_CAPTURE_LONG_EDGE): Pair<Int, Int> {
             val w = rawW.coerceAtLeast(320)
             val h = rawH.coerceAtLeast(320)
@@ -895,7 +1004,6 @@ class LookoutCaptureService : Service() {
             return targetW to targetH
         }
 
-        /** Pure luma detector: returns true when average luma < 6 (pure black/blank surface). */
         fun isBlankLumaSamples(samples: IntArray): Boolean {
             if (samples.isEmpty()) return true
             var total = 0L

@@ -12,23 +12,12 @@
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
-    <!-- Android Code Editors & Dev Workspaces discovery (Android 11+ package visibility) -->
+    <!-- Discover all launchable apps on the device cleanly for Record & Launch -->
     <queries>
-        <package android:name="com.termux" />
-        <package android:name="com.termux.x11" />
-        <package android:name="com.tom.rv2ide" />
-        <package android:name="com.itsaky.androidide" />
-        <package android:name="com.rhmsoft.code" />
-        <package android:name="com.rhmsoft.edit" />
-        <package android:name="com.replit.app" />
-        <package android:name="com.foxdebug.acodefree" />
-        <package android:name="com.foxdebug.acode" />
-        <package android:name="io.spck" />
-        <package android:name="ru.iiec.pydroid3" />
-        <package android:name="com.github.android" />
-        <package android:name="com.paprbit.dcoder" />
-        <package android:name="com.venter.easyweb" />
-        <package android:name="org.qpython.qpy3" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -42,7 +31,8 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

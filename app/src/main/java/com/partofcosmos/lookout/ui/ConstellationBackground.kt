@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout.ui
 
 import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -8,41 +9,118 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 
 data class CodingWorkspaceApp(
     val packageName: String,
     val displayName: String,
     val category: String,
     val accentColor: Color,
-    val installed: Boolean = false
+    val installed: Boolean = true,
+    val isDevPriority: Boolean = false,
+    val isPinned: Boolean = false,
+    val iconBitmap: ImageBitmap? = null
 )
 
 object CodingWorkspaceRegistry {
-    private val knownApps = listOf(
-        CodingWorkspaceApp("com.tom.rv2ide", "Android Code Studio", "Android IDE", Color(0xFF34D399)),
-        CodingWorkspaceApp("com.itsaky.androidide", "AndroidIDE", "Android IDE", Color(0xFF34D399)),
-        CodingWorkspaceApp("com.termux", "Termux", "Linux Terminal", Color(0xFF22D3EE)),
-        CodingWorkspaceApp("com.termux.x11", "Termux:X11", "Desktop GUI", Color(0xFF38BDF8)),
-        CodingWorkspaceApp("com.rhmsoft.code", "Code Editor", "Multi-Lang Editor", Color(0xFFEC3750)),
-        CodingWorkspaceApp("com.rhmsoft.edit", "QuickEdit", "Code Editor", Color(0xFFFF8C37)),
-        CodingWorkspaceApp("com.replit.app", "Replit", "Cloud IDE", Color(0xFFFF8C37)),
-        CodingWorkspaceApp("com.foxdebug.acodefree", "Acode", "Web & JS IDE", Color(0xFF38BDF8)),
-        CodingWorkspaceApp("com.foxdebug.acode", "Acode Pro", "Web & JS IDE", Color(0xFF38BDF8)),
-        CodingWorkspaceApp("io.spck", "Spck Editor", "Git & Web IDE", Color(0xFFA78BFA)),
-        CodingWorkspaceApp("ru.iiec.pydroid3", "Pydroid 3", "Python IDE", Color(0xFFFACC15)),
-        CodingWorkspaceApp("com.github.android", "GitHub", "Repos & PRs", Color(0xFFCBD5E1)),
-        CodingWorkspaceApp("com.paprbit.dcoder", "Dcoder", "Mobile Compiler", Color(0xFFFB7185))
+    private const val PREFS_NAME = "lookout_workspace_pins"
+    private const val KEY_PINS = "pinned_packages"
+
+    private val priorityCategories: Map<String, Pair<String, Color>> = mapOf(
+        "com.tom.rv2ide" to ("Android IDE" to Color(0xFF34D399)),
+        "com.itsaky.androidide" to ("Android IDE" to Color(0xFF34D399)),
+        "com.termux" to ("Linux Terminal" to Color(0xFF22D3EE)),
+        "com.termux.x11" to ("Desktop GUI" to Color(0xFF38BDF8)),
+        "com.rhmsoft.code" to ("Code Editor" to Color(0xFFEC3750)),
+        "com.rhmsoft.edit" to ("Code Editor" to Color(0xFFFF8C37)),
+        "com.replit.app" to ("Cloud IDE" to Color(0xFFFF8C37)),
+        "com.foxdebug.acodefree" to ("Web & JS IDE" to Color(0xFF38BDF8)),
+        "com.foxdebug.acode" to ("Web & JS IDE" to Color(0xFF38BDF8)),
+        "io.spck" to ("Git & Web IDE" to Color(0xFFA78BFA)),
+        "ru.iiec.pydroid3" to ("Python IDE" to Color(0xFFFACC15)),
+        "com.github.android" to ("Repos & PRs" to Color(0xFFCBD5E1)),
+        "com.paprbit.dcoder" to ("Mobile Compiler" to Color(0xFFFB7185)),
+        "md.obsidian" to ("Knowledge & Notes" to Color(0xFFA78BFA)),
+        "notion.id" to ("Workspace" to Color(0xFFE2E8F0)),
+        "com.figma.mirror" to ("UI Design" to Color(0xFFF472B6)),
+        "com.android.chrome" to ("Browser / Web IDE" to Color(0xFF38BDF8)),
+        "com.brave.browser" to ("Browser / Web IDE" to Color(0xFFFF8C37))
     )
 
+    private val devKeywords = listOf(
+        "code", "ide", "termux", "terminal", "ssh", "git", "python", "studio",
+        "editor", "compiler", "dev", "shell", "figma", "sketch", "blender",
+        "cad", "draw", "paint", "obsidian", "notion", "replit"
+    )
+
+    fun getPinnedPackages(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_PINS, emptySet()).orEmpty()
+    }
+
+    fun togglePin(context: Context, packageName: String): Set<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_PINS, emptySet()).orEmpty().toMutableSet()
+        if (!current.add(packageName)) {
+            current.remove(packageName)
+        }
+        prefs.edit().putStringSet(KEY_PINS, current).apply()
+        return current
+    }
+
+    /**
+     * Discovers all launchable apps on the device with their real Android icons & labels.
+     * Orders: Pinned first -> Coding/Dev/Design priority apps -> All other installed apps A-Z.
+     */
     fun discoverWorkspaces(context: Context): List<CodingWorkspaceApp> {
         val pm = context.packageManager
-        val discovered = knownApps.map { app ->
-            val launchable = runCatching { pm.getLaunchIntentForPackage(app.packageName) != null }.getOrDefault(false)
-            app.copy(installed = launchable)
+        val selfPkg = context.packageName
+        val pinned = getPinnedPackages(context)
+
+        val mainIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
         }
-        val installed = discovered.filter { it.installed }
-        val suggested = discovered.filterNot { it.installed }.take(4)
-        return installed + suggested
+
+        val resolved = runCatching { pm.queryIntentActivities(mainIntent, 0) }.getOrDefault(emptyList())
+        val seen = HashSet<String>()
+        val results = mutableListOf<CodingWorkspaceApp>()
+
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == selfPkg || !seen.add(pkg)) continue
+
+            val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault(pkg)
+            if (label.isBlank()) continue
+
+            val known = priorityCategories[pkg]
+            val lower = "$label $pkg".lowercase()
+            val isDev = known != null || devKeywords.any { lower.contains(it) }
+
+            val iconBmp = runCatching {
+                ri.loadIcon(pm).toBitmap(width = 88, height = 88).asImageBitmap()
+            }.getOrNull()
+
+            results.add(
+                CodingWorkspaceApp(
+                    packageName = pkg,
+                    displayName = label,
+                    category = known?.first ?: if (isDev) "Dev & Creative" else "Installed App",
+                    accentColor = known?.second ?: if (isDev) LookoutPalette.Cyan else LookoutPalette.InkSecondary,
+                    installed = true,
+                    isDevPriority = isDev,
+                    isPinned = pinned.contains(pkg),
+                    iconBitmap = iconBmp
+                )
+            )
+        }
+
+        return results.sortedWith(
+            compareByDescending<CodingWorkspaceApp> { it.isPinned }
+                .thenByDescending { it.isDevPriority }
+                .thenBy { it.displayName.lowercase() }
+        )
     }
 }
 
@@ -62,7 +140,6 @@ fun ConstellationMeshBackground(
 
         drawRect(color = LookoutPalette.BgCanvas)
 
-        // Subtle atmospheric radial aura matching active studio state
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(
@@ -85,7 +162,6 @@ fun ConstellationMeshBackground(
             )
         )
 
-        // Normalized constellation node coordinates
         val nodes = listOf(
             Offset(0.06f * w, 0.04f * h),
             Offset(0.32f * w, 0.02f * h),
