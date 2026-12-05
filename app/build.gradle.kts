@@ -12,8 +12,8 @@ android {
         applicationId = "com.partofcosmos.lookout"
         minSdk = 29
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.3.2"
+        versionCode = 17
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
