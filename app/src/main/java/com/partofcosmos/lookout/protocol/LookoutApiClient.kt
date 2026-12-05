@@ -208,7 +208,7 @@ class LookoutApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://lookout.hackclub.com"
-        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.5.0 (Android)"
+        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.6.0 (Android)"
 
         fun extractToken(input: String): String? {
             val trimmed = input.trim()
