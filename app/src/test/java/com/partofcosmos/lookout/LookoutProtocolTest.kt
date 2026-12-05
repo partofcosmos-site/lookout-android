@@ -3,6 +3,7 @@ package com.partofcosmos.lookout
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.protocol.CapturedFrame
+import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.ProgramPairingManager
 import com.partofcosmos.lookout.protocol.SessionConflictException
@@ -245,5 +246,55 @@ class LookoutProtocolTest {
         assertTrue(pairUrl.contains("state=state123"))
         assertTrue(ProgramPairingManager.isAcceptableEndpoint("https://api.lapse.hackclub.com/lookout/pair"))
         assertFalse(ProgramPairingManager.isAcceptableEndpoint("http://evil.example/pair"))
+    }
+
+    @Test
+    fun lapsePanelClient_extractsTokenAndPublishesWithHackatimeProject() = runTest {
+        assertEquals(
+            "abc123_DEF456-7890xyz",
+            LapsePanelClient.extractPanelToken("https://lapse.hackclub.com/lookout/panel/abc123_DEF456-7890xyz")
+        )
+        assertNull(LapsePanelClient.extractPanelToken("https://lapse.hackclub.com/timelapse/handoff/123"))
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"draftId":"d_1","handle":"debanjan","hackatimeLinked":true,"suggestedName":"Building Lookout","submitted":null}"""
+                )
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"projects":["lookout-android","savantix"]}"""
+                )
+            )
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"published":true,"timelapseId":"tl_99","url":"https://lapse.hackclub.com/timelapse/tl_99"}"""
+                )
+            )
+
+            val client = LapsePanelClient(apiBase = server.url("/").toString().trimEnd('/'))
+            val info = client.fetchPanelInfo("abc123_DEF456-7890xyz")
+            assertEquals("debanjan", info.handle)
+            assertTrue(info.hackatimeLinked)
+            assertEquals("Building Lookout", info.suggestedName)
+
+            val projects = client.fetchHackatimeProjects("abc123_DEF456-7890xyz")
+            assertEquals(listOf("lookout-android", "savantix"), projects)
+
+            val res = client.publishTimelapse(
+                panelToken = "abc123_DEF456-7890xyz",
+                name = "Building Lookout Android",
+                description = "Native Android client",
+                visibility = "PUBLIC",
+                hackatimeProject = "lookout-android"
+            )
+            assertTrue(res.published)
+            assertEquals("https://lapse.hackclub.com/timelapse/tl_99", res.url)
+        } finally {
+            server.shutdown()
+        }
     }
 }

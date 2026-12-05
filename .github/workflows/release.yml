@@ -25,25 +25,34 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Decode Release Keystore
+        if: env.ANDROID_KEYSTORE_B64 != ''
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/lookout-release.jks"
+          echo "LOOKOUT_KEYSTORE_PATH=$RUNNER_TEMP/lookout-release.jks" >> "$GITHUB_ENV"
+
       - name: Run Unit Tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Build Debug & Release APKs
-        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon
+      - name: Build Signed Release APK (R8 Minified, Non-Debuggable)
+        env:
+          LOOKOUT_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LOOKOUT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LOOKOUT_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Upload Build Artifact
+      - name: Upload Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lookout-android-apks
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          name: lookout-android-release
+          path: app/build/outputs/apk/release/*.apk
 
-      - name: Publish GitHub Release (on tag v*)
+      - name: Publish Signed GitHub Release (on tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release-unsigned.apk
+            app/build/outputs/apk/release/app-release.apk

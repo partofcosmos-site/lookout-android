@@ -163,6 +163,7 @@ class LookoutApiClient(
             thumbnailUrl = optCleanString(json, "thumbnailUrl"),
             trackingMode = optCleanString(json, "trackingMode"),
             redirectUrl = optCleanString(json, "redirectUrl"),
+            panelUrl = optCleanString(json, "panelUrl"),
             clips = json.optBoolean("clips", false)
         )
     }

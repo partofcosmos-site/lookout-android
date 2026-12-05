@@ -12,6 +12,7 @@ data class SavedSession(
     val screenshotCount: Int,
     val videoUrl: String?,
     val redirectUrl: String?,
+    val panelUrl: String? = null,
     val updatedAtMs: Long
 )
 
@@ -34,6 +35,7 @@ class SessionHistoryStore(context: Context) {
                             screenshotCount = o.optInt("screenshotCount", 0),
                             videoUrl = o.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" },
                             redirectUrl = o.optString("redirectUrl").takeIf { it.isNotBlank() && it != "null" },
+                            panelUrl = o.optString("panelUrl").takeIf { it.isNotBlank() && it != "null" },
                             updatedAtMs = o.optLong("updatedAtMs", 0L)
                         )
                     )
@@ -56,6 +58,7 @@ class SessionHistoryStore(context: Context) {
             screenshotCount = info.screenshotCount,
             videoUrl = info.videoUrl ?: existing?.videoUrl,
             redirectUrl = info.redirectUrl ?: existing?.redirectUrl,
+            panelUrl = info.panelUrl ?: existing?.panelUrl,
             updatedAtMs = System.currentTimeMillis()
         )
         val merged = (listOf(entry) + list().filterNot { it.token == token }).take(MAX_SESSIONS)
@@ -81,6 +84,7 @@ class SessionHistoryStore(context: Context) {
                     put("screenshotCount", s.screenshotCount)
                     if (s.videoUrl != null) put("videoUrl", s.videoUrl)
                     if (s.redirectUrl != null) put("redirectUrl", s.redirectUrl)
+                    if (s.panelUrl != null) put("panelUrl", s.panelUrl)
                     put("updatedAtMs", s.updatedAtMs)
                 }
             )

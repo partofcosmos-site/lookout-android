@@ -31,6 +31,7 @@ data class SessionInfo(
     val thumbnailUrl: String? = null,
     val trackingMode: String? = null,
     val redirectUrl: String? = null,
+    val panelUrl: String? = null,
     val clips: Boolean = false
 )
 

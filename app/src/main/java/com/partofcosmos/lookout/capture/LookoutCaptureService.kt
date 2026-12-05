@@ -96,6 +96,7 @@ data class RecorderUiState(
     val recentFrames: List<ByteArray> = emptyList(),
     val compiledVideoUrl: String? = null,
     val redirectUrl: String? = null,
+    val panelUrl: String? = null,
     val isLocalMode: Boolean = false,
     val localIntervalSec: Int = 5,
     val isCompilingPollActive: Boolean = false,
@@ -986,7 +987,8 @@ class LookoutCaptureService : Service() {
                         displaySeconds = ratchet.getDisplaySeconds(),
                         nextCaptureRemainingSec = 0,
                         compiledVideoUrl = stopInfo.videoUrl ?: it.compiledVideoUrl,
-                        redirectUrl = stopInfo.redirectUrl ?: it.redirectUrl,
+                        redirectUrl = stopInfo.redirectUrl,
+                        panelUrl = stopInfo.panelUrl ?: it.panelUrl ?: it.redirectUrl,
                         isCompilingPollActive = stopInfo.status != SessionLifecycleStatus.COMPLETE &&
                             stopInfo.status != SessionLifecycleStatus.FAILED,
                         lastError = null
@@ -1012,6 +1014,7 @@ class LookoutCaptureService : Service() {
                             displaySeconds = maxOf(it.displaySeconds, latest.trackedSeconds),
                             compiledVideoUrl = videoUrl ?: it.compiledVideoUrl,
                             redirectUrl = latest.redirectUrl ?: it.redirectUrl,
+                            panelUrl = latest.panelUrl ?: it.panelUrl,
                             isCompilingPollActive = latest.status != SessionLifecycleStatus.COMPLETE &&
                                 latest.status != SessionLifecycleStatus.FAILED
                         )
@@ -1191,6 +1194,7 @@ class LookoutCaptureService : Service() {
                     screenshotCount = maxOf(it.screenshotCount, info.screenshotCount),
                     compiledVideoUrl = info.videoUrl ?: it.compiledVideoUrl,
                     redirectUrl = info.redirectUrl ?: it.redirectUrl,
+                    panelUrl = info.panelUrl ?: it.panelUrl,
                     isLocalMode = LookoutApiClient.isLocalToken(token),
                     lastError = null
                 )

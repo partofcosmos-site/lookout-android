@@ -25,13 +25,12 @@ import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import kotlin.math.abs
 
 /**
- * Opt-in Top Micro-Dot Controller Overlay.
+ * Samsung Screen Recorder-style Compact Floating Recording Toolbar.
  *
- * IMPORTANT (Android 12-17 & Samsung One UI):
- * TYPE_APPLICATION_OVERLAY windows placed inside the StatusBar vertical strip (y < statusBarHeight
- * via FLAG_LAYOUT_IN_SCREEN) have their touches intercepted by SystemUI's StatusBar InputWindow.
- * By omitting FLAG_LAYOUT_IN_SCREEN / FLAG_LAYOUT_NO_LIMITS, Gravity.TOP + y=2dp hugs the exact
- * bottom lip of the status bar / camera cutout while receiving 100% of taps and drags natively.
+ * Placed strictly below the SystemUI StatusBar touch-intercept zone (omitting
+ * FLAG_LAYOUT_IN_SCREEN and FLAG_LAYOUT_NO_LIMITS) so 100% of taps and drags
+ * work reliably on Android 12-17 / One UI without ever getting hijacked by the
+ * status bar or camera cutout.
  */
 class TopDotOverlayController(private val context: Context) {
 
@@ -45,16 +44,14 @@ class TopDotOverlayController(private val context: Context) {
     private var dotView: View? = null
     private var compactTimerView: TextView? = null
     private var expandedRow: LinearLayout? = null
-    private var expandedStatusView: TextView? = null
+    private var expandedTimerView: TextView? = null
     private var pauseResumeBtn: TextView? = null
     private var stopBtn: TextView? = null
 
     private var isExpanded = false
+    private var userManuallyCollapsed = false
+    private var lastLifecycle: SessionLifecycleStatus = SessionLifecycleStatus.IDLE
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
-
-    private val autoCollapseRunnable = Runnable {
-        if (isExpanded) setExpanded(false)
-    }
 
     fun showOrUpdate(state: RecorderUiState) {
         lastState = state
@@ -66,6 +63,16 @@ class TopDotOverlayController(private val context: Context) {
             if (rootView == null) {
                 attachView()
             }
+            val nowRecording = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
+            val wasRecording = lastLifecycle == SessionLifecycleStatus.ACTIVE || lastLifecycle == SessionLifecycleStatus.PAUSED
+            if (nowRecording && !wasRecording) {
+                userManuallyCollapsed = false
+                setExpanded(true)
+            } else if (!nowRecording && wasRecording) {
+                userManuallyCollapsed = false
+                setExpanded(false)
+            }
+            lastLifecycle = state.status
             renderState(state)
         }
     }
@@ -75,7 +82,6 @@ class TopDotOverlayController(private val context: Context) {
     }
 
     private fun hideInternal() {
-        mainHandler.removeCallbacks(autoCollapseRunnable)
         pulseAnim?.cancel()
         pulseAnim = null
         rootView?.let { v ->
@@ -85,6 +91,8 @@ class TopDotOverlayController(private val context: Context) {
         pillContainer = null
         layoutParams = null
         isExpanded = false
+        userManuallyCollapsed = false
+        lastLifecycle = SessionLifecycleStatus.IDLE
     }
 
     private fun dp(value: Float): Int =
@@ -102,12 +110,12 @@ class TopDotOverlayController(private val context: Context) {
     private fun attachView() {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedX = prefs.getInt(KEY_OFFSET_X, 0)
-        val savedY = prefs.getInt(KEY_OFFSET_Y, dp(2f))
+        val savedY = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(4f))
 
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(10f), dp(4f), dp(10f), dp(8f))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(6f))
             isClickable = true
             isFocusable = false
         }
@@ -115,14 +123,14 @@ class TopDotOverlayController(private val context: Context) {
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = pillBg(Color.parseColor("#F2080B10"), Color.parseColor("#55FFFFFF"))
-            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
-            elevation = dp(12f).toFloat()
+            background = pillBg(Color.parseColor("#EB12141B"), Color.parseColor("#38FFFFFF"))
+            setPadding(dp(11f), dp(6f), dp(11f), dp(6f))
+            elevation = dp(10f).toFloat()
         }
         pillContainer = pill
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(dp(9f), dp(9f))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#EC3750"))
@@ -132,10 +140,10 @@ class TopDotOverlayController(private val context: Context) {
         pill.addView(dot)
 
         val timerText = TextView(context).apply {
-            setTextColor(Color.parseColor("#F5F5F8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#F3F4F6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(6f), 0, dp(2f), 0)
+            setPadding(dp(7f), 0, dp(2f), 0)
             visibility = View.GONE
         }
         compactTimerView = timerText
@@ -145,38 +153,43 @@ class TopDotOverlayController(private val context: Context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(8f), 0, dp(2f), 0)
+            setPadding(dp(8f), 0, 0, 0)
         }
 
-        val statusTv = TextView(context).apply {
-            setTextColor(Color.parseColor("#E5E7EB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        val expandedTimer = TextView(context).apply {
+            setTextColor(Color.parseColor("#F3F4F6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
             setPadding(0, 0, dp(8f), 0)
         }
-        expandedStatusView = statusTv
-        controls.addView(statusTv)
+        expandedTimerView = expandedTimer
+        controls.addView(expandedTimer)
 
-        fun makeChip(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
+        fun makeActionChip(
+            label: String,
+            bgHex: String,
+            fgHex: String,
+            marginEndDp: Float = 6f,
+            onClick: () -> Unit
+        ): TextView {
             return TextView(context).apply {
                 text = label
                 setTextColor(Color.parseColor(fgHex))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTypeface(null, Typeface.BOLD)
-                background = pillBg(Color.parseColor(bgHex), Color.parseColor("#33FFFFFF"))
-                setPadding(dp(11f), dp(6f), dp(11f), dp(6f))
+                gravity = Gravity.CENTER
+                minHeight = dp(32f)
+                background = pillBg(Color.parseColor(bgHex), Color.parseColor("#24FFFFFF"))
+                setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(6f) }
-                setOnClickListener {
-                    onClick()
-                    scheduleAutoCollapse()
-                }
+                ).apply { marginEnd = dp(marginEndDp) }
+                setOnClickListener { onClick() }
             }
         }
 
-        val pauseBtn = makeChip("Pause", "#222834", "#F5F5F8") {
+        val pauseBtn = makeActionChip("\u23F8", "#232734", "#F3F4F6") {
             when (lastState.status) {
                 SessionLifecycleStatus.ACTIVE -> LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_PAUSE)
                 SessionLifecycleStatus.PAUSED -> LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_RESUME)
@@ -186,23 +199,23 @@ class TopDotOverlayController(private val context: Context) {
         pauseResumeBtn = pauseBtn
         controls.addView(pauseBtn)
 
-        val stopChip = makeChip("Stop", "#EC3750", "#FFFFFF") {
+        val stopChip = makeActionChip("\u23F9", "#EC3750", "#FFFFFF") {
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
             setExpanded(false)
         }
         stopBtn = stopChip
         controls.addView(stopChip)
 
-        val openChip = makeChip("Studio", "#172130", "#7DD3FC") {
+        val openChip = makeActionChip("App", "#1E2433", "#93C5FD") {
             openStudio()
-            setExpanded(false)
         }
         controls.addView(openChip)
 
-        val hideChip = makeChip("\u00D7", "#1C1F26", "#9CA3AF") {
+        val collapseChip = makeActionChip("\u2039", "#1B1E28", "#9CA3AF", marginEndDp = 0f) {
+            userManuallyCollapsed = true
             setExpanded(false)
         }
-        controls.addView(hideChip)
+        controls.addView(collapseChip)
 
         expandedRow = controls
         pill.addView(controls)
@@ -216,15 +229,11 @@ class TopDotOverlayController(private val context: Context) {
 
         outer.setOnTouchListener { _, event ->
             when (event.action) {
-                MotionEvent.ACTION_OUTSIDE -> {
-                    if (isExpanded) setExpanded(false)
-                    true
-                }
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = layoutParams?.x ?: 0
-                    startY = layoutParams?.y ?: dp(2f)
+                    startY = layoutParams?.y ?: dp(6f)
                     moved = false
                     true
                 }
@@ -234,8 +243,8 @@ class TopDotOverlayController(private val context: Context) {
                     if (abs(dx) > dp(8f) || abs(dy) > dp(8f)) {
                         moved = true
                         layoutParams?.let { lp ->
-                            lp.x = (startX + dx).coerceIn(-dp(170f), dp(170f))
-                            lp.y = (startY + dy).coerceIn(dp(0f), dp(220f))
+                            lp.x = (startX + dx).coerceIn(-dp(180f), dp(180f))
+                            lp.y = (startY + dy).coerceIn(dp(4f), dp(420f))
                             runCatching { wm.updateViewLayout(outer, lp) }
                         }
                     }
@@ -251,7 +260,9 @@ class TopDotOverlayController(private val context: Context) {
                                 .apply()
                         }
                     } else {
-                        setExpanded(!isExpanded)
+                        val nextExpanded = !isExpanded
+                        userManuallyCollapsed = !nextExpanded
+                        setExpanded(nextExpanded)
                     }
                     true
                 }
@@ -266,14 +277,11 @@ class TopDotOverlayController(private val context: Context) {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Omit FLAG_LAYOUT_IN_SCREEN & FLAG_LAYOUT_NO_LIMITS so y=0 begins strictly below the
-        // SystemUI StatusBar touch-intercept zone -> 100% reliable tap & drag delivery on Android 12-17!
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -296,25 +304,18 @@ class TopDotOverlayController(private val context: Context) {
         val lp = layoutParams ?: return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (expanded) {
-            pill.setPadding(dp(12f), dp(8f), dp(8f), dp(8f))
+            pill.setPadding(dp(12f), dp(6f), dp(8f), dp(6f))
             compactTimerView?.visibility = View.GONE
             lp.x = 0
-            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(2f)).coerceAtLeast(dp(6f))
+            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(6f))
             runCatching { wm.updateViewLayout(outer, lp) }
-            scheduleAutoCollapse()
         } else {
-            mainHandler.removeCallbacks(autoCollapseRunnable)
-            pill.setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+            pill.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             lp.x = prefs.getInt(KEY_OFFSET_X, 0)
-            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(2f))
+            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(4f))
             runCatching { wm.updateViewLayout(outer, lp) }
         }
         renderState(lastState)
-    }
-
-    private fun scheduleAutoCollapse() {
-        mainHandler.removeCallbacks(autoCollapseRunnable)
-        mainHandler.postDelayed(autoCollapseRunnable, 6_000L)
     }
 
     private fun renderState(state: RecorderUiState) {
@@ -322,7 +323,7 @@ class TopDotOverlayController(private val context: Context) {
         val paused = state.status == SessionLifecycleStatus.PAUSED
         val dotColor = when {
             active -> Color.parseColor("#EC3750")
-            paused -> Color.parseColor("#FF8C37")
+            paused -> Color.parseColor("#F59E0B")
             else -> Color.parseColor("#22C55E")
         }
 
@@ -353,15 +354,15 @@ class TopDotOverlayController(private val context: Context) {
             }
         } else {
             compactTimerView?.visibility = View.GONE
-            expandedStatusView?.text = when {
-                active -> "$timeStr \u00B7 ${state.screenshotCount}f"
-                paused -> "PAUSED $timeStr"
-                else -> "LOOKOUT"
+            expandedTimerView?.text = when {
+                active -> timeStr
+                paused -> "PAUSED"
+                else -> "Lookout"
             }
             pauseResumeBtn?.text = when {
-                active -> "Pause"
-                paused -> "Resume"
-                else -> "Record"
+                active -> "\u23F8"
+                paused -> "\u25B6"
+                else -> "Rec"
             }
             stopBtn?.visibility = if (active || paused) View.VISIBLE else View.GONE
         }

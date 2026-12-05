@@ -95,7 +95,9 @@ import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.capture.RecorderUiState
 import com.partofcosmos.lookout.capture.TopDotOverlayController
+import android.content.Context
 import com.partofcosmos.lookout.protocol.InstantStartResult
+import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LinkedProgram
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.LookoutProgram
@@ -108,6 +110,8 @@ import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import com.partofcosmos.lookout.ui.InAppVideoPlayerDialog
 import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LookoutIcons
+import com.partofcosmos.lookout.ui.NativePublishDialog
+import com.partofcosmos.lookout.ui.OnboardingScreen
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import com.partofcosmos.lookout.update.ReleaseUpdate
 import kotlinx.coroutines.Dispatchers
@@ -264,7 +268,10 @@ private fun LookoutAppRoot(
     var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
     var inspectedFrameIdx by remember { mutableStateOf<Int?>(null) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+    val uiPrefs = remember { context.getSharedPreferences("lookout_ui_prefs", Context.MODE_PRIVATE) }
+    var onboardingDone by remember { mutableStateOf(uiPrefs.getBoolean("onboarding_done", false)) }
     var webSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var nativePublishTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
@@ -286,6 +293,15 @@ private fun LookoutAppRoot(
 
     fun openExternal(url: String) {
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+    }
+
+    fun openPublish(panelUrl: String?, redirectUrl: String?) {
+        val token = LapsePanelClient.extractPanelToken(panelUrl)
+        when {
+            token != null -> nativePublishTarget = token to redirectUrl
+            !redirectUrl.isNullOrBlank() -> webSheet = "Publish to Lapse" to redirectUrl
+            else -> showToast("No Lapse publish link available yet")
+        }
     }
 
     fun startCameraService(token: String, front: Boolean) {
@@ -462,7 +478,8 @@ private fun LookoutAppRoot(
                     trackedSeconds = state.trackedSeconds,
                     screenshotCount = state.screenshotCount,
                     videoUrl = state.compiledVideoUrl ?: state.localMp4Path,
-                    redirectUrl = state.redirectUrl
+                    redirectUrl = state.redirectUrl,
+                    panelUrl = state.panelUrl
                 )
             )
         }
@@ -536,6 +553,35 @@ private fun LookoutAppRoot(
             },
             onDismiss = { webSheet = null }
         )
+    }
+
+    nativePublishTarget?.let { (panelToken, fallbackUrl) ->
+        NativePublishDialog(
+            panelToken = panelToken,
+            fallbackWebUrl = fallbackUrl,
+            onPublished = { res ->
+                showToast(if (res.published) "Published to Lapse!" else "Queued for publishing on Lapse")
+            },
+            onOpenWebFallback = { url ->
+                nativePublishTarget = null
+                webSheet = "Publish to Lapse" to url
+            },
+            onCopyUrl = { url -> copyText("Lapse URL", url) },
+            onDismiss = { nativePublishTarget = null }
+        )
+    }
+
+    if (!onboardingDone) {
+        OnboardingScreen(
+            isLinked = isLinked,
+            onSignInLapse = { beginPairing(primaryProgram) },
+            onContinueToStudio = { preferCloud ->
+                recordToCloud = preferCloud
+                uiPrefs.edit().putBoolean("onboarding_done", true).apply()
+                onboardingDone = true
+            }
+        )
+        return
     }
 
     playerData?.let { (title, uri, localFile) ->
@@ -640,7 +686,7 @@ private fun LookoutAppRoot(
                         }
                     },
                     onPublish = {
-                        state.redirectUrl?.let { webSheet = "Publish to Lapse" to it }
+                        openPublish(state.panelUrl, state.redirectUrl)
                     },
                     onSaveGallery = {
                         val localPath = state.localMp4Path
@@ -681,7 +727,7 @@ private fun LookoutAppRoot(
                         }
                     },
                     onPublish = { s ->
-                        s.redirectUrl?.let { webSheet = "Publish to Lapse" to it }
+                        openPublish(s.panelUrl, s.redirectUrl)
                     },
                     onCopy = { s ->
                         val link = s.redirectUrl ?: s.videoUrl
@@ -758,7 +804,8 @@ private fun LookoutAppRoot(
                                 .onFailure { showToast("Download failed") }
                             isUpdating = false
                         }
-                    }
+                    },
+                    onShowOnboarding = { onboardingDone = false }
                 )
             }
         }
@@ -1017,7 +1064,7 @@ private fun RecordScreen(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (state.redirectUrl != null) {
+                        if (state.panelUrl != null || state.redirectUrl != null) {
                             Button(
                                 onClick = onPublish,
                                 shape = RoundedCornerShape(14.dp),
@@ -1291,7 +1338,7 @@ private fun LibraryScreen(
                             Text("Watch", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
                         }
                     }
-                    if (s.redirectUrl != null) {
+                    if (s.panelUrl != null || s.redirectUrl != null) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = CalmTheme.SurfaceHigh,
@@ -1333,7 +1380,8 @@ private fun SettingsScreen(
     availableUpdate: ReleaseUpdate?,
     isUpdating: Boolean,
     onCheckUpdates: () -> Unit,
-    onInstallUpdate: (ReleaseUpdate) -> Unit
+    onInstallUpdate: (ReleaseUpdate) -> Unit,
+    onShowOnboarding: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1352,8 +1400,8 @@ private fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Top Floating Dot", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Small pulsing dot below the status bar. Tap to pause or stop over any app.", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                    Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Compact Samsung-style toolbar below the status bar. Tap to pause, stop, or collapse over any app.", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                 }
                 Switch(
                     checked = topDotEnabled,
@@ -1476,6 +1524,24 @@ private fun SettingsScreen(
                         Text("Check updates", color = CalmTheme.InkSecondary)
                     }
                 }
+            }
+        }
+
+        // Welcome Guide
+        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onShowOnboarding() }
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text("Welcome Guide", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                }
+                Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
