@@ -32,10 +32,11 @@ class SessionTimerRatchet(
     }
 
     fun onSessionInactive(finalServerTracked: Int? = null) {
+        val currentDisplay = getDisplaySeconds()
         active = false
-        if (finalServerTracked != null && finalServerTracked >= 0) {
-            baseSeconds = finalServerTracked
-        }
+        // Never regress backwards to 0 when /pause omits trackedSeconds
+        val serverVal = finalServerTracked?.takeIf { it > 0 } ?: 0
+        baseSeconds = maxOf(baseSeconds, serverVal, currentDisplay)
     }
 
     fun reset() {

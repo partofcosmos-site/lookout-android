@@ -1,5 +1,6 @@
 ﻿package com.partofcosmos.lookout.protocol
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -193,6 +194,8 @@ class LookoutApiClient(
         while (attempt < maxAttempts) {
             try {
                 return block()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: SessionConflictException) {
                 throw e
             } catch (t: Throwable) {
@@ -208,7 +211,7 @@ class LookoutApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://lookout.hackclub.com"
-        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.6.0 (Android)"
+        const val DEFAULT_CLIENT_INFO = "Lookout Android/0.6.1 (Android)"
 
         fun extractToken(input: String): String? {
             val trimmed = input.trim()
