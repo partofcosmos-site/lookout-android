@@ -1,0 +1,3 @@
+- Fixed Android Lapse login callback: built-in In-App WebView Pairing Sheet intercepts lookout://pair?code=...&state=... directly (bypassing Android Chrome's silent block on async custom-scheme redirects) with persistent cookies and instant PKCE token exchange
+- Added smart manual fallback: pasting a lookout://pair?... link in Connect now completes PKCE pairing automatically, plus in-app Publish Sheet for Lapse handoff/panel URLs
+- Upgraded Studio UI with gradient obsidian backdrop, live status ring, and one-tap Lapse login & instant recording flow
