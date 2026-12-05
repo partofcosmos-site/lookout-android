@@ -156,7 +156,7 @@ class LookoutCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (data == null) return START_NOT_STICKY
-                startForegroundCompat("Recording full screen â€¢ 00:00", isCamera = false, isPaused = false)
+                startForegroundCompat("Recording full screen \u00B7 00:00", isCamera = false, isPaused = false)
                 startScreenSession(token, resultCode, data, intervalSec)
             }
             ACTION_START_CAMERA -> {
@@ -164,7 +164,7 @@ class LookoutCaptureService : Service() {
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
                 localCadenceMs = intervalSec * 1000L
-                startForegroundCompat("Recording camera â€¢ 00:00", isCamera = true, isPaused = false)
+                startForegroundCompat("Recording camera \u00B7 00:00", isCamera = true, isPaused = false)
                 startCameraSession(token, useFront, intervalSec)
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
@@ -242,7 +242,7 @@ class LookoutCaptureService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(if (isPaused) "Lookout • Paused" else "Lookout • Live")
+            .setContentTitle(if (isPaused) "Lookout \u00B7 Paused" else "Lookout \u00B7 Live")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
@@ -539,7 +539,7 @@ class LookoutCaptureService : Service() {
                                 )
                             }
                             updateNotification(
-                                "Local Studio â€¢ ${SessionTimerRatchet.formatDuration(displaySecs)} â€¢ $newCount frames",
+                                "Local Studio \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount frames",
                                 isPaused = false
                             )
                             delay(localCadenceMs)
@@ -568,7 +568,7 @@ class LookoutCaptureService : Service() {
                             }
                             val modeTag = if (activeMode == CaptureMode.CAMERA) "Camera" else "Screen"
                             updateNotification(
-                                "$modeTag â€¢ ${SessionTimerRatchet.formatDuration(displaySecs)} â€¢ $newCount captures",
+                                "$modeTag \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount captures",
                                 isPaused = false
                             )
                             val waitMs = LookoutApiClient.computeDelayMs(confirm.nextExpectedAt)
@@ -846,7 +846,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Local Paused â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                updateNotification("Local Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             } else {
                 grabValidFrameWithRetry()?.let { frame ->
                     runCatching {
@@ -866,7 +866,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Paused â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                updateNotification("Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             }
         } catch (e: CancellationException) {
             throw e
@@ -890,7 +890,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Local Studio â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                updateNotification("Local Studio \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 200L)
             } else {
                 val info = api.resumeSession(token)
@@ -906,7 +906,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
-                updateNotification("Recording â€¢ ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                updateNotification("Recording \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 250L)
             }
         } catch (e: CancellationException) {
