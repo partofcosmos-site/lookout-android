@@ -223,7 +223,7 @@ class ProgramPairingManager(
             val sessionToken = http.newCall(req).execute().use { resp ->
                 if (resp.code == 401 || resp.code == 403) {
                     unlinkLocal(program.name)
-                    return@withContext InstantStartResult.NeedsRePair("Session expired â€” please reconnect")
+                    return@withContext InstantStartResult.NeedsRePair("Session expired \u2014 please reconnect")
                 }
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {

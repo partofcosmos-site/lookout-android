@@ -60,14 +60,14 @@ class LookoutTileService : TileService() {
                 tile.state = Tile.STATE_ACTIVE
                 tile.label = "REC ${SessionTimerRatchet.formatDuration(s.displaySeconds)}"
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "${s.screenshotCount} frames • Tap to pause"
+                    tile.subtitle = "${s.screenshotCount} frames \u00B7 Tap to pause"
                 }
             }
             SessionLifecycleStatus.PAUSED -> {
                 tile.state = Tile.STATE_INACTIVE
                 tile.label = "Lookout Paused"
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "${SessionTimerRatchet.formatDuration(s.displaySeconds)} • Tap to resume"
+                    tile.subtitle = "${SessionTimerRatchet.formatDuration(s.displaySeconds)} \u00B7 Tap to resume"
                 }
             }
             else -> {
