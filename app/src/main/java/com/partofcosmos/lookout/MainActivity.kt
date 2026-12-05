@@ -798,6 +798,28 @@ private fun LookoutRootApp(
                             verifyAndLoadSession(sessionInput, "Manual Session")
                             activeTab = AppTab.STUDIO
                         },
+                        topDotEnabled = topDotEnabled,
+                        onToggleTopDot = {
+                            if (!Settings.canDrawOverlays(context)) {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                                context.startActivity(intent)
+                                showToast("Grant 'Appear on top' then tap again")
+                            } else {
+                                val next = !topDotEnabled
+                                TopDotOverlayController.setEnabled(context, next)
+                                topDotEnabled = next
+                                if (next) {
+                                    topDotController.showOrUpdate(recorder)
+                                    showToast("Top Cutout Dot ON \u2014 tap dot to expand")
+                                } else {
+                                    topDotController.hide()
+                                    showToast("Top Cutout Dot OFF")
+                                }
+                            }
+                        },
                         onStartLocalStudio = {
                             startLocalOfflineSession()
                             activeTab = AppTab.STUDIO
@@ -935,20 +957,7 @@ private fun YumaTopHeader(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.5).sp
                 )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = LookoutPalette.BgSurface,
-                    border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
-                ) {
-                    Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
-                        color = LookoutPalette.Cyan,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
+
             }
             Spacer(Modifier.height(2.dp))
             Text(
@@ -968,35 +977,7 @@ private fun YumaTopHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (topDotEnabled) LookoutPalette.MintDim else LookoutPalette.BgSurface,
-                border = BorderStroke(
-                    1.dp,
-                    if (topDotEnabled) LookoutPalette.Mint.copy(alpha = 0.55f) else LookoutPalette.BorderHairline
-                ),
-                modifier = Modifier.clickable(onClick = onToggleTopDot)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (topDotEnabled) LookoutPalette.Mint else LookoutPalette.InkSecondary)
-                    )
-                    Text(
-                        text = "DOT",
-                        color = if (topDotEnabled) LookoutPalette.Mint else LookoutPalette.InkSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp
-                    )
-                }
-            }
+
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = statusBg,
@@ -2158,6 +2139,8 @@ private fun ConnectTab(
     onOpenWebProgram: (LookoutProgram) -> Unit,
     onUnlinkProgram: (String) -> Unit,
     onLoadManualSession: () -> Unit,
+    topDotEnabled: Boolean,
+    onToggleTopDot: () -> Unit,
     onStartLocalStudio: () -> Unit,
     onInstallUpdate: (ReleaseUpdate) -> Unit
 ) {
@@ -2197,11 +2180,56 @@ private fun ConnectTab(
 
         item {
             Text(
-                text = "Connected Servers & Programs",
+                text = "Controls & Connected Programs",
                 color = LookoutPalette.InkPrimary,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
             )
+        }
+
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = LookoutPalette.GlassCard,
+                border = BorderStroke(
+                    1.dp,
+                    if (topDotEnabled) LookoutPalette.Mint.copy(alpha = 0.5f) else LookoutPalette.BorderHairline
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Top Cutout Dot Controller",
+                            color = LookoutPalette.InkPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "Tiny pulsing dot at the top camera cutout. Tap to drop down Pause, Stop & Studio over any app.",
+                            color = LookoutPalette.InkSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Button(
+                        onClick = onToggleTopDot,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (topDotEnabled) LookoutPalette.Mint else LookoutPalette.BgSurface,
+                            contentColor = if (topDotEnabled) Color.Black else LookoutPalette.InkPrimary
+                        )
+                    ) {
+                        Text(if (topDotEnabled) "ON" else "OFF", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
         item {
