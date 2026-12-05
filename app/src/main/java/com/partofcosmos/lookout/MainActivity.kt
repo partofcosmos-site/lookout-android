@@ -1,4 +1,4 @@
-package com.partofcosmos.lookout
+﻿package com.partofcosmos.lookout
 
 import android.Manifest
 import android.app.Activity
@@ -99,7 +99,9 @@ import com.partofcosmos.lookout.protocol.SessionHistoryStore
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import com.partofcosmos.lookout.ui.LookoutIcons
+import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LookoutPalette
+import androidx.compose.ui.graphics.Brush
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import com.partofcosmos.lookout.update.ReleaseUpdate
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -215,6 +217,7 @@ private fun LookoutStudioApp(
     var isUpdating by remember { mutableStateOf(false) }
     var bannerMessage by remember { mutableStateOf<String?>(null) }
     var bannerIsError by remember { mutableStateOf(false) }
+    var activeWebSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     fun setBanner(msg: String, isError: Boolean = false) {
         bannerMessage = msg
@@ -313,7 +316,7 @@ private fun LookoutStudioApp(
         runCatching {
             val pairUri = pairingManager.beginPairing(program)
             context.startActivity(Intent(Intent.ACTION_VIEW, pairUri))
-            setBanner("Approve Lookout Android in ${program.displayName} — you'll return automatically")
+            setBanner("Approve Lookout Android in ${program.displayName} â€” you'll return automatically")
         }.onFailure {
             setBanner("Pairing failed: ${it.message}", isError = true)
         }
@@ -336,7 +339,7 @@ private fun LookoutStudioApp(
                 }
                 is InstantStartResult.NeedsRePair -> {
                     linkedPrograms = pairingManager.getLinkedPrograms()
-                    setBanner("${res.reason} — opening ${program.displayName} login")
+                    setBanner("${res.reason} â€” opening ${program.displayName} login")
                     startPairingFlow(program)
                 }
                 is InstantStartResult.Failed -> {
@@ -411,7 +414,7 @@ private fun LookoutStudioApp(
                 .onSuccess { info ->
                     LookoutCaptureService.updateFromExternalSession(incomingToken, info)
                     savedSessions = historyStore.upsert(incomingToken, "Lapse", info)
-                    setBanner("Session loaded (${info.status.raw} • ${info.trackedSeconds}s)")
+                    setBanner("Session loaded (${info.status.raw} â€¢ ${info.trackedSeconds}s)")
                 }
                 .onFailure { setBanner("Session token ready (lookup: ${it.message})", isError = true) }
         }
@@ -449,6 +452,29 @@ private fun LookoutStudioApp(
     val isPrimaryLinked = linkedPrograms.any { it.program == primaryProgram.name }
     val isRecordingOrPaused = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
 
+    activeWebSheet?.let { (sheetTitle, sheetUrl) ->
+        InAppWebSheet(
+            title = sheetTitle,
+            initialUrl = sheetUrl,
+            onPairCallback = { callbackUrl ->
+                activeWebSheet = null
+                incomingPairCallbackFlow.value = callbackUrl
+            },
+            onSessionLink = { sessionUrl ->
+                activeWebSheet = null
+                val extracted = LookoutApiClient.extractToken(sessionUrl)
+                if (!extracted.isNullOrBlank()) {
+                    incomingTokenFlow.value = extracted
+                }
+            },
+            onOpenExternal = { externalUrl ->
+                activeWebSheet = null
+                openUrl(externalUrl)
+            },
+            onDismiss = { activeWebSheet = null }
+        )
+    }
+
     Scaffold(
         containerColor = LookoutPalette.BgCanvas,
         topBar = {
@@ -472,6 +498,7 @@ private fun LookoutStudioApp(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(Color(0xFF11111A), LookoutPalette.BgCanvas)))
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp)
                 .verticalScroll(rememberScrollState()),
@@ -589,6 +616,11 @@ private fun LookoutStudioApp(
                             }
                         },
                         onVerifyManualToken = {
+                            if (ProgramPairingManager.parsePairCallback(tokenInput) != null) {
+                                incomingPairCallbackFlow.value = tokenInput.trim()
+                                tokenInput = ""
+                                return@ConnectAccountsView
+                            }
                             val tok = LookoutApiClient.extractToken(tokenInput)
                             if (tok == null) {
                                 setBanner("Paste a valid Lookout session URL or 64-char token", isError = true)
@@ -599,7 +631,7 @@ private fun LookoutStudioApp(
                                             LookoutCaptureService.updateFromExternalSession(tok, info)
                                             savedSessions = historyStore.upsert(tok, "Lookout", info)
                                             currentTab = StudioTab.STUDIO
-                                            setBanner("Session verified (${info.status.raw} • ${info.trackedSeconds}s)")
+                                            setBanner("Session verified (${info.status.raw} â€¢ ${info.trackedSeconds}s)")
                                         }
                                         .onFailure { setBanner("Lookup failed: ${it.message}", isError = true) }
                                 }
@@ -700,7 +732,7 @@ private fun StudioTopBar(
                     )
                 }
                 Text(
-                    text = if (isLinked) "Lapse Connected • Plug & Play" else "Hack Club Android Studio",
+                    text = if (isLinked) "Lapse Connected â€¢ Plug & Play" else "Hack Club Android Studio",
                     color = LookoutPalette.InkSecondary,
                     fontSize = 11.sp
                 )
@@ -894,7 +926,7 @@ private fun StudioRecorderView(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${state.status.raw.uppercase()} • ${if (state.mode == CaptureMode.SCREEN) "SCREEN" else "CAMERA"}",
+                    text = "${state.status.raw.uppercase()} â€¢ ${if (state.mode == CaptureMode.SCREEN) "SCREEN" else "CAMERA"}",
                     color = if (state.status == SessionLifecycleStatus.ACTIVE) LookoutPalette.Crimson else LookoutPalette.InkSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
@@ -1132,7 +1164,7 @@ private fun StudioRecorderView(
                         Icon(LookoutIcons.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Instant Start • ${primaryProgram.displayName} (${captureSource.label})",
+                            text = "Instant Start â€¢ ${primaryProgram.displayName} (${captureSource.label})",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
@@ -1308,13 +1340,13 @@ private fun SessionsGalleryView(
                 ) {
                     Column {
                         Text(
-                            text = "${session.programName} • #${session.token.take(8)}",
+                            text = "${session.programName} â€¢ #${session.token.take(8)}",
                             color = LookoutPalette.InkPrimary,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp
                         )
                         Text(
-                            text = "${SessionTimerRatchet.formatDuration(session.trackedSeconds)} tracked • ${session.screenshotCount} captures",
+                            text = "${SessionTimerRatchet.formatDuration(session.trackedSeconds)} tracked â€¢ ${session.screenshotCount} captures",
                             color = LookoutPalette.InkSecondary,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
@@ -1397,7 +1429,7 @@ private fun ConnectAccountsView(
 ) {
     Text("Connected Programs", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
     Text(
-        "Link your Hack Club Lapse account once via PKCE pairing for 1-tap instant timelapses—no token pasting required.",
+        "Link your Hack Club Lapse account once via PKCE pairing for 1-tap instant timelapsesâ€”no token pasting required.",
         color = LookoutPalette.InkSecondary,
         fontSize = 12.sp
     )
@@ -1422,7 +1454,7 @@ private fun ConnectAccountsView(
                     Column {
                         Text(prog.displayName, color = LookoutPalette.InkPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         Text(
-                            text = if (linked) "Paired • 1-Tap Instant Start active" else "Supports PKCE instant device login",
+                            text = if (linked) "Paired â€¢ 1-Tap Instant Start active" else "Supports PKCE instant device login",
                             color = if (linked) LookoutPalette.Emerald else LookoutPalette.InkSecondary,
                             fontSize = 12.sp
                         )
@@ -1534,7 +1566,7 @@ private fun ConnectAccountsView(
             ) {
                 Column {
                     Text("Lookout Android v${BuildConfig.VERSION_NAME}", color = LookoutPalette.InkPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text("100% FOSS • GitHub Releases Auto-Updater", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
+                    Text("100% FOSS â€¢ GitHub Releases Auto-Updater", color = LookoutPalette.InkSecondary, fontSize = 12.sp)
                 }
                 TextButton(onClick = onOpenRepo) {
                     Text("GitHub", color = LookoutPalette.Sky, fontSize = 12.sp)
