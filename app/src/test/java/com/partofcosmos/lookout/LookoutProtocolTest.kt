@@ -2,6 +2,7 @@ package com.partofcosmos.lookout
 
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.LookoutApiClient
+import com.partofcosmos.lookout.protocol.ProgramPairingManager
 import com.partofcosmos.lookout.protocol.SessionConflictException
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
@@ -11,6 +12,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -163,5 +165,47 @@ class LookoutProtocolTest {
         assertTrue(GitHubAutoUpdater.isNewerVersion("0.3.0", "v1.0.0"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0", "v0.3.0-beta"))
         assertFalse(GitHubAutoUpdater.isNewerVersion("0.3.0-beta", "v0.2.9"))
+    }
+
+    @Test
+    fun programPairing_parsesRegistryAndPkceCallbacks() {
+        val registryJson = """
+            {
+              "programs": [
+                {
+                  "name": "lapse",
+                  "displayName": "Lapse",
+                  "newSessionUrl": "https://lapse.hackclub.com/timelapse/create",
+                  "iconUrl": "https://cdn.hackclub.com/lapse.png",
+                  "pairUrl": "https://api.lapse.hackclub.com/lookout/pair",
+                  "startUrl": "https://api.lapse.hackclub.com/lookout/start"
+                }
+              ]
+            }
+        """.trimIndent()
+        val programs = ProgramPairingManager.parseProgramsJson(registryJson)
+        assertEquals(1, programs.size)
+        assertEquals("lapse", programs[0].name)
+        assertTrue(programs[0].isLinkable)
+
+        val pairCallback = ProgramPairingManager.parsePairCallback("lookout://pair?code=abc123&state=xyz789")
+        assertNotNull(pairCallback)
+        assertEquals("abc123", pairCallback!!.first)
+        assertEquals("xyz789", pairCallback.second)
+        assertNull(ProgramPairingManager.parsePairCallback("lookout://session?token=abc"))
+
+        val challenge = ProgramPairingManager.sha256Base64Url("test-verifier")
+        assertTrue(challenge.length == 43)
+        assertFalse(challenge.contains('='))
+        val pairUrl = ProgramPairingManager.buildPairUrl(
+            "https://api.lapse.hackclub.com/lookout/pair",
+            challenge,
+            "state123",
+            "Lookout Android"
+        )
+        assertTrue(pairUrl.contains("challenge=$challenge"))
+        assertTrue(pairUrl.contains("state=state123"))
+        assertTrue(ProgramPairingManager.isAcceptableEndpoint("https://api.lapse.hackclub.com/lookout/pair"))
+        assertFalse(ProgramPairingManager.isAcceptableEndpoint("http://evil.example/pair"))
     }
 }
