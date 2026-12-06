@@ -11,6 +11,9 @@ on:
       - 'ios/**'
       - '.github/workflows/ios.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build-ios:
     runs-on: macos-latest
@@ -52,3 +55,11 @@ jobs:
           name: Lookout-iOS-unsigned
           path: build/Lookout-iOS-unsigned.ipa
           if-no-files-found: error
+
+      - name: Attach unsigned IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/Lookout-iOS-unsigned.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
