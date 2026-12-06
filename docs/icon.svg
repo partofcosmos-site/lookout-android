@@ -1,6 +1,89 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" rx="112" fill="#101116"/>
-  <rect x="48" y="48" width="416" height="416" rx="84" fill="#181A22"/>
-  <circle cx="256" cy="256" r="128" fill="none" stroke="#EC3750" stroke-width="28"/>
-  <circle cx="256" cy="256" r="48" fill="#EC3750"/>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="70%">
+      <stop offset="0%" stop-color="#1A1D26"/>
+      <stop offset="65%" stop-color="#101218"/>
+      <stop offset="100%" stop-color="#0B0C11"/>
+    </radialGradient>
+    <linearGradient id="barrel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B5266"/>
+      <stop offset="45%" stop-color="#313646"/>
+      <stop offset="100%" stop-color="#232734"/>
+    </linearGradient>
+    <linearGradient id="recess" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151821"/>
+      <stop offset="100%" stop-color="#2B3040"/>
+    </linearGradient>
+    <radialGradient id="cavity" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#11141C"/>
+      <stop offset="72%" stop-color="#090B10"/>
+      <stop offset="100%" stop-color="#07080C"/>
+    </radialGradient>
+    <radialGradient id="crimsonGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF435E" stop-opacity="0.33"/>
+      <stop offset="100%" stop-color="#D91E3A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="crimsonCore" cx="38%" cy="35%" r="62%">
+      <stop offset="0%" stop-color="#FF435E"/>
+      <stop offset="65%" stop-color="#E82946"/>
+      <stop offset="100%" stop-color="#D91E3A"/>
+    </radialGradient>
+    <clipPath id="glassClip">
+      <circle cx="256" cy="256" r="144"/>
+    </clipPath>
+  </defs>
+
+  <!-- Obsidian slate backdrop -->
+  <rect width="512" height="512" fill="url(#bg)"/>
+
+  <!-- Precision viewfinder corner brackets -->
+  <path d="M72 114 V72 H114 M398 72 H440 V114 M72 398 V440 H114 M398 440 H440 V398"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="7" stroke-linecap="square"/>
+
+  <!-- Subtle barrel drop shadow -->
+  <circle cx="256" cy="260" r="188" fill="#000000" fill-opacity="0.28"/>
+
+  <!-- Outer machined titanium-graphite lens housing ring -->
+  <circle cx="256" cy="256" r="186" fill="url(#barrel)"/>
+
+  <!-- Specular top highlight arc -->
+  <path d="M126.6 126.6 A183 183 0 0 1 385.4 126.6"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.33" stroke-width="5.5" stroke-linecap="round"/>
+
+  <!-- Stepped inner barrel recess -->
+  <circle cx="256" cy="256" r="163" fill="url(#recess)"/>
+
+  <!-- Secondary chamfer ring -->
+  <circle cx="256" cy="256" r="155" fill="#0D0F15" stroke="#383E50" stroke-width="4"/>
+
+  <!-- Recessed deep-black optical glass cavity -->
+  <circle cx="256" cy="256" r="144" fill="url(#cavity)"/>
+
+  <!-- 6-blade geometric aperture + 45-deg sapphire glass sheen -->
+  <g clip-path="url(#glassClip)">
+    <path fill="#1B1F2A" fill-rule="evenodd"
+          d="M256 112 A144 144 0 1 1 255.9 112 Z M256 176 L325.3 216 L325.3 296 L256 336 L186.7 296 L186.7 216 Z"/>
+    <path fill="none" stroke="#0D1017" stroke-width="6.5"
+          d="M256 176 L381 104 M325.3 216 L325.3 360 M325.3 296 L200.3 368 M256 336 L131 408 M186.7 296 L186.7 152 M186.7 216 L311.7 144"/>
+    <polygon points="256,176 325.3,216 325.3,296 256,336 186.7,296 186.7,216"
+             fill="none" stroke="#FFFFFF" stroke-opacity="0.15" stroke-width="3.5"/>
+    <!-- 45-degree sapphire glass sheen -->
+    <polygon points="88,308 308,88 358,138 138,358" fill="#FFFFFF" fill-opacity="0.08"/>
+    <polygon points="178,386 386,178 404,196 196,404" fill="#FFFFFF" fill-opacity="0.04"/>
+  </g>
+
+  <!-- Optical cavity inner shadow rim -->
+  <circle cx="256" cy="256" r="144" fill="none" stroke="#000000" stroke-opacity="0.40" stroke-width="6"/>
+
+  <!-- Subtle dark hardware bezel around crimson tally core -->
+  <circle cx="256" cy="256" r="54" fill="#0D0F16" stroke="#2A303E" stroke-width="5"/>
+
+  <!-- Optical crimson spill -->
+  <circle cx="256" cy="256" r="47" fill="url(#crimsonGlow)"/>
+
+  <!-- Signal Crimson recording core -->
+  <circle cx="256" cy="256" r="37" fill="url(#crimsonCore)"/>
+
+  <!-- Optical pin-glint on LED -->
+  <circle cx="244" cy="243" r="9" fill="#FFFFFF" fill-opacity="0.28"/>
 </svg>

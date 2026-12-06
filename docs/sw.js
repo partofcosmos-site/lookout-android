@@ -1,11 +1,14 @@
-const CACHE_NAME = 'lookout-pwa-v1';
+const CACHE_NAME = 'lookout-pwa-v2';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './manifest.webmanifest',
-  './icon.svg'
+  './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
+  './apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Material You monochrome optical lens barrel silhouette (inside 66dp safe zone) -->
+    <path
+        android:pathData="M54,27 A27,27 0 1,1 53.99,27 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4.6"
+        android:fillColor="#00000000" />
+
+    <!-- Inner geometric aperture hexagon -->
+    <path
+        android:pathData="M54,40 L66.12,47 L66.12,61 L54,68 L41.88,61 L41.88,47 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:strokeLineJoin="miter"
+        android:fillColor="#00000000" />
+
+    <!-- Central recording tally core -->
+    <path
+        android:pathData="M54,47.5 A6.5,6.5 0 1,1 53.99,47.5 Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>

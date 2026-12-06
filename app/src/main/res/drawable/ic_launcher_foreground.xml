@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle drop shadow behind machined barrel (centered at 54,54, outerLensRadius=29dp) -->
+    <path
+        android:pathData="M54,25.6 A29.4,29.4 0 1,1 53.99,25.6 Z"
+        android:fillColor="#44000000" />
+
+    <!-- Outer machined titanium-graphite lens housing ring (r = 29) -->
+    <path android:pathData="M54,25 A29,29 0 1,1 53.99,25 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="25"
+                android:endX="54"
+                android:endY="83">
+                <item android:offset="0.0" android:color="#FF4B5266" />
+                <item android:offset="0.45" android:color="#FF313646" />
+                <item android:offset="1.0" android:color="#FF232734" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Fine specular top highlight arc on outer machined rim -->
+    <path
+        android:pathData="M33.8,33.8 A28.5,28.5 0 0,1 74.2,33.8"
+        android:strokeColor="#55FFFFFF"
+        android:strokeWidth="0.9"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- Stepped inner barrel recess (r = 25.4) -->
+    <path android:pathData="M54,28.6 A25.4,25.4 0 1,1 53.99,28.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="28.6"
+                android:endX="54"
+                android:endY="79.4">
+                <item android:offset="0.0" android:color="#FF151821" />
+                <item android:offset="1.0" android:color="#FF2B3040" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Secondary inner chamfer ring (r = 24.1) -->
+    <path
+        android:pathData="M54,29.9 A24.1,24.1 0 1,1 53.99,29.9 Z"
+        android:strokeColor="#FF383E50"
+        android:strokeWidth="0.7"
+        android:fillColor="#FF0D0F15" />
+
+    <!-- Recessed deep-black optical glass cavity (r = 22.4) -->
+    <path android:pathData="M54,31.6 A22.4,22.4 0 1,1 53.99,31.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="22.4">
+                <item android:offset="0.0" android:color="#FF11141C" />
+                <item android:offset="0.72" android:color="#FF090B10" />
+                <item android:offset="1.0" android:color="#FF07080C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Clipped optical cavity group: 6-blade geometric aperture + 45-deg sapphire glass sheen -->
+    <group>
+        <clip-path android:pathData="M54,31.6 A22.4,22.4 0 1,1 53.99,31.6 Z" />
+
+        <!-- 6-blade geometric aperture ring (annular iris with crisp hexagonal opening) -->
+        <path
+            android:pathData="M54,31.6 A22.4,22.4 0 1,1 53.99,31.6 Z M54,41.6 L64.74,47.8 L64.74,60.2 L54,66.4 L43.26,60.2 L43.26,47.8 Z"
+            android:fillType="evenOdd"
+            android:fillColor="#FF1B1F2A" />
+
+        <!-- 6 crisp iris blade seam lines tangent to the hexagonal aperture -->
+        <path
+            android:pathData="M54,41.6 L73.4,30.4 M64.74,47.8 L64.74,70.2 M64.74,60.2 L45.34,71.4 M54,66.4 L34.6,77.6 M43.26,60.2 L43.26,37.8 M43.26,47.8 L62.66,36.6"
+            android:strokeColor="#FF0D1017"
+            android:strokeWidth="1.05"
+            android:fillColor="#00000000" />
+
+        <!-- Subtle metallic edge catch along aperture hexagon -->
+        <path
+            android:pathData="M54,41.6 L64.74,47.8 L64.74,60.2 L54,66.4 L43.26,60.2 L43.26,47.8 Z"
+            android:strokeColor="#26FFFFFF"
+            android:strokeWidth="0.6"
+            android:fillColor="#00000000" />
+
+        <!-- Subtle 45-degree sapphire-glass diagonal sheen -->
+        <path
+            android:pathData="M28,62 L62,28 L70,36 L36,70 Z"
+            android:fillColor="#14FFFFFF" />
+        <path
+            android:pathData="M42,74 L74,42 L77,45 L45,77 Z"
+            android:fillColor="#0AFFFFFF" />
+    </group>
+
+    <!-- Optical cavity inner shadow rim -->
+    <path
+        android:pathData="M54,31.6 A22.4,22.4 0 1,1 53.99,31.6 Z"
+        android:strokeColor="#66000000"
+        android:strokeWidth="1.0"
+        android:fillColor="#00000000" />
+
+    <!-- Subtle dark hardware bezel ring around central tally LED (r = 8.4) -->
+    <path
+        android:pathData="M54,45.6 A8.4,8.4 0 1,1 53.99,45.6 Z"
+        android:fillColor="#FF0D0F16"
+        android:strokeColor="#FF2A303E"
+        android:strokeWidth="0.8" />
+
+    <!-- Subtle crimson optical spill inside bezel (r = 7.4) -->
+    <path android:pathData="M54,46.6 A7.4,7.4 0 1,1 53.99,46.6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="7.4">
+                <item android:offset="0.0" android:color="#55FF435E" />
+                <item android:offset="1.0" android:color="#00D91E3A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Central Signal Crimson recording core (r = 5.8) -->
+    <path android:pathData="M54,48.2 A5.8,5.8 0 1,1 53.99,48.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="52.4"
+                android:centerY="52.2"
+                android:gradientRadius="6.6">
+                <item android:offset="0.0" android:color="#FFFF435E" />
+                <item android:offset="0.65" android:color="#FFE82946" />
+                <item android:offset="1.0" android:color="#FFD91E3A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp optical glass pin-glint on crimson LED -->
+    <path
+        android:pathData="M52.1,50.5 A1.45,1.45 0 1,1 52.09,50.5 Z"
+        android:fillColor="#48FFFFFF" />
+</vector>
