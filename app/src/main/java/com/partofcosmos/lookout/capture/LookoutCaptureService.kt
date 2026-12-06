@@ -46,6 +46,7 @@ import com.partofcosmos.lookout.BuildConfig
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.CaptureMode
 import com.partofcosmos.lookout.protocol.CapturedFrame
+import com.partofcosmos.lookout.protocol.HackatimeClient
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.SessionConflictException
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
@@ -112,6 +113,7 @@ class LookoutCaptureService : Service() {
         clientInfo = "Lookout Android/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.RELEASE})"
     )
     private val ratchet = SessionTimerRatchet()
+    private val hackatimeClient = HackatimeClient()
 
     private val captureLock = Any()
     private var mediaProjection: MediaProjection? = null
@@ -537,6 +539,9 @@ class LookoutCaptureService : Service() {
             if (initialWarmupMs > 0L) delay(initialWarmupMs)
             while (isActive) {
                 try {
+                    if (_state.value.status == SessionLifecycleStatus.ACTIVE) {
+                        launch { runCatching { HackatimeTracker.tickHeartbeatIfDue(applicationContext, hackatimeClient) } }
+                    }
                     val frame = grabValidFrameWithRetry()
                     if (frame != null) {
                         val t0 = System.currentTimeMillis()

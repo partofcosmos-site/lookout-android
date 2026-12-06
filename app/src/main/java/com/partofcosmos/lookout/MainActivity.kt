@@ -104,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.partofcosmos.lookout.capture.HackatimeTracker
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.capture.RecorderUiState
@@ -112,6 +113,8 @@ import com.partofcosmos.lookout.capture.OverlaySize
 import com.partofcosmos.lookout.capture.OverlayTheme
 import com.partofcosmos.lookout.capture.TopDotOverlayController
 import android.content.Context
+import com.partofcosmos.lookout.protocol.CodingAppRegistry
+import com.partofcosmos.lookout.protocol.HackatimeClient
 import com.partofcosmos.lookout.protocol.InstantStartResult
 import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LinkedProgram
@@ -123,6 +126,7 @@ import com.partofcosmos.lookout.protocol.SessionHistoryStore
 import com.partofcosmos.lookout.protocol.SessionInfo
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import com.partofcosmos.lookout.ui.HackatimeSetupDialog
 import com.partofcosmos.lookout.ui.InAppVideoPlayerDialog
 import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LegalDocument
@@ -316,6 +320,11 @@ private fun LookoutAppRoot(
     var nativePublishTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
+    var showHackatimeDialog by remember { mutableStateOf(false) }
+    val hackatimeLive by HackatimeTracker.liveState.collectAsState()
+    val hackatimeConnected = remember(showHackatimeDialog, hackatimeLive) {
+        HackatimeClient.getApiKey(context).isNotBlank()
+    }
     var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
     var isUpdating by remember { mutableStateOf(false) }
 
@@ -650,6 +659,16 @@ private fun LookoutAppRoot(
         )
     }
 
+    if (showHackatimeDialog) {
+        HackatimeSetupDialog(
+            installedPackages = installedApps.map { it.packageName to it.label },
+            onCopyTermuxCmd = { cmd -> copyText("Termux Hackatime setup", cmd) },
+            onOpenUrl = { openExternal(it) },
+            onToast = { showToast(it) },
+            onDismiss = { showHackatimeDialog = false }
+        )
+    }
+
     if (!onboardingDone) {
         OnboardingScreen(
             isLinked = isLinked,
@@ -854,6 +873,9 @@ private fun LookoutAppRoot(
                     },
                     isLinked = isLinked,
                     onSignInLapse = { beginPairing(primaryProgram) },
+                    hackatimeConnected = hackatimeConnected,
+                    hackatimeTodayText = hackatimeLive.todayText,
+                    onOpenHackatime = { showHackatimeDialog = true },
                     onUnlinkLapse = {
                         scope.launch {
                             pairingManager.unlinkProgram(primaryProgram.name)
@@ -1402,6 +1424,7 @@ private fun AppsScreen(
 
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             items(filtered, key = { it.packageName }) { app ->
+                val knownCodingApp = remember(app.packageName) { CodingAppRegistry.findKnownApp(app.packageName) }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1427,7 +1450,34 @@ private fun AppsScreen(
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(app.label, color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                app.label,
+                                color = CalmTheme.InkPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (knownCodingApp != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (knownCodingApp.isOpenSource) CalmTheme.Mint.copy(alpha = 0.16f) else CalmTheme.Crimson.copy(alpha = 0.16f)
+                                ) {
+                                    Text(
+                                        text = if (knownCodingApp.isOpenSource) "FOSS" else "Code",
+                                        color = if (knownCodingApp.isOpenSource) CalmTheme.Mint else CalmTheme.Crimson,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                         Text(app.packageName, color = CalmTheme.InkMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Surface(shape = RoundedCornerShape(999.dp), color = CalmTheme.SurfaceHigh) {
@@ -1537,6 +1587,9 @@ private fun SettingsScreen(
     isLinked: Boolean,
     onSignInLapse: () -> Unit,
     onUnlinkLapse: () -> Unit,
+    hackatimeConnected: Boolean,
+    hackatimeTodayText: String?,
+    onOpenHackatime: () -> Unit,
     singleAppCapture: Boolean,
     onToggleSingleApp: (Boolean) -> Unit,
     localIntervalSec: Int,
@@ -1787,6 +1840,41 @@ private fun SettingsScreen(
                     Text(
                         text = if (isLinked) "Disconnect" else "Sign in",
                         color = if (isLinked) CalmTheme.InkSecondary else CalmTheme.Crimson,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // Hackatime Coding Tracker
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CalmTheme.Surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenHackatime() }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Hackatime Coding Tracker", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (hackatimeConnected) "Connected · ${hackatimeTodayText ?: "Active"}" else "Termux, Acode, AndroidIDE & any app",
+                        color = if (hackatimeConnected) CalmTheme.Mint else CalmTheme.InkSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(onClick = onOpenHackatime) {
+                    Text(
+                        text = if (hackatimeConnected) "Configure" else "Connect",
+                        color = if (hackatimeConnected) CalmTheme.InkPrimary else CalmTheme.Crimson,
                         fontWeight = FontWeight.Bold
                     )
                 }
