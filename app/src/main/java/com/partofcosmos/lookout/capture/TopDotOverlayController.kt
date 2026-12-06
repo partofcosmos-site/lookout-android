@@ -2,6 +2,8 @@ package com.partofcosmos.lookout.capture
 
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -12,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -122,7 +125,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(8f), dp(4f), dp(8f), dp(6f))
-            isClickable = true
+            isClickable = false
             isFocusable = false
         }
 
@@ -132,8 +135,20 @@ class TopDotOverlayController private constructor(private val context: Context) 
             background = pillBg(Color.parseColor("#EB12141B"), Color.parseColor("#38FFFFFF"))
             setPadding(dp(11f), dp(6f), dp(11f), dp(6f))
             elevation = dp(10f).toFloat()
+            isClickable = false
+            isFocusable = false
         }
         pillContainer = pill
+
+        // Dedicated drag & expand/collapse handle so child action chips never fight outer touch handling
+        val dragHandle = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = false
+            minimumHeight = dp(32f)
+            setPadding(dp(2f), dp(2f), dp(4f), dp(2f))
+        }
 
         val dot = View(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(9f), dp(9f))
@@ -143,7 +158,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             }
         }
         dotView = dot
-        pill.addView(dot)
+        dragHandle.addView(dot)
 
         val timerText = TextView(context).apply {
             setTextColor(Color.parseColor("#F3F4F6"))
@@ -153,23 +168,26 @@ class TopDotOverlayController private constructor(private val context: Context) 
             visibility = View.GONE
         }
         compactTimerView = timerText
-        pill.addView(timerText)
-
-        val controls = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(dp(8f), 0, 0, 0)
-        }
+        dragHandle.addView(timerText)
 
         val expandedTimer = TextView(context).apply {
             setTextColor(Color.parseColor("#F3F4F6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, 0, dp(8f), 0)
+            setPadding(dp(7f), 0, dp(4f), 0)
+            visibility = View.GONE
         }
         expandedTimerView = expandedTimer
-        controls.addView(expandedTimer)
+        dragHandle.addView(expandedTimer)
+
+        pill.addView(dragHandle)
+
+        val controls = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(4f), 0, 0, 0)
+        }
 
         fun makeActionChip(
             label: String,
@@ -185,27 +203,50 @@ class TopDotOverlayController private constructor(private val context: Context) 
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 minHeight = dp(32f)
+                isClickable = true
+                isFocusable = false
                 background = pillBg(Color.parseColor(bgHex), Color.parseColor("#24FFFFFF"))
                 setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(marginEndDp) }
-                setOnClickListener { onClick() }
+                setOnTouchListener { v, ev ->
+                    when (ev.action) {
+                        MotionEvent.ACTION_DOWN -> v.alpha = 0.6f
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.alpha = 1f
+                    }
+                    false
+                }
+                setOnClickListener {
+                    Log.d(TAG, "Clicked chip='$text' status=${lastState.status}")
+                    onClick()
+                }
             }
         }
 
         val pauseBtn = makeActionChip("\u23F8", "#232734", "#F3F4F6") {
             when (lastState.status) {
-                SessionLifecycleStatus.ACTIVE -> LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_PAUSE)
-                SessionLifecycleStatus.PAUSED -> LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_RESUME)
-                else -> openStudio()
+                SessionLifecycleStatus.ACTIVE -> {
+                    Log.d(TAG, "Clicked Pause -> sending ACTION_PAUSE")
+                    LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_PAUSE)
+                }
+                SessionLifecycleStatus.PAUSED -> {
+                    Log.d(TAG, "Clicked Resume -> sending ACTION_RESUME")
+                    LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_RESUME)
+                }
+                else -> {
+                    Log.d(TAG, "Clicked Rec -> collapsing & launching start_record")
+                    setExpanded(false)
+                    openStudio(OVERLAY_ACTION_START_RECORD)
+                }
             }
         }
         pauseResumeBtn = pauseBtn
         controls.addView(pauseBtn)
 
         val stopChip = makeActionChip("\u23F9", "#EC3750", "#FFFFFF") {
+            Log.d(TAG, "Clicked Stop -> sending ACTION_STOP")
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
             setExpanded(false)
         }
@@ -213,11 +254,14 @@ class TopDotOverlayController private constructor(private val context: Context) 
         controls.addView(stopChip)
 
         val openChip = makeActionChip("App", "#1E2433", "#93C5FD") {
-            openStudio()
+            Log.d(TAG, "Clicked App -> collapsing & launching open_app")
+            setExpanded(false)
+            openStudio(OVERLAY_ACTION_OPEN_APP)
         }
         controls.addView(openChip)
 
         val collapseChip = makeActionChip("\u2039", "#1B1E28", "#9CA3AF", marginEndDp = 0f) {
+            Log.d(TAG, "Clicked Collapse")
             userManuallyCollapsed = true
             setExpanded(false)
         }
@@ -233,7 +277,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         var startY = savedY
         var moved = false
 
-        outer.setOnTouchListener { _, event ->
+        dragHandle.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -267,6 +311,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
                         }
                     } else {
                         val nextExpanded = !isExpanded
+                        Log.d(TAG, "Clicked dragHandle -> setExpanded($nextExpanded)")
                         userManuallyCollapsed = !nextExpanded
                         setExpanded(nextExpanded)
                     }
@@ -299,12 +344,16 @@ class TopDotOverlayController private constructor(private val context: Context) 
             wm.addView(outer, lp)
             rootView = outer
             layoutParams = lp
+            Log.d(TAG, "Attached floating bar overlay at x=$savedX y=$savedY")
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to attach floating bar overlay", err)
         }
     }
 
     private fun setExpanded(expanded: Boolean) {
         isExpanded = expanded
         expandedRow?.visibility = if (expanded) View.VISIBLE else View.GONE
+        expandedTimerView?.visibility = if (expanded) View.VISIBLE else View.GONE
         val pill = pillContainer ?: return
         val outer = rootView ?: return
         val lp = layoutParams ?: return
@@ -352,6 +401,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
         val timeStr = SessionTimerRatchet.formatDuration(state.displaySeconds)
         if (!isExpanded) {
+            expandedTimerView?.visibility = View.GONE
             if (active || paused) {
                 compactTimerView?.text = timeStr
                 compactTimerView?.visibility = View.VISIBLE
@@ -360,6 +410,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             }
         } else {
             compactTimerView?.visibility = View.GONE
+            expandedTimerView?.visibility = View.VISIBLE
             expandedTimerView?.text = when {
                 active -> timeStr
                 paused -> "PAUSED"
@@ -374,14 +425,63 @@ class TopDotOverlayController private constructor(private val context: Context) 
         }
     }
 
-    private fun openStudio() {
+    private fun openStudio(action: String = OVERLAY_ACTION_OPEN_APP) {
+        Log.d(TAG, "openStudio action=$action sdk=${Build.VERSION.SDK_INT}")
         val intent = Intent(context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_OVERLAY_ACTION, action)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
         }
-        runCatching { context.startActivity(intent) }
+        val requestCode = if (action == OVERLAY_ACTION_START_RECORD) 4101 else 4102
+        val pi = PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val sent = runCatching {
+            if (Build.VERSION.SDK_INT >= 36) {
+                val options = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                    )
+                pi.send(context, 0, null, null, null, null, options.toBundle())
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                val options = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                pi.send(context, 0, null, null, null, null, options.toBundle())
+            } else {
+                pi.send()
+            }
+            Log.d(TAG, "PendingIntent.send succeeded for action=$action")
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "PendingIntent.send failed for action=$action, falling back to startActivity", err)
+        }.getOrDefault(false)
+
+        if (!sent) {
+            runCatching {
+                context.startActivity(intent)
+                Log.d(TAG, "Fallback startActivity succeeded for action=$action")
+            }.onFailure { err ->
+                Log.e(TAG, "Fallback startActivity failed for action=$action", err)
+            }
+        }
     }
 
     companion object {
+        private const val TAG = "LookoutOverlay"
+        const val EXTRA_OVERLAY_ACTION = "com.partofcosmos.lookout.EXTRA_OVERLAY_ACTION"
+        const val OVERLAY_ACTION_START_RECORD = "start_record"
+        const val OVERLAY_ACTION_OPEN_APP = "open_app"
+
         @Volatile
         private var instance: TopDotOverlayController? = null
 

@@ -17,6 +17,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -170,6 +171,7 @@ class MainActivity : ComponentActivity() {
 
     private val incomingTokenFlow = MutableStateFlow("")
     private val incomingPairCallbackFlow = MutableStateFlow("")
+    private val incomingOverlayActionFlow = MutableStateFlow("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -194,7 +196,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 LookoutAppRoot(
                     incomingTokenFlow = incomingTokenFlow,
-                    incomingPairCallbackFlow = incomingPairCallbackFlow
+                    incomingPairCallbackFlow = incomingPairCallbackFlow,
+                    incomingOverlayActionFlow = incomingOverlayActionFlow
                 )
             }
         }
@@ -207,6 +210,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        val overlayAction = intent?.getStringExtra(TopDotOverlayController.EXTRA_OVERLAY_ACTION)
+        if (!overlayAction.isNullOrBlank()) {
+            Log.d("LookoutOverlay", "MainActivity received EXTRA_OVERLAY_ACTION=$overlayAction")
+            intent.removeExtra(TopDotOverlayController.EXTRA_OVERLAY_ACTION)
+            incomingOverlayActionFlow.value = "$overlayAction:${System.nanoTime()}"
+        }
         val raw = intent?.data?.toString() ?: return
         if (ProgramPairingManager.parsePairCallback(raw) != null) {
             incomingPairCallbackFlow.value = raw
@@ -234,7 +243,8 @@ private fun drawableToBitmap(drawable: Drawable): ImageBitmap? {
 @Composable
 private fun LookoutAppRoot(
     incomingTokenFlow: MutableStateFlow<String>,
-    incomingPairCallbackFlow: MutableStateFlow<String>
+    incomingPairCallbackFlow: MutableStateFlow<String>,
+    incomingOverlayActionFlow: MutableStateFlow<String>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -247,6 +257,7 @@ private fun LookoutAppRoot(
     val state by LookoutCaptureService.state.collectAsState()
     val incomingToken by incomingTokenFlow.collectAsState()
     val incomingPair by incomingPairCallbackFlow.collectAsState()
+    val incomingOverlayAction by incomingOverlayActionFlow.collectAsState()
 
     var activeTab by remember { mutableStateOf(MainTab.RECORD) }
     var source by remember { mutableStateOf(SourceKind.SCREEN) }
@@ -513,6 +524,36 @@ private fun LookoutAppRoot(
                     savedSessions = historyStore.upsert(tok, "Lapse", info)
                     showToast("Session loaded")
                 }
+        }
+    }
+
+    // Handle floating bar Rec / App actions
+    LaunchedEffect(incomingOverlayAction) {
+        if (incomingOverlayAction.isNotBlank()) {
+            val action = incomingOverlayAction.substringBefore(":")
+            incomingOverlayActionFlow.value = ""
+            Log.d("LookoutOverlay", "LookoutAppRoot executing overlay action=$action onboardingDone=$onboardingDone isLiveOrPaused=$isLiveOrPaused")
+            if (!onboardingDone) {
+                uiPrefs.edit().putBoolean("onboarding_done", true).apply()
+                onboardingDone = true
+            }
+            activeTab = MainTab.RECORD
+            when (action) {
+                TopDotOverlayController.OVERLAY_ACTION_START_RECORD -> {
+                    if (!isLiveOrPaused && !isBusy) {
+                        if (recordToCloud && isLinked) {
+                            startCloudSession()
+                        } else {
+                            startLocalSession()
+                        }
+                    } else if (isLiveOrPaused) {
+                        showToast("Recording already active")
+                    }
+                }
+                TopDotOverlayController.OVERLAY_ACTION_OPEN_APP -> {
+                    showToast("Lookout Studio")
+                }
+            }
         }
     }
 
