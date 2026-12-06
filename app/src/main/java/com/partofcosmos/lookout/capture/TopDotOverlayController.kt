@@ -6,29 +6,213 @@ import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.CornerPathEffect
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import kotlin.math.abs
+import kotlin.math.min
+
+enum class OverlayTheme(val label: String) {
+    OBSIDIAN("Obsidian"),
+    FROSTED("Frosted"),
+    LIGHT_GLASS("Light"),
+    CRIMSON_DARK("Crimson");
+
+    companion object {
+        fun fromName(name: String?): OverlayTheme =
+            entries.firstOrNull { it.name == name } ?: OBSIDIAN
+    }
+}
+
+enum class OverlaySize(val label: String, val scale: Float) {
+    COMPACT("Compact", 0.86f),
+    DEFAULT("Default", 1.0f),
+    LARGE("Large", 1.16f);
+
+    companion object {
+        fun fromName(name: String?): OverlaySize =
+            entries.firstOrNull { it.name == name } ?: DEFAULT
+    }
+}
+
+data class OverlayConfig(
+    val theme: OverlayTheme = OverlayTheme.OBSIDIAN,
+    val size: OverlaySize = OverlaySize.DEFAULT,
+    val opacityPct: Int = 100,
+    val onlyWhileRecording: Boolean = false,
+    val autoCollapseSec: Int = 0
+)
+
+enum class OverlayIconType {
+    RECORD,
+    PAUSE,
+    PLAY,
+    STOP,
+    APP,
+    COLLAPSE
+}
 
 /**
- * Samsung Screen Recorder-style Compact Floating Recording Toolbar.
+ * Custom anti-aliased vector Canvas icon button for the Floating Recording Bar.
+ * Draws razor-sharp geometric symbols without relying on platform Unicode glyphs.
+ */
+class OverlayIconView(
+    context: Context,
+    private var iconType: OverlayIconType,
+    private var iconColor: Int
+) : View(context) {
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val playPath = Path()
+    private val chevronPath = Path()
+    private val rectF = RectF()
+
+    fun updateIcon(type: OverlayIconType, color: Int) {
+        if (iconType != type || iconColor != color) {
+            iconType = type
+            iconColor = color
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val u = min(w, h)
+
+        when (iconType) {
+            OverlayIconType.RECORD -> {
+                val crimson = Color.parseColor("#EC3750")
+                strokePaint.color = crimson
+                strokePaint.strokeWidth = u * 0.068f
+                canvas.drawCircle(cx, cy, u * 0.27f, strokePaint)
+                fillPaint.color = crimson
+                fillPaint.pathEffect = null
+                canvas.drawCircle(cx, cy, u * 0.165f, fillPaint)
+            }
+
+            OverlayIconType.PAUSE -> {
+                fillPaint.color = iconColor
+                fillPaint.pathEffect = null
+                val barW = u * 0.115f
+                val barH = u * 0.36f
+                val gap = u * 0.095f
+                val r = barW * 0.45f
+                val top = cy - barH * 0.5f
+                val bottom = cy + barH * 0.5f
+                rectF.set(cx - gap * 0.5f - barW, top, cx - gap * 0.5f, bottom)
+                canvas.drawRoundRect(rectF, r, r, fillPaint)
+                rectF.set(cx + gap * 0.5f, top, cx + gap * 0.5f + barW, bottom)
+                canvas.drawRoundRect(rectF, r, r, fillPaint)
+            }
+
+            OverlayIconType.PLAY -> {
+                fillPaint.color = iconColor
+                fillPaint.pathEffect = CornerPathEffect(u * 0.045f)
+                val halfH = u * 0.195f
+                val left = cx - u * 0.12f
+                val right = cx + u * 0.185f
+                playPath.reset()
+                playPath.moveTo(left, cy - halfH)
+                playPath.lineTo(right, cy)
+                playPath.lineTo(left, cy + halfH)
+                playPath.close()
+                canvas.drawPath(playPath, fillPaint)
+                fillPaint.pathEffect = null
+            }
+
+            OverlayIconType.STOP -> {
+                fillPaint.color = iconColor
+                fillPaint.pathEffect = null
+                val half = u * 0.165f
+                val r = u * 0.065f
+                rectF.set(cx - half, cy - half, cx + half, cy + half)
+                canvas.drawRoundRect(rectF, r, r, fillPaint)
+            }
+
+            OverlayIconType.APP -> {
+                fillPaint.color = iconColor
+                fillPaint.pathEffect = null
+                val cell = u * 0.135f
+                val gap = u * 0.075f
+                val r = cell * 0.34f
+                val startX = cx - cell - gap * 0.5f
+                val startY = cy - cell - gap * 0.5f
+                for (row in 0..1) {
+                    for (col in 0..1) {
+                        val l = startX + col * (cell + gap)
+                        val t = startY + row * (cell + gap)
+                        rectF.set(l, t, l + cell, t + cell)
+                        canvas.drawRoundRect(rectF, r, r, fillPaint)
+                    }
+                }
+            }
+
+            OverlayIconType.COLLAPSE -> {
+                strokePaint.color = iconColor
+                strokePaint.strokeWidth = u * 0.072f
+                val armX = u * 0.095f
+                val armY = u * 0.17f
+                chevronPath.reset()
+                chevronPath.moveTo(cx + armX * 0.7f, cy - armY)
+                chevronPath.lineTo(cx - armX * 1.1f, cy)
+                chevronPath.lineTo(cx + armX * 0.7f, cy + armY)
+                canvas.drawPath(chevronPath, strokePaint)
+            }
+        }
+    }
+}
+
+private data class OverlayThemeStyle(
+    val pillFill: Int,
+    val pillBorder: Int,
+    val textPrimary: Int,
+    val textSecondary: Int,
+    val btnFill: Int,
+    val btnBorder: Int,
+    val iconPrimary: Int,
+    val iconApp: Int,
+    val iconCollapse: Int,
+    val useBlurBehind: Boolean
+)
+
+/**
+ * Iconic Dynamic Island / Samsung One UI-grade Floating Recording Bar.
  *
  * Placed strictly below the SystemUI StatusBar touch-intercept zone (omitting
  * FLAG_LAYOUT_IN_SCREEN and FLAG_LAYOUT_NO_LIMITS) so 100% of taps and drags
@@ -48,35 +232,92 @@ class TopDotOverlayController private constructor(private val context: Context) 
     private var compactTimerView: TextView? = null
     private var expandedRow: LinearLayout? = null
     private var expandedTimerView: TextView? = null
-    private var pauseResumeBtn: TextView? = null
-    private var stopBtn: TextView? = null
+    private var pauseResumeBtn: OverlayIconView? = null
+    private var stopBtn: OverlayIconView? = null
 
     private var isExpanded = false
     private var userManuallyCollapsed = false
     private var lastLifecycle: SessionLifecycleStatus = SessionLifecycleStatus.IDLE
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
+    private var currentConfig: OverlayConfig = loadConfig(context)
+
+    private val autoCollapseRunnable = Runnable {
+        if (isExpanded && rootView != null) {
+            Log.d(TAG, "Auto-collapsing floating bar after ${currentConfig.autoCollapseSec}s")
+            setExpanded(false, animate = true)
+        }
+    }
 
     fun showOrUpdate(state: RecorderUiState) {
         lastState = state
         mainHandler.post {
+            currentConfig = loadConfig(context)
             if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
+                hideInternal()
+                return@post
+            }
+            val nowRecording = state.status == SessionLifecycleStatus.ACTIVE ||
+                state.status == SessionLifecycleStatus.PAUSED
+            if (currentConfig.onlyWhileRecording && !nowRecording) {
+                lastLifecycle = state.status
                 hideInternal()
                 return@post
             }
             if (rootView == null) {
                 attachView()
             }
-            val nowRecording = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
-            val wasRecording = lastLifecycle == SessionLifecycleStatus.ACTIVE || lastLifecycle == SessionLifecycleStatus.PAUSED
+            val wasRecording = lastLifecycle == SessionLifecycleStatus.ACTIVE ||
+                lastLifecycle == SessionLifecycleStatus.PAUSED
             if (nowRecording && !wasRecording) {
                 userManuallyCollapsed = false
-                setExpanded(true)
+                setExpanded(true, animate = true)
             } else if (!nowRecording && wasRecording) {
                 userManuallyCollapsed = false
-                setExpanded(false)
+                setExpanded(false, animate = true)
             }
             lastLifecycle = state.status
             renderState(state)
+        }
+    }
+
+    fun applyConfig(context: Context, config: OverlayConfig) {
+        saveConfig(context, config)
+        mainHandler.post {
+            currentConfig = config
+            if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
+                hideInternal()
+                return@post
+            }
+            val nowRecording = lastState.status == SessionLifecycleStatus.ACTIVE ||
+                lastState.status == SessionLifecycleStatus.PAUSED
+            if (config.onlyWhileRecording && !nowRecording) {
+                hideInternal()
+                return@post
+            }
+            val wasExpanded = isExpanded
+            if (rootView != null) {
+                hideInternal(preserveLifecycle = true)
+            }
+            attachView()
+            setExpanded(wasExpanded, animate = false)
+            renderState(lastState)
+        }
+    }
+
+    fun resetPosition(context: Context) {
+        val defaultY = dp(6f)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_OFFSET_X, 0)
+            .putInt(KEY_OFFSET_Y, defaultY)
+            .apply()
+        mainHandler.post {
+            val outer = rootView ?: return@post
+            val lp = layoutParams ?: return@post
+            lp.x = 0
+            lp.y = defaultY
+            runCatching { wm.updateViewLayout(outer, lp) }
+            Log.d(TAG, "Reset floating bar position to x=0 y=$defaultY")
         }
     }
 
@@ -84,7 +325,8 @@ class TopDotOverlayController private constructor(private val context: Context) 
         mainHandler.post { hideInternal() }
     }
 
-    private fun hideInternal() {
+    private fun hideInternal(preserveLifecycle: Boolean = false) {
+        cancelAutoCollapse()
         pulseAnim?.cancel()
         pulseAnim = null
         rootView?.let { v ->
@@ -100,12 +342,83 @@ class TopDotOverlayController private constructor(private val context: Context) 
         pauseResumeBtn = null
         stopBtn = null
         isExpanded = false
-        userManuallyCollapsed = false
-        lastLifecycle = SessionLifecycleStatus.IDLE
+        if (!preserveLifecycle) {
+            userManuallyCollapsed = false
+            lastLifecycle = SessionLifecycleStatus.IDLE
+        }
+    }
+
+    private fun cancelAutoCollapse() {
+        mainHandler.removeCallbacks(autoCollapseRunnable)
+    }
+
+    private fun scheduleAutoCollapseIfNeeded() {
+        cancelAutoCollapse()
+        val sec = currentConfig.autoCollapseSec
+        if (isExpanded && sec > 0) {
+            mainHandler.postDelayed(autoCollapseRunnable, sec * 1000L)
+        }
     }
 
     private fun dp(value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).toInt()
+
+    private fun sdp(value: Float): Int = dp(value * currentConfig.size.scale).coerceAtLeast(1)
+
+    private fun themeStyle(theme: OverlayTheme): OverlayThemeStyle {
+        val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
+        return when (theme) {
+            OverlayTheme.OBSIDIAN -> OverlayThemeStyle(
+                pillFill = Color.parseColor("#F507080C"),
+                pillBorder = Color.parseColor("#2EFFFFFF"),
+                textPrimary = Color.parseColor("#F3F4F6"),
+                textSecondary = Color.parseColor("#9CA3AF"),
+                btnFill = Color.parseColor("#1D202B"),
+                btnBorder = Color.parseColor("#26FFFFFF"),
+                iconPrimary = Color.parseColor("#F3F4F6"),
+                iconApp = Color.parseColor("#93C5FD"),
+                iconCollapse = Color.parseColor("#9CA3AF"),
+                useBlurBehind = false
+            )
+            OverlayTheme.FROSTED -> OverlayThemeStyle(
+                pillFill = Color.parseColor(if (blurSupported) "#CC141720" else "#DE141720"),
+                pillBorder = Color.parseColor("#3DFFFFFF"),
+                textPrimary = Color.parseColor("#F8FAFC"),
+                textSecondary = Color.parseColor("#CBD5E1"),
+                btnFill = Color.parseColor("#28FFFFFF"),
+                btnBorder = Color.parseColor("#30FFFFFF"),
+                iconPrimary = Color.parseColor("#F8FAFC"),
+                iconApp = Color.parseColor("#7DD3FC"),
+                iconCollapse = Color.parseColor("#CBD5E1"),
+                useBlurBehind = blurSupported
+            )
+            OverlayTheme.LIGHT_GLASS -> OverlayThemeStyle(
+                pillFill = Color.parseColor("#DCEEF1F6"),
+                pillBorder = Color.parseColor("#2E11131A"),
+                textPrimary = Color.parseColor("#11131A"),
+                textSecondary = Color.parseColor("#4B5563"),
+                btnFill = Color.parseColor("#1611131A"),
+                btnBorder = Color.parseColor("#1E11131A"),
+                iconPrimary = Color.parseColor("#11131A"),
+                iconApp = Color.parseColor("#2563EB"),
+                iconCollapse = Color.parseColor("#4B5563"),
+                useBlurBehind = blurSupported
+            )
+            OverlayTheme.CRIMSON_DARK -> OverlayThemeStyle(
+                pillFill = Color.parseColor("#E61B0E14"),
+                pillBorder = Color.parseColor("#55EC3750"),
+                textPrimary = Color.parseColor("#FFF1F2"),
+                textSecondary = Color.parseColor("#FDA4AF"),
+                btnFill = Color.parseColor("#2C1620"),
+                btnBorder = Color.parseColor("#44EC3750"),
+                iconPrimary = Color.parseColor("#FFF1F2"),
+                iconApp = Color.parseColor("#FDA4AF"),
+                iconCollapse = Color.parseColor("#FCA5A5"),
+                useBlurBehind = false
+            )
+        }
+    }
 
     private fun pillBg(fillColor: Int, strokeColor: Int, radiusDp: Float = 999f): GradientDrawable {
         return GradientDrawable().apply {
@@ -116,7 +429,17 @@ class TopDotOverlayController private constructor(private val context: Context) 
         }
     }
 
+    private fun circleBg(fillColor: Int, strokeColor: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fillColor)
+            setStroke(dp(1f).coerceAtLeast(1), strokeColor)
+        }
+    }
+
     private fun attachView() {
+        val style = themeStyle(currentConfig.theme)
+        val scale = currentConfig.size.scale
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedX = prefs.getInt(KEY_OFFSET_X, 0)
         val savedY = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(4f))
@@ -132,26 +455,29 @@ class TopDotOverlayController private constructor(private val context: Context) 
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = pillBg(Color.parseColor("#EB12141B"), Color.parseColor("#38FFFFFF"))
-            setPadding(dp(11f), dp(6f), dp(11f), dp(6f))
+            background = pillBg(style.pillFill, style.pillBorder)
+            setPadding(sdp(11f), sdp(6f), sdp(11f), sdp(6f))
             elevation = dp(10f).toFloat()
+            alpha = (currentConfig.opacityPct.coerceIn(50, 100) / 100f)
             isClickable = false
             isFocusable = false
         }
         pillContainer = pill
 
-        // Dedicated drag & expand/collapse handle so child action chips never fight outer touch handling
+        // Dedicated drag & expand/collapse handle strictly separated from action buttons
         val dragHandle = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = false
-            minimumHeight = dp(32f)
-            setPadding(dp(2f), dp(2f), dp(4f), dp(2f))
+            contentDescription = "Lookout Floating Bar"
+            minimumHeight = sdp(32f)
+            setPadding(sdp(2f), sdp(2f), sdp(4f), sdp(2f))
         }
 
+        val dotSize = sdp(9f)
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(9f), dp(9f))
+            layoutParams = LinearLayout.LayoutParams(dotSize, dotSize)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#EC3750"))
@@ -161,20 +487,20 @@ class TopDotOverlayController private constructor(private val context: Context) 
         dragHandle.addView(dot)
 
         val timerText = TextView(context).apply {
-            setTextColor(Color.parseColor("#F3F4F6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(style.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f * scale)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(7f), 0, dp(2f), 0)
+            setPadding(sdp(7f), 0, sdp(2f), 0)
             visibility = View.GONE
         }
         compactTimerView = timerText
         dragHandle.addView(timerText)
 
         val expandedTimer = TextView(context).apply {
-            setTextColor(Color.parseColor("#F3F4F6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(style.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(7f), 0, dp(4f), 0)
+            setPadding(sdp(7f), 0, sdp(4f), 0)
             visibility = View.GONE
         }
         expandedTimerView = expandedTimer
@@ -186,58 +512,67 @@ class TopDotOverlayController private constructor(private val context: Context) 
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(4f), 0, 0, 0)
+            setPadding(sdp(4f), 0, 0, 0)
         }
 
-        fun makeActionChip(
-            label: String,
-            bgHex: String,
-            fgHex: String,
+        val btnDiameter = sdp(32f)
+
+        fun makeIconButton(
+            iconType: OverlayIconType,
+            fillColor: Int,
+            borderColor: Int,
+            iconColor: Int,
+            desc: String,
             marginEndDp: Float = 6f,
             onClick: () -> Unit
-        ): TextView {
-            return TextView(context).apply {
-                text = label
-                setTextColor(Color.parseColor(fgHex))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTypeface(null, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                minHeight = dp(32f)
+        ): OverlayIconView {
+            return OverlayIconView(context, iconType, iconColor).apply {
+                contentDescription = desc
                 isClickable = true
                 isFocusable = false
-                background = pillBg(Color.parseColor(bgHex), Color.parseColor("#24FFFFFF"))
-                setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(marginEndDp) }
+                background = circleBg(fillColor, borderColor)
+                layoutParams = LinearLayout.LayoutParams(btnDiameter, btnDiameter).apply {
+                    marginEnd = if (marginEndDp > 0f) sdp(marginEndDp) else 0
+                }
                 setOnTouchListener { v, ev ->
                     when (ev.action) {
-                        MotionEvent.ACTION_DOWN -> v.alpha = 0.6f
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.alpha = 1f
+                        MotionEvent.ACTION_DOWN -> {
+                            v.animate().scaleX(0.88f).scaleY(0.88f).alpha(0.7f).setDuration(70L).start()
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(110L).start()
+                        }
                     }
                     false
                 }
                 setOnClickListener {
-                    Log.d(TAG, "Clicked chip='$text' status=${lastState.status}")
+                    Log.d(TAG, "Clicked icon='$contentDescription' status=${lastState.status}")
                     onClick()
                 }
             }
         }
 
-        val pauseBtn = makeActionChip("\u23F8", "#232734", "#F3F4F6") {
+        val pauseBtn = makeIconButton(
+            iconType = OverlayIconType.RECORD,
+            fillColor = style.btnFill,
+            borderColor = style.btnBorder,
+            iconColor = style.iconPrimary,
+            desc = "Rec"
+        ) {
             when (lastState.status) {
                 SessionLifecycleStatus.ACTIVE -> {
                     Log.d(TAG, "Clicked Pause -> sending ACTION_PAUSE")
                     LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_PAUSE)
+                    scheduleAutoCollapseIfNeeded()
                 }
                 SessionLifecycleStatus.PAUSED -> {
                     Log.d(TAG, "Clicked Resume -> sending ACTION_RESUME")
                     LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_RESUME)
+                    scheduleAutoCollapseIfNeeded()
                 }
                 else -> {
                     Log.d(TAG, "Clicked Rec -> collapsing & launching start_record")
-                    setExpanded(false)
+                    setExpanded(false, animate = true)
                     openStudio(OVERLAY_ACTION_START_RECORD)
                 }
             }
@@ -245,27 +580,46 @@ class TopDotOverlayController private constructor(private val context: Context) 
         pauseResumeBtn = pauseBtn
         controls.addView(pauseBtn)
 
-        val stopChip = makeActionChip("\u23F9", "#EC3750", "#FFFFFF") {
+        val stopButton = makeIconButton(
+            iconType = OverlayIconType.STOP,
+            fillColor = Color.parseColor("#EC3750"),
+            borderColor = Color.parseColor("#44FFFFFF"),
+            iconColor = Color.WHITE,
+            desc = "Stop"
+        ) {
             Log.d(TAG, "Clicked Stop -> sending ACTION_STOP")
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
-            setExpanded(false)
+            setExpanded(false, animate = true)
         }
-        stopBtn = stopChip
-        controls.addView(stopChip)
+        stopBtn = stopButton
+        controls.addView(stopButton)
 
-        val openChip = makeActionChip("App", "#1E2433", "#93C5FD") {
+        val openButton = makeIconButton(
+            iconType = OverlayIconType.APP,
+            fillColor = style.btnFill,
+            borderColor = style.btnBorder,
+            iconColor = style.iconApp,
+            desc = "App"
+        ) {
             Log.d(TAG, "Clicked App -> collapsing & launching open_app")
-            setExpanded(false)
+            setExpanded(false, animate = true)
             openStudio(OVERLAY_ACTION_OPEN_APP)
         }
-        controls.addView(openChip)
+        controls.addView(openButton)
 
-        val collapseChip = makeActionChip("\u2039", "#1B1E28", "#9CA3AF", marginEndDp = 0f) {
+        val collapseButton = makeIconButton(
+            iconType = OverlayIconType.COLLAPSE,
+            fillColor = style.btnFill,
+            borderColor = style.btnBorder,
+            iconColor = style.iconCollapse,
+            desc = "Collapse",
+            marginEndDp = 0f
+        ) {
             Log.d(TAG, "Clicked Collapse")
             userManuallyCollapsed = true
-            setExpanded(false)
+            setExpanded(false, animate = true)
         }
-        controls.addView(collapseChip)
+        controls.addView(collapseButton)
 
         expandedRow = controls
         pill.addView(controls)
@@ -278,6 +632,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
         var moved = false
 
         dragHandle.setOnTouchListener { _, event ->
+            val dm = context.resources.displayMetrics
+            val maxHalfX = (dm.widthPixels / 2 - dp(36f)).coerceAtLeast(dp(80f))
+            val maxY = (dm.heightPixels - dp(120f)).coerceAtLeast(dp(240f))
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -292,9 +649,10 @@ class TopDotOverlayController private constructor(private val context: Context) 
                     val dy = (event.rawY - downRawY).toInt()
                     if (abs(dx) > dp(8f) || abs(dy) > dp(8f)) {
                         moved = true
+                        cancelAutoCollapse()
                         layoutParams?.let { lp ->
-                            lp.x = (startX + dx).coerceIn(-dp(180f), dp(180f))
-                            lp.y = (startY + dy).coerceIn(dp(4f), dp(420f))
+                            lp.x = (startX + dx).coerceIn(-maxHalfX, maxHalfX)
+                            lp.y = (startY + dy).coerceIn(dp(4f), maxY)
                             runCatching { wm.updateViewLayout(outer, lp) }
                         }
                     }
@@ -309,11 +667,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
                                 .putInt(KEY_OFFSET_Y, lp.y)
                                 .apply()
                         }
+                        scheduleAutoCollapseIfNeeded()
                     } else {
                         val nextExpanded = !isExpanded
                         Log.d(TAG, "Clicked dragHandle -> setExpanded($nextExpanded)")
                         userManuallyCollapsed = !nextExpanded
-                        setExpanded(nextExpanded)
+                        setExpanded(nextExpanded, animate = true)
                     }
                     true
                 }
@@ -328,44 +687,68 @@ class TopDotOverlayController private constructor(private val context: Context) 
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        if (style.useBlurBehind && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+        }
+
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = savedX
             y = savedY
+            if (style.useBlurBehind && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { blurBehindRadius = dp(18f) }
+            }
         }
 
         runCatching {
             wm.addView(outer, lp)
             rootView = outer
             layoutParams = lp
-            Log.d(TAG, "Attached floating bar overlay at x=$savedX y=$savedY")
+            Log.d(TAG, "Attached floating bar overlay theme=${currentConfig.theme} size=${currentConfig.size} opacity=${currentConfig.opacityPct}% at x=$savedX y=$savedY")
         }.onFailure { err ->
             Log.e(TAG, "Failed to attach floating bar overlay", err)
         }
     }
 
-    private fun setExpanded(expanded: Boolean) {
-        isExpanded = expanded
-        expandedRow?.visibility = if (expanded) View.VISIBLE else View.GONE
-        expandedTimerView?.visibility = if (expanded) View.VISIBLE else View.GONE
+    private fun setExpanded(expanded: Boolean, animate: Boolean = true) {
         val pill = pillContainer ?: return
         val outer = rootView ?: return
         val lp = layoutParams ?: return
+
+        if (animate) {
+            runCatching {
+                TransitionManager.beginDelayedTransition(
+                    pill,
+                    AutoTransition().apply {
+                        duration = 180L
+                        interpolator = DecelerateInterpolator()
+                    }
+                )
+            }
+        }
+
+        isExpanded = expanded
+        expandedRow?.visibility = if (expanded) View.VISIBLE else View.GONE
+        expandedTimerView?.visibility = if (expanded) View.VISIBLE else View.GONE
+
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (expanded) {
-            pill.setPadding(dp(12f), dp(6f), dp(8f), dp(6f))
+            pill.setPadding(sdp(12f), sdp(6f), sdp(8f), sdp(6f))
             compactTimerView?.visibility = View.GONE
             lp.x = 0
             lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(6f))
             runCatching { wm.updateViewLayout(outer, lp) }
+            scheduleAutoCollapseIfNeeded()
         } else {
-            pill.setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            cancelAutoCollapse()
+            pill.setPadding(sdp(10f), sdp(6f), sdp(10f), sdp(6f))
             lp.x = prefs.getInt(KEY_OFFSET_X, 0)
             lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(4f))
             runCatching { wm.updateViewLayout(outer, lp) }
@@ -374,6 +757,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     private fun renderState(state: RecorderUiState) {
+        val style = themeStyle(currentConfig.theme)
         val active = state.status == SessionLifecycleStatus.ACTIVE
         val paused = state.status == SessionLifecycleStatus.PAUSED
         val dotColor = when {
@@ -416,10 +800,19 @@ class TopDotOverlayController private constructor(private val context: Context) 
                 paused -> "PAUSED"
                 else -> "Lookout"
             }
-            pauseResumeBtn?.text = when {
-                active -> "\u23F8"
-                paused -> "\u25B6"
-                else -> "Rec"
+            when {
+                active -> {
+                    pauseResumeBtn?.updateIcon(OverlayIconType.PAUSE, style.iconPrimary)
+                    pauseResumeBtn?.contentDescription = "Pause"
+                }
+                paused -> {
+                    pauseResumeBtn?.updateIcon(OverlayIconType.PLAY, style.iconPrimary)
+                    pauseResumeBtn?.contentDescription = "Resume"
+                }
+                else -> {
+                    pauseResumeBtn?.updateIcon(OverlayIconType.RECORD, style.iconPrimary)
+                    pauseResumeBtn?.contentDescription = "Rec"
+                }
             }
             stopBtn?.visibility = if (active || paused) View.VISIBLE else View.GONE
         }
@@ -494,6 +887,11 @@ class TopDotOverlayController private constructor(private val context: Context) 
         private const val KEY_ENABLED = "top_dot_enabled"
         private const val KEY_OFFSET_X = "top_dot_offset_x"
         private const val KEY_OFFSET_Y = "top_dot_offset_y"
+        private const val KEY_THEME = "overlay_theme"
+        private const val KEY_SIZE = "overlay_size"
+        private const val KEY_OPACITY_PCT = "overlay_opacity_pct"
+        private const val KEY_ONLY_WHILE_RECORDING = "overlay_only_while_recording"
+        private const val KEY_AUTO_COLLAPSE_SEC = "overlay_auto_collapse_sec"
 
         fun isEnabled(context: Context): Boolean =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -502,6 +900,28 @@ class TopDotOverlayController private constructor(private val context: Context) 
         fun setEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_ENABLED, enabled).apply()
+        }
+
+        fun loadConfig(context: Context): OverlayConfig {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return OverlayConfig(
+                theme = OverlayTheme.fromName(prefs.getString(KEY_THEME, OverlayTheme.OBSIDIAN.name)),
+                size = OverlaySize.fromName(prefs.getString(KEY_SIZE, OverlaySize.DEFAULT.name)),
+                opacityPct = prefs.getInt(KEY_OPACITY_PCT, 100).coerceIn(50, 100),
+                onlyWhileRecording = prefs.getBoolean(KEY_ONLY_WHILE_RECORDING, false),
+                autoCollapseSec = prefs.getInt(KEY_AUTO_COLLAPSE_SEC, 0)
+            )
+        }
+
+        fun saveConfig(context: Context, config: OverlayConfig) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_THEME, config.theme.name)
+                .putString(KEY_SIZE, config.size.name)
+                .putInt(KEY_OPACITY_PCT, config.opacityPct)
+                .putBoolean(KEY_ONLY_WHILE_RECORDING, config.onlyWhileRecording)
+                .putInt(KEY_AUTO_COLLAPSE_SEC, config.autoCollapseSec)
+                .apply()
         }
     }
 }

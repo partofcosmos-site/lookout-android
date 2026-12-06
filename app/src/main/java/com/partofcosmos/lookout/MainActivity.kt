@@ -34,7 +34,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -95,6 +105,9 @@ import androidx.core.content.FileProvider
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.capture.RecorderUiState
+import com.partofcosmos.lookout.capture.OverlayConfig
+import com.partofcosmos.lookout.capture.OverlaySize
+import com.partofcosmos.lookout.capture.OverlayTheme
 import com.partofcosmos.lookout.capture.TopDotOverlayController
 import android.content.Context
 import com.partofcosmos.lookout.protocol.InstantStartResult
@@ -272,6 +285,9 @@ private fun LookoutAppRoot(
     var manualInput by remember { mutableStateOf("") }
     var topDotEnabled by remember {
         mutableStateOf(TopDotOverlayController.isEnabled(context) && Settings.canDrawOverlays(context))
+    }
+    var overlayConfig by remember {
+        mutableStateOf(TopDotOverlayController.loadConfig(context))
     }
 
     var isBusy by remember { mutableStateOf(false) }
@@ -798,6 +814,15 @@ private fun LookoutAppRoot(
                             if (desired) topDotController.showOrUpdate(state) else topDotController.hide()
                         }
                     },
+                    overlayConfig = overlayConfig,
+                    onOverlayConfigChange = { updated ->
+                        overlayConfig = updated
+                        topDotController.applyConfig(context, updated)
+                    },
+                    onResetOverlayPosition = {
+                        topDotController.resetPosition(context)
+                        showToast("Floating bar position reset")
+                    },
                     isLinked = isLinked,
                     onSignInLapse = { beginPairing(primaryProgram) },
                     onUnlinkLapse = {
@@ -1041,36 +1066,96 @@ private fun RecordScreen(
                     }
                 }
 
+                var showFrameLightbox by remember { mutableStateOf(false) }
+
                 if (previewBmp != null && (isLiveOrPaused || hasCompletedResult)) {
-                    Image(
-                        bitmap = previewBmp,
-                        contentDescription = "Preview",
-                        contentScale = ContentScale.Crop,
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
+                            .heightIn(min = 240.dp, max = 440.dp)
                             .clip(RoundedCornerShape(16.dp))
-                    )
+                            .background(Color(0xFF090A0F))
+                            .clickable { showFrameLightbox = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            bitmap = previewBmp,
+                            contentDescription = "Full-Frame Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0xCC090A0F),
+                            border = BorderStroke(0.75.dp, Color(0x2EFFFFFF)),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "${previewBmp.width}×${previewBmp.height} · Tap to expand",
+                                color = Color(0xFFE5E7EB),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 }
 
                 if (state.recentFrames.size > 1 && (isLiveOrPaused || hasCompletedResult)) {
+                    val selectedIdx = inspectedFrameIdx?.coerceIn(0, state.recentFrames.lastIndex)
+                        ?: state.recentFrames.lastIndex
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         itemsIndexed(state.recentFrames) { idx, bytes ->
                             val thumb = remember(bytes) {
                                 runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
                             }
                             if (thumb != null) {
-                                Image(
-                                    bitmap = thumb,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
+                                val isSelected = idx == selectedIdx
+                                Box(
                                     modifier = Modifier
-                                        .size(width = 64.dp, height = 40.dp)
+                                        .size(width = 58.dp, height = 58.dp)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .clickable { onInspectFrame(idx) }
-                                )
+                                        .background(Color(0xFF0A0B0F))
+                                        .border(
+                                            width = if (isSelected) 1.5.dp else 0.75.dp,
+                                            color = if (isSelected) CalmTheme.Crimson else Color(0x22FFFFFF),
+                                            shape = RoundedCornerShape(8.dp)
+                                        )
+                                        .clickable { onInspectFrame(idx) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = "Frame ${idx + 1}",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(2.dp)
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+
+                if (showFrameLightbox) {
+                    val framesForLightbox = remember(state.recentFrames, state.latestPreviewJpeg) {
+                        if (state.recentFrames.isNotEmpty()) state.recentFrames
+                        else listOfNotNull(state.latestPreviewJpeg)
+                    }
+                    if (framesForLightbox.isNotEmpty()) {
+                        val initialIdx = (inspectedFrameIdx ?: framesForLightbox.lastIndex)
+                            .coerceIn(0, framesForLightbox.lastIndex)
+                        FrameLightboxDialog(
+                            frames = framesForLightbox,
+                            initialIndex = initialIdx,
+                            onSelectIndex = { idx ->
+                                if (idx in state.recentFrames.indices) onInspectFrame(idx)
+                            },
+                            onDismiss = { showFrameLightbox = false }
+                        )
                     }
                 }
             }
@@ -1409,6 +1494,9 @@ private fun LibraryScreen(
 private fun SettingsScreen(
     topDotEnabled: Boolean,
     onToggleTopDot: (Boolean) -> Unit,
+    overlayConfig: OverlayConfig,
+    onOverlayConfigChange: (OverlayConfig) -> Unit,
+    onResetOverlayPosition: () -> Unit,
     isLinked: Boolean,
     onSignInLapse: () -> Unit,
     onUnlinkLapse: () -> Unit,
@@ -1432,24 +1520,215 @@ private fun SettingsScreen(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Floating Top Dot Controller
+        // Floating Recording Bar Studio
+        var studioExpanded by remember { mutableStateOf(false) }
+        val showStudio = topDotEnabled || studioExpanded
         Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Compact Samsung-style toolbar below the status bar. Tap to pause, stop, or collapse over any app.", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Dynamic Island-grade floating controller with custom vector icons over any app.", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                    }
+                    Switch(
+                        checked = topDotEnabled,
+                        onCheckedChange = onToggleTopDot,
+                        colors = SwitchDefaults.colors(checkedTrackColor = CalmTheme.Mint, checkedThumbColor = Color.White)
+                    )
                 }
-                Switch(
-                    checked = topDotEnabled,
-                    onCheckedChange = onToggleTopDot,
-                    colors = SwitchDefaults.colors(checkedTrackColor = CalmTheme.Mint, checkedThumbColor = Color.White)
-                )
+
+                if (!topDotEnabled) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CalmTheme.Canvas)
+                            .clickable { studioExpanded = !studioExpanded }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Customize Floating Bar", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(if (studioExpanded) "Hide" else "Configure", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                AnimatedVisibility(visible = showStudio) {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+
+                        Text(
+                            text = "Customize Floating Bar",
+                            color = CalmTheme.InkPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+
+                        // Live Inline Preview
+                        FloatingBarInlinePreview(config = overlayConfig)
+
+                        // Theme Selector
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Theme", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                OverlayTheme.entries.forEach { t ->
+                                    val active = overlayConfig.theme == t
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
+                                            .border(
+                                                width = if (active) 1.dp else 0.dp,
+                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { onOverlayConfigChange(overlayConfig.copy(theme = t)) }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = t.label,
+                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Size Selector
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Size", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                OverlaySize.entries.forEach { s ->
+                                    val active = overlayConfig.size == s
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
+                                            .border(
+                                                width = if (active) 1.dp else 0.dp,
+                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { onOverlayConfigChange(overlayConfig.copy(size = s)) }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = s.label,
+                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Opacity Selector
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Opacity", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(65, 85, 100).forEach { pct ->
+                                    val active = overlayConfig.opacityPct == pct
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
+                                            .border(
+                                                width = if (active) 1.dp else 0.dp,
+                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { onOverlayConfigChange(overlayConfig.copy(opacityPct = pct)) }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "$pct%",
+                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Visibility Toggle
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Show only while recording", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("Auto-hides when idle and re-appears as soon as recording starts", color = CalmTheme.InkSecondary, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = overlayConfig.onlyWhileRecording,
+                                onCheckedChange = { onOverlayConfigChange(overlayConfig.copy(onlyWhileRecording = it)) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = CalmTheme.Mint, checkedThumbColor = Color.White)
+                            )
+                        }
+
+                        // Auto-collapse Selector
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Auto-collapse", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(0 to "Off", 5 to "5s", 10 to "10s").forEach { (sec, label) ->
+                                    val active = overlayConfig.autoCollapseSec == sec
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
+                                            .border(
+                                                width = if (active) 1.dp else 0.dp,
+                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { onOverlayConfigChange(overlayConfig.copy(autoCollapseSec = sec)) }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Reset Position Button
+                        Button(
+                            onClick = onResetOverlayPosition,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Canvas, contentColor = CalmTheme.InkPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Reset Position", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
         }
 
@@ -1584,6 +1863,266 @@ private fun SettingsScreen(
                     Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                 }
                 Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun FloatingBarInlinePreview(config: OverlayConfig) {
+    val pillFill = when (config.theme) {
+        OverlayTheme.OBSIDIAN -> Color(0xF507080C)
+        OverlayTheme.FROSTED -> Color(0xCC141720)
+        OverlayTheme.LIGHT_GLASS -> Color(0xDCEEF1F6)
+        OverlayTheme.CRIMSON_DARK -> Color(0xE61B0E14)
+    }
+    val pillBorder = when (config.theme) {
+        OverlayTheme.OBSIDIAN -> Color(0x2EFFFFFF)
+        OverlayTheme.FROSTED -> Color(0x3DFFFFFF)
+        OverlayTheme.LIGHT_GLASS -> Color(0x2E11131A)
+        OverlayTheme.CRIMSON_DARK -> Color(0x55EC3750)
+    }
+    val textColor = when (config.theme) {
+        OverlayTheme.LIGHT_GLASS -> Color(0xFF11131A)
+        else -> Color(0xFFF3F4F6)
+    }
+    val btnFill = when (config.theme) {
+        OverlayTheme.OBSIDIAN -> Color(0xFF1D202B)
+        OverlayTheme.FROSTED -> Color(0x28FFFFFF)
+        OverlayTheme.LIGHT_GLASS -> Color(0x1611131A)
+        OverlayTheme.CRIMSON_DARK -> Color(0xFF2C1620)
+    }
+    val btnBorder = when (config.theme) {
+        OverlayTheme.LIGHT_GLASS -> Color(0x1E11131A)
+        OverlayTheme.CRIMSON_DARK -> Color(0x44EC3750)
+        else -> Color(0x26FFFFFF)
+    }
+    val appIconColor = when (config.theme) {
+        OverlayTheme.LIGHT_GLASS -> Color(0xFF2563EB)
+        OverlayTheme.CRIMSON_DARK -> Color(0xFFFDA4AF)
+        else -> Color(0xFF93C5FD)
+    }
+
+    val scale = config.size.scale
+    val btnSize = (28f * scale).dp
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF0A0C12))
+            .border(0.75.dp, Color(0x1AFFFFFF), RoundedCornerShape(14.dp))
+            .padding(vertical = 18.dp, horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = pillFill,
+            border = BorderStroke(1.dp, pillBorder),
+            modifier = Modifier.alpha(config.opacityPct.coerceIn(50, 100) / 100f)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = (11f * scale).dp, vertical = (6f * scale).dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy((6f * scale).dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size((8.5f * scale).dp)
+                        .clip(CircleShape)
+                        .background(CalmTheme.Crimson)
+                )
+                Text(
+                    text = "00:42",
+                    color = textColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = (11.5f * scale).sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.width((2f * scale).dp))
+                Box(
+                    modifier = Modifier
+                        .size(btnSize)
+                        .clip(CircleShape)
+                        .background(btnFill)
+                        .border(0.75.dp, btnBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(LookoutIcons.Pause, contentDescription = null, tint = textColor, modifier = Modifier.size((12f * scale).dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(btnSize)
+                        .clip(CircleShape)
+                        .background(CalmTheme.Crimson)
+                        .border(0.75.dp, Color(0x44FFFFFF), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(LookoutIcons.StopSquare, contentDescription = null, tint = Color.White, modifier = Modifier.size((11f * scale).dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(btnSize)
+                        .clip(CircleShape)
+                        .background(btnFill)
+                        .border(0.75.dp, btnBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy((2f * scale).dp)) { repeat(2) { Row(horizontalArrangement = Arrangement.spacedBy((2f * scale).dp)) { repeat(2) { Box(Modifier.size((4f * scale).dp).clip(RoundedCornerShape(1.dp)).background(appIconColor)) } } } }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FrameLightboxDialog(
+    frames: List<ByteArray>,
+    initialIndex: Int,
+    onSelectIndex: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var currentIndex by remember(frames.size) { mutableIntStateOf(initialIndex.coerceIn(0, frames.lastIndex)) }
+    var zoomScale by remember(currentIndex) { mutableFloatStateOf(1f) }
+    var panOffset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
+
+    val activeBytes = frames[currentIndex]
+    val activeBmp = remember(activeBytes) {
+        runCatching { BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size)?.asImageBitmap() }.getOrNull()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF050608))
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Frame ${currentIndex + 1} of ${frames.size}",
+                        color = CalmTheme.InkPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (activeBmp != null) {
+                        Text(
+                            text = "${activeBmp.width}×${activeBmp.height} · Pinch to zoom (${"%.1f".format(zoomScale)}x)",
+                            color = CalmTheme.InkSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Close", color = CalmTheme.InkPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(0xFF050608))
+                    .pointerInput(currentIndex) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (zoomScale * zoom).coerceIn(1f, 4f)
+                            zoomScale = newScale
+                            if (newScale > 1.01f) {
+                                val maxX = (size.width * (newScale - 1f)) * 0.5f
+                                val maxY = (size.height * (newScale - 1f)) * 0.5f
+                                panOffset = Offset(
+                                    x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            } else {
+                                panOffset = Offset.Zero
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (activeBmp != null) {
+                    Image(
+                        bitmap = activeBmp,
+                        contentDescription = "Full-Screen Frame ${currentIndex + 1}",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = zoomScale,
+                                scaleY = zoomScale,
+                                translationX = panOffset.x,
+                                translationY = panOffset.y
+                            )
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = CalmTheme.Surface
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            if (currentIndex > 0) {
+                                currentIndex -= 1
+                                onSelectIndex(currentIndex)
+                            }
+                        },
+                        enabled = currentIndex > 0,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Prev", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    if (zoomScale > 1.05f) {
+                        TextButton(
+                            onClick = {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            }
+                        ) {
+                            Text("1x", color = CalmTheme.Mint, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (currentIndex < frames.lastIndex) {
+                                currentIndex += 1
+                                onSelectIndex(currentIndex)
+                            }
+                        },
+                        enabled = currentIndex < frames.lastIndex,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Next", fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }

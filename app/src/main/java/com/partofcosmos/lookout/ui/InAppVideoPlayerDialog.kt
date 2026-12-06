@@ -1,11 +1,12 @@
 package com.partofcosmos.lookout.ui
 
+import android.media.MediaPlayer
 import android.net.Uri
 import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,7 +50,7 @@ import kotlinx.coroutines.delay
 
 /**
  * Built-in looping MP4 player for both Local Offline Studio MP4s and Cloud R2/Lapse MP4s.
- * Loops automatically so short 1-3s timelapses stay visible and inspectable instead of flashing closed.
+ * Preserves true video aspect ratio (Fit, zero cropping or distortion) and loops automatically.
  */
 @Composable
 fun InAppVideoPlayerDialog(
@@ -67,6 +68,8 @@ fun InAppVideoPlayerDialog(
     var isPlaying by remember { mutableStateOf(true) }
     var durationMs by remember { mutableIntStateOf(0) }
     var positionMs by remember { mutableIntStateOf(0) }
+    var videoWidth by remember { mutableIntStateOf(0) }
+    var videoHeight by remember { mutableIntStateOf(0) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(videoViewRef, isPrepared, isPlaying) {
@@ -106,8 +109,9 @@ fun InAppVideoPlayerDialog(
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp
                     )
+                    val dimSuffix = if (videoWidth > 0 && videoHeight > 0) " \u00B7 ${videoWidth}\u00D7${videoHeight}" else ""
                     Text(
-                        text = subtitle,
+                        text = subtitle + dimSuffix,
                         color = LookoutPalette.Cyan,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -118,8 +122,8 @@ fun InAppVideoPlayerDialog(
                 }
             }
 
-            // Video Viewport
-            Box(
+            // Video Viewport — True Fit Aspect Ratio (Zero Crop / Zero Distortion)
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -153,12 +157,31 @@ fun InAppVideoPlayerDialog(
                         }
                     }
                 } else {
+                    val containerRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 1f
+                    val videoModifier = if (videoWidth > 0 && videoHeight > 0) {
+                        val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+                        if (videoRatio > containerRatio) {
+                            Modifier.size(width = maxWidth, height = maxWidth / videoRatio)
+                        } else {
+                            Modifier.size(width = maxHeight * videoRatio, height = maxHeight)
+                        }
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+
                     AndroidView(
                         factory = { ctx ->
                             VideoView(ctx).apply {
                                 setVideoURI(videoUri)
                                 setOnPreparedListener { mp ->
                                     mp.isLooping = true
+                                    runCatching {
+                                        mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                                    }
+                                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                                        videoWidth = mp.videoWidth
+                                        videoHeight = mp.videoHeight
+                                    }
                                     isPrepared = true
                                     durationMs = mp.duration.coerceAtLeast(1)
                                     start()
@@ -171,7 +194,7 @@ fun InAppVideoPlayerDialog(
                                 videoViewRef = this
                             }
                         },
-                        modifier = Modifier.fillMaxSize()
+                        modifier = videoModifier
                     )
 
                     if (!isPrepared) {
