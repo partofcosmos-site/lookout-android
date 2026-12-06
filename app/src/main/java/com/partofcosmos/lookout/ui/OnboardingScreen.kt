@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,8 +15,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -37,7 +40,8 @@ fun OnboardingScreen(
     isLinked: Boolean,
     errorBanner: String? = null,
     onSignInLapse: () -> Unit,
-    onContinueToStudio: (preferCloud: Boolean) -> Unit
+    onContinueToStudio: (preferCloud: Boolean) -> Unit,
+    onOpenLegal: (LegalDocument) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -48,7 +52,12 @@ fun OnboardingScreen(
             .padding(horizontal = 24.dp, vertical = 28.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
             Spacer(Modifier.height(12.dp))
 
             // Clean Brand Mark
@@ -76,7 +85,7 @@ fun OnboardingScreen(
                     letterSpacing = (-0.6).sp
                 )
                 Text(
-                    text = "Record screen and camera timelapses on Android, sync directly to Hack Club Lapse & Hackatime, or render local H.264 MP4s offline.",
+                    text = "Record screen and camera timelapses on Android. Sync straight to Hack Club Lapse & Hackatime, or save MP4 videos locally on your device.",
                     color = Color(0xFF9398AA),
                     fontSize = 15.sp,
                     lineHeight = 22.sp
@@ -95,20 +104,22 @@ fun OnboardingScreen(
                     FeatureRow(
                         icon = LookoutIcons.ScreenDisplay,
                         title = "Screen & Camera Timelapses",
-                        subtitle = "Capture full screen, a single app, or your desk with upright rear/front camera."
+                        subtitle = "Capture your full screen, a single app, or your desk with the front or rear camera."
                     )
                     FeatureRow(
                         icon = LookoutIcons.PlugConnect,
-                        title = "Native Lapse & Hackatime Publish",
-                        subtitle = "Sign in once via PKCE, pick your Hackatime project, and publish straight from the app."
+                        title = "Direct Lapse & Hackatime Publish",
+                        subtitle = "Sign in once with Hack Club Lapse, pick your Hackatime project, and publish right from the app."
                     )
                     FeatureRow(
                         icon = LookoutIcons.Filmstrip,
-                        title = "Offline MP4 & Floating Toolbar",
-                        subtitle = "Works offline with on-device H.264 stitching plus an optional compact floating control bar."
+                        title = "Offline Video & Floating Controls",
+                        subtitle = "Save MP4 timelapses completely offline, with an optional compact floating control bar."
                     )
                 }
             }
+
+            Spacer(Modifier.height(12.dp))
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -159,6 +170,36 @@ fun OnboardingScreen(
                 ) {
                     Text("Skip for now \u00B7 Use Offline MP4", color = Color(0xFF9398AA), fontSize = 14.sp)
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Privacy Policy",
+                    color = Color(0xFF9398AA),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onOpenLegal(LegalDocument.PRIVACY) }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                )
+                Text(
+                    text = "\u00B7",
+                    color = Color(0xFF5F6476),
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = "Terms of Use",
+                    color = Color(0xFF9398AA),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onOpenLegal(LegalDocument.TERMS) }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                )
             }
         }
     }

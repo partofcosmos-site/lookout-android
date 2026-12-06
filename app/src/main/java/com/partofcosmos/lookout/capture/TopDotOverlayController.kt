@@ -24,16 +24,22 @@ import android.transition.TransitionManager
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 
 enum class OverlayTheme(val label: String) {
@@ -198,6 +204,28 @@ class OverlayIconView(
     }
 }
 
+private class DismissCircleView(context: Context) : View(context) {
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val u = min(w, h)
+        strokePaint.strokeWidth = u * 0.055f
+        val arm = u * 0.16f
+        canvas.drawLine(cx - arm, cy - arm, cx + arm, cy + arm, strokePaint)
+        canvas.drawLine(cx + arm, cy - arm, cx - arm, cy + arm, strokePaint)
+    }
+}
+
 private data class OverlayThemeStyle(
     val pillFill: Int,
     val pillBorder: Int,
@@ -228,6 +256,10 @@ class TopDotOverlayController private constructor(private val context: Context) 
     private var layoutParams: WindowManager.LayoutParams? = null
     private var pulseAnim: ObjectAnimator? = null
 
+    private var dismissContainerView: FrameLayout? = null
+    private var dismissCircleView: DismissCircleView? = null
+    private var inDismissZone = false
+
     private var dotView: View? = null
     private var compactTimerView: TextView? = null
     private var expandedRow: LinearLayout? = null
@@ -240,6 +272,10 @@ class TopDotOverlayController private constructor(private val context: Context) 
     private var lastLifecycle: SessionLifecycleStatus = SessionLifecycleStatus.IDLE
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
     private var currentConfig: OverlayConfig = loadConfig(context)
+
+    init {
+        _overlayVisibleState.value = isEnabled(context)
+    }
 
     private val autoCollapseRunnable = Runnable {
         if (isExpanded && rootView != null) {
@@ -327,6 +363,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
     private fun hideInternal(preserveLifecycle: Boolean = false) {
         cancelAutoCollapse()
+        hideDismissTarget()
         pulseAnim?.cancel()
         pulseAnim = null
         rootView?.let { v ->
@@ -364,6 +401,213 @@ class TopDotOverlayController private constructor(private val context: Context) 
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).toInt()
 
     private fun sdp(value: Float): Int = dp(value * currentConfig.size.scale).coerceAtLeast(1)
+
+    private fun overlayWindowType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    private fun maxHalfOffsetX(viewWidth: Int): Int {
+        val dm = context.resources.displayMetrics
+        val halfW = if (viewWidth > 0) viewWidth / 2 else dp(36f)
+        return (dm.widthPixels / 2 - halfW - dp(4f)).coerceAtLeast(0)
+    }
+
+    private fun maxOffsetY(viewHeight: Int): Int {
+        val dm = context.resources.displayMetrics
+        val h = if (viewHeight > 0) viewHeight else dp(48f)
+        return (dm.heightPixels - h - dp(24f)).coerceAtLeast(dp(200f))
+    }
+
+    private fun performConfirmHaptic(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        view.performHapticFeedback(code)
+    }
+
+    private fun showDismissTarget() {
+        if (dismissContainerView != null) return
+        inDismissZone = false
+
+        val circleSize = dp(60f)
+        val containerSize = dp(84f)
+        val circle = DismissCircleView(context).apply {
+            background = circleBg(DISMISS_FILL_IDLE, DISMISS_BORDER)
+            elevation = dp(8f).toFloat()
+            layoutParams = FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER)
+        }
+        val container = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+            alpha = 0f
+            addView(circle)
+        }
+
+        val lp = WindowManager.LayoutParams(
+            containerSize,
+            containerSize,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(48f)
+        }
+
+        runCatching {
+            wm.addView(container, lp)
+            dismissContainerView = container
+            dismissCircleView = circle
+            container.animate().alpha(1f).setDuration(140L).start()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to attach dismiss target overlay", err)
+        }
+    }
+
+    private fun hideDismissTarget() {
+        dismissCircleView?.animate()?.cancel()
+        dismissContainerView?.let { v ->
+            v.animate().cancel()
+            runCatching { wm.removeView(v) }
+        }
+        dismissContainerView = null
+        dismissCircleView = null
+        inDismissZone = false
+    }
+
+    private fun isInsideDismissZone(rawX: Float, rawY: Float): Boolean {
+        val circle = dismissCircleView
+        val cx: Float
+        val cy: Float
+        if (circle != null && circle.isLaidOut && circle.width > 0 && circle.height > 0) {
+            val loc = IntArray(2)
+            circle.getLocationOnScreen(loc)
+            cx = loc[0] + circle.width * 0.5f
+            cy = loc[1] + circle.height * 0.5f
+        } else {
+            val dm = context.resources.displayMetrics
+            cx = dm.widthPixels * 0.5f
+            cy = (dm.heightPixels - dp(48f) - dp(42f)).toFloat()
+        }
+        val dist = hypot((rawX - cx).toDouble(), (rawY - cy).toDouble()).toFloat()
+        return dist <= dp(72f)
+    }
+
+    private fun updateDismissTargetHover(sourceView: View, rawX: Float, rawY: Float) {
+        val circle = dismissCircleView ?: return
+        val inside = isInsideDismissZone(rawX, rawY)
+        if (inside == inDismissZone) return
+        inDismissZone = inside
+        if (inside) {
+            sourceView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            (circle.background as? GradientDrawable)?.setColor(DISMISS_FILL_ACTIVE)
+            circle.animate().scaleX(1.18f).scaleY(1.18f).setDuration(120L).start()
+        } else {
+            (circle.background as? GradientDrawable)?.setColor(DISMISS_FILL_IDLE)
+            circle.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120L).start()
+        }
+    }
+
+    private fun attachDragOrTapListener(
+        target: View,
+        isButton: Boolean,
+        onTap: () -> Unit
+    ) {
+        val touchSlop = dp(10f)
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+
+        fun resetPressState(v: View) {
+            if (isButton) {
+                v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(110L).start()
+            }
+        }
+
+        target.setOnTouchListener { v, event ->
+            val outer = rootView ?: return@setOnTouchListener false
+            val lp = layoutParams ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    moved = false
+                    if (isButton) {
+                        v.animate().scaleX(0.90f).scaleY(0.90f).alpha(0.78f).setDuration(70L).start()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        moved = true
+                        resetPressState(v)
+                        cancelAutoCollapse()
+                        showDismissTarget()
+                    }
+                    if (moved) {
+                        val maxHalfX = maxHalfOffsetX(outer.width)
+                        val maxY = maxOffsetY(outer.height)
+                        lp.x = (startX + dx).coerceIn(-maxHalfX, maxHalfX)
+                        lp.y = (startY + dy).coerceIn(dp(4f), maxY)
+                        runCatching { wm.updateViewLayout(outer, lp) }
+                        updateDismissTargetHover(v, event.rawX, event.rawY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    resetPressState(v)
+                    if (moved) {
+                        val shouldDismiss = isInsideDismissZone(event.rawX, event.rawY)
+                        hideDismissTarget()
+                        if (shouldDismiss) {
+                            performConfirmHaptic(v)
+                            Log.d(TAG, "Dismissed floating bar via bottom drop target")
+                            setEnabled(context, false)
+                            hideInternal()
+                        } else {
+                            val maxHalfX = maxHalfOffsetX(outer.width)
+                            lp.x = lp.x.coerceIn(-maxHalfX, maxHalfX)
+                            lp.y = lp.y.coerceAtLeast(dp(4f))
+                            runCatching { wm.updateViewLayout(outer, lp) }
+                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putInt(KEY_OFFSET_X, lp.x)
+                                .putInt(KEY_OFFSET_Y, lp.y)
+                                .apply()
+                            scheduleAutoCollapseIfNeeded()
+                        }
+                    } else {
+                        v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                        onTap()
+                    }
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    resetPressState(v)
+                    if (moved) {
+                        hideDismissTarget()
+                        scheduleAutoCollapseIfNeeded()
+                    }
+                    moved = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
 
     private fun themeStyle(theme: OverlayTheme): OverlayThemeStyle {
         val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -464,7 +708,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         }
         pillContainer = pill
 
-        // Dedicated drag & expand/collapse handle strictly separated from action buttons
+        // Drag & expand/collapse handle (all buttons also support drag-to-move)
         val dragHandle = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -490,6 +734,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setTextColor(style.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f * scale)
             typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             setPadding(sdp(7f), 0, sdp(2f), 0)
             visibility = View.GONE
         }
@@ -500,6 +745,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setTextColor(style.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale)
             typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             setPadding(sdp(7f), 0, sdp(4f), 0)
             visibility = View.GONE
         }
@@ -534,18 +780,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
                 layoutParams = LinearLayout.LayoutParams(btnDiameter, btnDiameter).apply {
                     marginEnd = if (marginEndDp > 0f) sdp(marginEndDp) else 0
                 }
-                setOnTouchListener { v, ev ->
-                    when (ev.action) {
-                        MotionEvent.ACTION_DOWN -> {
-                            v.animate().scaleX(0.88f).scaleY(0.88f).alpha(0.7f).setDuration(70L).start()
-                        }
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(110L).start()
-                        }
-                    }
-                    false
-                }
-                setOnClickListener {
+                attachDragOrTapListener(this, isButton = true) {
                     Log.d(TAG, "Clicked icon='$contentDescription' status=${lastState.status}")
                     onClick()
                 }
@@ -625,66 +860,11 @@ class TopDotOverlayController private constructor(private val context: Context) 
         pill.addView(controls)
         outer.addView(pill)
 
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = savedX
-        var startY = savedY
-        var moved = false
-
-        dragHandle.setOnTouchListener { _, event ->
-            val dm = context.resources.displayMetrics
-            val maxHalfX = (dm.widthPixels / 2 - dp(36f)).coerceAtLeast(dp(80f))
-            val maxY = (dm.heightPixels - dp(120f)).coerceAtLeast(dp(240f))
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = layoutParams?.x ?: 0
-                    startY = layoutParams?.y ?: dp(6f)
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downRawX).toInt()
-                    val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(8f) || abs(dy) > dp(8f)) {
-                        moved = true
-                        cancelAutoCollapse()
-                        layoutParams?.let { lp ->
-                            lp.x = (startX + dx).coerceIn(-maxHalfX, maxHalfX)
-                            lp.y = (startY + dy).coerceIn(dp(4f), maxY)
-                            runCatching { wm.updateViewLayout(outer, lp) }
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (moved) {
-                        layoutParams?.let { lp ->
-                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                                .edit()
-                                .putInt(KEY_OFFSET_X, lp.x)
-                                .putInt(KEY_OFFSET_Y, lp.y)
-                                .apply()
-                        }
-                        scheduleAutoCollapseIfNeeded()
-                    } else {
-                        val nextExpanded = !isExpanded
-                        Log.d(TAG, "Clicked dragHandle -> setExpanded($nextExpanded)")
-                        userManuallyCollapsed = !nextExpanded
-                        setExpanded(nextExpanded, animate = true)
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
+        attachDragOrTapListener(dragHandle, isButton = false) {
+            val nextExpanded = !isExpanded
+            Log.d(TAG, "Clicked dragHandle -> setExpanded($nextExpanded)")
+            userManuallyCollapsed = !nextExpanded
+            setExpanded(nextExpanded, animate = true)
         }
 
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -695,7 +875,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
+            overlayWindowType(),
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -738,22 +918,28 @@ class TopDotOverlayController private constructor(private val context: Context) 
         expandedRow?.visibility = if (expanded) View.VISIBLE else View.GONE
         expandedTimerView?.visibility = if (expanded) View.VISIBLE else View.GONE
 
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (expanded) {
             pill.setPadding(sdp(12f), sdp(6f), sdp(8f), sdp(6f))
             compactTimerView?.visibility = View.GONE
-            lp.x = 0
-            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(6f))
-            runCatching { wm.updateViewLayout(outer, lp) }
             scheduleAutoCollapseIfNeeded()
         } else {
             cancelAutoCollapse()
             pill.setPadding(sdp(10f), sdp(6f), sdp(10f), sdp(6f))
-            lp.x = prefs.getInt(KEY_OFFSET_X, 0)
-            lp.y = prefs.getInt(KEY_OFFSET_Y, dp(6f)).coerceAtLeast(dp(4f))
-            runCatching { wm.updateViewLayout(outer, lp) }
         }
+
         renderState(lastState)
+
+        val dm = context.resources.displayMetrics
+        outer.measure(
+            View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST)
+        )
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val targetX = if (expanded) lp.x else prefs.getInt(KEY_OFFSET_X, lp.x)
+        val maxHalfX = maxHalfOffsetX(outer.measuredWidth)
+        lp.x = targetX.coerceIn(-maxHalfX, maxHalfX)
+        lp.y = lp.y.coerceAtLeast(dp(4f))
+        runCatching { wm.updateViewLayout(outer, lp) }
     }
 
     private fun renderState(state: RecorderUiState) {
@@ -875,6 +1061,13 @@ class TopDotOverlayController private constructor(private val context: Context) 
         const val OVERLAY_ACTION_START_RECORD = "start_record"
         const val OVERLAY_ACTION_OPEN_APP = "open_app"
 
+        private val DISMISS_FILL_IDLE = Color.parseColor("#E6181A22")
+        private val DISMISS_FILL_ACTIVE = Color.parseColor("#EC3750")
+        private val DISMISS_BORDER = Color.parseColor("#44FFFFFF")
+
+        private val _overlayVisibleState = MutableStateFlow(false)
+        val overlayVisibleState: StateFlow<Boolean> = _overlayVisibleState.asStateFlow()
+
         @Volatile
         private var instance: TopDotOverlayController? = null
 
@@ -896,10 +1089,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
         fun isEnabled(context: Context): Boolean =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(KEY_ENABLED, false)
+                .also { _overlayVisibleState.value = it }
 
         fun setEnabled(context: Context, enabled: Boolean) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_ENABLED, enabled).apply()
+            _overlayVisibleState.value = enabled
         }
 
         fun loadConfig(context: Context): OverlayConfig {

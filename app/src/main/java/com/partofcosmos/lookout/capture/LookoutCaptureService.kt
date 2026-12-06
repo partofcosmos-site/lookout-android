@@ -1,4 +1,4 @@
-﻿package com.partofcosmos.lookout.capture
+package com.partofcosmos.lookout.capture
 
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -36,6 +37,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.service.quicksettings.TileService
 import android.view.Surface
 import android.view.WindowManager
 import android.view.Display
@@ -144,7 +146,11 @@ class LookoutCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_START_SCREEN -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -173,7 +179,16 @@ class LookoutCaptureService : Service() {
             ACTION_STOP -> scope.launch { stopActiveSession() }
             ACTION_SYNC_TOP_DOT -> { ensureTopDot().showOrUpdate(_state.value) }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    private fun notifyQuickSettingsTile() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, LookoutTileService::class.java)
+            )
+        }
     }
 
     private fun startForegroundCompat(text: String, isCamera: Boolean, isPaused: Boolean) {
@@ -293,6 +308,7 @@ class LookoutCaptureService : Service() {
                     redirectUrl = if (preserveUrls) existing.redirectUrl else null
                 )
             }
+            notifyQuickSettingsTile()
         }
     }
 
@@ -364,6 +380,8 @@ class LookoutCaptureService : Service() {
     }
 
     private fun startScreenSession(token: String, resultCode: Int, data: Intent, intervalSec: Int) {
+        loopJob?.cancel()
+        loopJob = null
         teardownCaptureResources()
         resetStateIfNewToken(token, CaptureMode.SCREEN, intervalSec)
         activeToken = token
@@ -427,11 +445,14 @@ class LookoutCaptureService : Service() {
                 lastError = null
             )
         }
+        notifyQuickSettingsTile()
         startTicker()
         startCaptureLoop(token, initialWarmupMs = 450L)
     }
 
     private fun startCameraSession(token: String, useFront: Boolean, intervalSec: Int) {
+        loopJob?.cancel()
+        loopJob = null
         teardownCaptureResources()
         resetStateIfNewToken(token, CaptureMode.CAMERA, intervalSec)
         activeToken = token
@@ -471,6 +492,7 @@ class LookoutCaptureService : Service() {
                 lastError = null
             )
         }
+        notifyQuickSettingsTile()
         startTicker()
         startCaptureLoop(token, initialWarmupMs = 200L)
     }
@@ -603,6 +625,7 @@ class LookoutCaptureService : Service() {
                             lastError = e.message
                         )
                     }
+                    notifyQuickSettingsTile()
                     updateNotification("Paused (server conflict)", isPaused = true)
                     break
                 } catch (t: Throwable) {
@@ -633,32 +656,39 @@ class LookoutCaptureService : Service() {
         return synchronized(captureLock) {
             val reader = imageReader ?: return null
             val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+            var bitmap: Bitmap? = null
+            var cropped: Bitmap? = null
             try {
                 val plane = image.planes[0]
                 val buffer = plane.buffer
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
                 val rowPadding = rowStride - pixelStride * image.width
-                val bitmap = Bitmap.createBitmap(
+                bitmap = Bitmap.createBitmap(
                     image.width + rowPadding / pixelStride,
                     image.height,
                     Bitmap.Config.ARGB_8888
                 )
                 bitmap.copyPixelsFromBuffer(buffer)
-                val cropped = Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
-                bitmap.recycle()
+                val target = if (rowPadding == 0) {
+                    bitmap
+                } else {
+                    Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also {
+                        cropped = it
+                        bitmap.recycle()
+                        bitmap = null
+                    }
+                }
 
-                if (isBlankBitmap(cropped)) {
-                    cropped.recycle()
+                if (isBlankBitmap(target)) {
                     _state.update { it.copy(skippedBlankFrames = it.skippedBlankFrames + 1) }
                     return null
                 }
 
                 val out = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                val w = cropped.width
-                val h = cropped.height
-                cropped.recycle()
+                target.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                val w = target.width
+                val h = target.height
 
                 CapturedFrame(
                     jpegBytes = out.toByteArray(),
@@ -667,6 +697,8 @@ class LookoutCaptureService : Service() {
                     capturedAtIso = Instant.now().toString()
                 )
             } finally {
+                if (cropped != null && !cropped!!.isRecycled) runCatching { cropped!!.recycle() }
+                if (bitmap != null && !bitmap!!.isRecycled) runCatching { bitmap!!.recycle() }
                 runCatching { image.close() }
             }
         }
@@ -738,6 +770,10 @@ class LookoutCaptureService : Service() {
                 try {
                     cm.openCamera(camId, object : CameraDevice.StateCallback() {
                         override fun onOpened(camera: CameraDevice) {
+                            if (!cont.isActive) {
+                                runCatching { camera.close() }
+                                return
+                            }
                             openedDevice = camera
                             try {
                                 @Suppress("DEPRECATION")
@@ -851,6 +887,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
                 updateNotification("Local Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             } else {
                 grabValidFrameWithRetry()?.let { frame ->
@@ -871,6 +908,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
                 updateNotification("Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             }
         } catch (e: CancellationException) {
@@ -895,6 +933,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
                 updateNotification("Local Studio \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 200L)
             } else {
@@ -911,6 +950,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
                 updateNotification("Recording \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
                 startCaptureLoop(token, initialWarmupMs = 250L)
             }
@@ -981,6 +1021,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
             } else {
                 val stopInfo = api.stopSession(token)
                 ratchet.onSessionInactive(stopInfo.trackedSeconds)
@@ -998,6 +1039,7 @@ class LookoutCaptureService : Service() {
                         lastError = null
                     )
                 }
+                notifyQuickSettingsTile()
                 updateNotification("Compiling cloud timelapse...", isPaused = true)
 
                 var latest = stopInfo
@@ -1023,6 +1065,7 @@ class LookoutCaptureService : Service() {
                                 latest.status != SessionLifecycleStatus.FAILED
                         )
                     }
+                    notifyQuickSettingsTile()
                 }
                 _state.update { it.copy(isCompilingPollActive = false) }
             }
@@ -1032,6 +1075,7 @@ class LookoutCaptureService : Service() {
             _state.update { it.copy(isCompilingPollActive = false, lastError = t.message) }
         } finally {
             teardownCaptureResources()
+            notifyQuickSettingsTile()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -1071,6 +1115,7 @@ class LookoutCaptureService : Service() {
         } else {
             overlay.hide()
         }
+        notifyQuickSettingsTile()
         teardownCaptureResources()
         scope.cancel()
         super.onDestroy()

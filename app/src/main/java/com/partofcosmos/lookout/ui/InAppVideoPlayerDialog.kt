@@ -3,7 +3,6 @@ package com.partofcosmos.lookout.ui
 import android.media.MediaPlayer
 import android.net.Uri
 import android.widget.VideoView
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,16 +21,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,12 +42,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+
+private object CalmTheme {
+    val Canvas = Color(0xFF101116)
+    val Surface = Color(0xFF181A22)
+    val SurfaceHigh = Color(0xFF222530)
+    val Divider = Color(0xFF242733)
+    val InkPrimary = Color(0xFFF3F4F6)
+    val InkSecondary = Color(0xFF9398AA)
+    val Crimson = Color(0xFFEC3750)
+    val Mint = Color(0xFF22C55E)
+}
 
 /**
  * Built-in looping MP4 player for both Local Offline Studio MP4s and Cloud R2/Lapse MP4s.
@@ -63,21 +79,66 @@ fun InAppVideoPlayerDialog(
     onOpenExternal: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    var isPrepared by remember { mutableStateOf(false) }
-    var isPlaying by remember { mutableStateOf(true) }
-    var durationMs by remember { mutableIntStateOf(0) }
-    var positionMs by remember { mutableIntStateOf(0) }
-    var videoWidth by remember { mutableIntStateOf(0) }
-    var videoHeight by remember { mutableIntStateOf(0) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var videoViewRef by remember(videoUri) { mutableStateOf<VideoView?>(null) }
+    var isPrepared by remember(videoUri) { mutableStateOf(false) }
+    var isPlaying by remember(videoUri) { mutableStateOf(true) }
+    var wasPlayingBeforePause by remember(videoUri) { mutableStateOf(false) }
+    var isScrubbing by remember(videoUri) { mutableStateOf(false) }
+    var durationMs by remember(videoUri) { mutableIntStateOf(0) }
+    var positionMs by remember(videoUri) { mutableIntStateOf(0) }
+    var videoWidth by remember(videoUri) { mutableIntStateOf(0) }
+    var videoHeight by remember(videoUri) { mutableIntStateOf(0) }
+    var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
+    var errorMsg by remember(videoUri) { mutableStateOf<String?>(null) }
+
+    DisposableEffect(videoUri) {
+        onDispose {
+            videoViewRef?.let { vv ->
+                runCatching { vv.stopPlayback() }
+                vv.setOnPreparedListener(null)
+                vv.setOnErrorListener(null)
+            }
+            videoViewRef = null
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, videoUri) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    val active = isPlaying || (runCatching { videoViewRef?.isPlaying == true }.getOrDefault(false))
+                    wasPlayingBeforePause = active
+                    if (active) {
+                        runCatching { videoViewRef?.pause() }
+                        isPlaying = false
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasPlayingBeforePause && isPrepared) {
+                        wasPlayingBeforePause = false
+                        runCatching { videoViewRef?.start() }
+                        isPlaying = true
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(videoViewRef, isPrepared, isPlaying) {
         while (isPrepared && videoViewRef != null) {
-            runCatching {
-                positionMs = videoViewRef?.currentPosition ?: 0
-                val d = videoViewRef?.duration ?: 0
-                if (d > 0) durationMs = d
+            if (!isScrubbing) {
+                runCatching {
+                    positionMs = videoViewRef?.currentPosition ?: 0
+                    val d = videoViewRef?.duration ?: 0
+                    if (d > 0) durationMs = d
+                }
             }
             delay(150L)
         }
@@ -90,7 +151,7 @@ fun InAppVideoPlayerDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xF8050709))
+                .background(CalmTheme.Canvas)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -98,6 +159,7 @@ fun InAppVideoPlayerDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(CalmTheme.Surface)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -105,22 +167,28 @@ fun InAppVideoPlayerDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
-                        color = LookoutPalette.InkPrimary,
+                        color = CalmTheme.InkPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     val dimSuffix = if (videoWidth > 0 && videoHeight > 0) " \u00B7 ${videoWidth}\u00D7${videoHeight}" else ""
                     Text(
                         text = subtitle + dimSuffix,
-                        color = LookoutPalette.Cyan,
+                        color = CalmTheme.InkSecondary,
                         fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 TextButton(onClick = onDismiss) {
-                    Text("Close", color = LookoutPalette.InkSecondary, fontWeight = FontWeight.SemiBold)
+                    Text("Close", color = CalmTheme.InkSecondary, fontWeight = FontWeight.SemiBold)
                 }
             }
+
+            HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
 
             // Video Viewport — True Fit Aspect Ratio (Zero Crop / Zero Distortion)
             BoxWithConstraints(
@@ -138,32 +206,35 @@ fun InAppVideoPlayerDialog(
                     ) {
                         Text(
                             text = "Unable to play video inline",
-                            color = LookoutPalette.InkPrimary,
+                            color = CalmTheme.InkPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
                         Text(
                             text = errorMsg.orEmpty(),
-                            color = LookoutPalette.InkSecondary,
+                            color = CalmTheme.InkSecondary,
                             fontSize = 12.sp
                         )
                         if (onOpenExternal != null) {
                             Button(
                                 onClick = onOpenExternal,
-                                colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Cyan)
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.Crimson,
+                                    contentColor = Color.White
+                                )
                             ) {
-                                Text("Open in External Player", color = Color(0xFF041318), fontWeight = FontWeight.Bold)
+                                Text("Open in External Player", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 } else {
-                    val containerRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 1f
-                    val videoModifier = if (videoWidth > 0 && videoHeight > 0) {
-                        val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
-                        if (videoRatio > containerRatio) {
-                            Modifier.size(width = maxWidth, height = maxWidth / videoRatio)
+                    val containerRatio = if (maxHeight > 0.dp) maxWidth.value / maxHeight.value else 1f
+                    val videoModifier = if (videoAspectRatio > 0f) {
+                        if (videoAspectRatio > containerRatio) {
+                            Modifier.size(width = maxWidth, height = maxWidth / videoAspectRatio)
                         } else {
-                            Modifier.size(width = maxHeight * videoRatio, height = maxHeight)
+                            Modifier.size(width = maxHeight * videoAspectRatio, height = maxHeight)
                         }
                     } else {
                         Modifier.fillMaxSize()
@@ -181,6 +252,14 @@ fun InAppVideoPlayerDialog(
                                     if (mp.videoWidth > 0 && mp.videoHeight > 0) {
                                         videoWidth = mp.videoWidth
                                         videoHeight = mp.videoHeight
+                                        videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
+                                    }
+                                    mp.setOnVideoSizeChangedListener { _, width, height ->
+                                        if (width > 0 && height > 0) {
+                                            videoWidth = width
+                                            videoHeight = height
+                                            videoAspectRatio = width.toFloat() / height.toFloat()
+                                        }
                                     }
                                     isPrepared = true
                                     durationMs = mp.duration.coerceAtLeast(1)
@@ -194,20 +273,26 @@ fun InAppVideoPlayerDialog(
                                 videoViewRef = this
                             }
                         },
+                        onRelease = {
+                            it.stopPlayback()
+                            it.setOnPreparedListener(null)
+                            it.setOnErrorListener(null)
+                        },
                         modifier = videoModifier
                     )
 
                     if (!isPrepared) {
-                        CircularProgressIndicator(color = LookoutPalette.Cyan, strokeWidth = 2.5.dp)
+                        CircularProgressIndicator(color = CalmTheme.Crimson, strokeWidth = 2.5.dp)
                     }
                 }
             }
 
+            HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
+
             // Transport & Export Bar
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                color = LookoutPalette.BgElevated,
-                border = BorderStroke(1.dp, LookoutPalette.BorderHairline)
+                color = CalmTheme.Surface
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -221,27 +306,31 @@ fun InAppVideoPlayerDialog(
                         ) {
                             Text(
                                 text = "%.1fs".format(positionMs / 1000f),
-                                color = LookoutPalette.InkSecondary,
+                                color = CalmTheme.InkSecondary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                             Slider(
-                                value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                                value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
                                 onValueChange = { target ->
+                                    isScrubbing = true
                                     positionMs = target.toInt()
-                                    videoViewRef?.seekTo(target.toInt())
+                                },
+                                onValueChangeFinished = {
+                                    runCatching { videoViewRef?.seekTo(positionMs) }
+                                    isScrubbing = false
                                 },
                                 valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
                                 colors = SliderDefaults.colors(
-                                    thumbColor = LookoutPalette.Cyan,
-                                    activeTrackColor = LookoutPalette.Cyan,
-                                    inactiveTrackColor = LookoutPalette.BorderStrong
+                                    thumbColor = CalmTheme.Crimson,
+                                    activeTrackColor = CalmTheme.Crimson,
+                                    inactiveTrackColor = CalmTheme.SurfaceHigh
                                 ),
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
                                 text = "%.1fs".format(durationMs / 1000f),
-                                color = LookoutPalette.InkSecondary,
+                                color = CalmTheme.InkSecondary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -264,7 +353,10 @@ fun InAppVideoPlayerDialog(
                                 }
                             },
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = LookoutPalette.Crimson),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.Crimson,
+                                contentColor = Color.White
+                            ),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(44.dp)
@@ -279,41 +371,55 @@ fun InAppVideoPlayerDialog(
                         }
 
                         if (canSaveToGallery && onSaveToGallery != null) {
-                            OutlinedButton(
+                            Button(
                                 onClick = onSaveToGallery,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, LookoutPalette.Mint.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.Mint,
+                                    contentColor = CalmTheme.Canvas
+                                ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp)
                             ) {
-                                Text("Save Gallery", color = LookoutPalette.Mint, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                Text("Save Gallery", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                             }
                         }
 
                         if (onShareVideo != null) {
-                            OutlinedButton(
+                            Button(
                                 onClick = onShareVideo,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, LookoutPalette.Cyan.copy(alpha = 0.5f)),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.SurfaceHigh,
+                                    contentColor = CalmTheme.InkPrimary
+                                ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp)
                             ) {
-                                Icon(LookoutIcons.Share, contentDescription = null, tint = LookoutPalette.Cyan, modifier = Modifier.size(14.dp))
+                                Icon(
+                                    LookoutIcons.Share,
+                                    contentDescription = null,
+                                    tint = CalmTheme.InkPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
                                 Spacer(Modifier.width(5.dp))
-                                Text("Share", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
+                                Text("Share", fontWeight = FontWeight.Medium, fontSize = 12.sp)
                             }
                         } else if (onOpenExternal != null) {
-                            OutlinedButton(
+                            Button(
                                 onClick = onOpenExternal,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, LookoutPalette.BorderStrong),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.SurfaceHigh,
+                                    contentColor = CalmTheme.InkPrimary
+                                ),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp)
                             ) {
-                                Text("External", color = LookoutPalette.InkPrimary, fontSize = 12.sp)
+                                Text("External", fontWeight = FontWeight.Medium, fontSize = 12.sp)
                             }
                         }
                     }

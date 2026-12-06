@@ -1,0 +1,68 @@
+name: Lookout
+options:
+  bundleIdPrefix: com.partofcosmos
+  deploymentTarget:
+    iOS: "16.2"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+
+targets:
+  LookoutApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: LookoutApp
+        excludes:
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.partofcosmos.lookout
+        PRODUCT_NAME: LookoutApp
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Lookout
+        INFOPLIST_KEY_NSCameraUsageDescription: "Lookout uses the camera to capture desk and hardware timelapses."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Lookout saves exported timelapse videos to your Photo Library."
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    entitlements:
+      path: LookoutApp/LookoutApp.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.partofcosmos.lookout
+    dependencies:
+      - target: LookoutBroadcastExtension
+        embed: true
+        codeSign: false
+
+  LookoutBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: LookoutBroadcastExtension
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.partofcosmos.lookout.broadcast
+        PRODUCT_NAME: LookoutBroadcastExtension
+        INFOPLIST_FILE: LookoutBroadcastExtension/Info.plist
+        SKIP_INSTALL: YES
+    entitlements:
+      path: LookoutBroadcastExtension/LookoutBroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.partofcosmos.lookout

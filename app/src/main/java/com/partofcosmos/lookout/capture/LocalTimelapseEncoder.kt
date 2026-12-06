@@ -10,8 +10,11 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.Surface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -62,7 +65,7 @@ object LocalTimelapseEncoder {
         val srcW = opts.outWidth.takeIf { it > 0 } ?: 720
         val srcH = opts.outHeight.takeIf { it > 0 } ?: 1280
 
-        val maxEdge = 1080f
+        val maxEdge = 1280f
         val scale = min(1f, maxEdge / maxOf(srcW, srcH).toFloat())
         val videoW = alignTo16((srcW * scale).roundToInt())
         val videoH = alignTo16((srcH * scale).roundToInt())
@@ -83,6 +86,7 @@ object LocalTimelapseEncoder {
         }
 
         var codec: MediaCodec? = null
+        var inputSurface: Surface? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var trackIndex = -1
@@ -91,7 +95,8 @@ object LocalTimelapseEncoder {
         try {
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = codec.createInputSurface()
+            val surface = codec.createInputSurface()
+            inputSurface = surface
             codec.start()
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -100,11 +105,13 @@ object LocalTimelapseEncoder {
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) codec.signalEndOfInputStream()
+                var eosRetries = 0
                 while (true) {
                     val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                     when {
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) break
+                            if (++eosRetries > 200) break
                         }
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -143,7 +150,7 @@ object LocalTimelapseEncoder {
                 val bmp = BitmapFactory.decodeFile(frameFile.absolutePath) ?: continue
                 try {
                     repeat(repeatPerFrame) {
-                        val canvas = inputSurface.lockCanvas(null)
+                        val canvas = surface.lockCanvas(null)
                         try {
                             canvas.drawColor(Color.parseColor("#06090B"))
                             val fitScale = min(
@@ -156,7 +163,7 @@ object LocalTimelapseEncoder {
                             val top = (videoH - drawH) / 2f
                             canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), paint)
                         } finally {
-                            inputSurface.unlockCanvasAndPost(canvas)
+                            surface.unlockCanvasAndPost(canvas)
                         }
                         drainEncoder(endOfStream = false)
                         Thread.sleep(25L)
@@ -167,7 +174,6 @@ object LocalTimelapseEncoder {
             }
 
             drainEncoder(endOfStream = true)
-            inputSurface.release()
 
             if (!outputFile.exists() || outputFile.length() == 0L) return@withContext null
 
@@ -180,6 +186,7 @@ object LocalTimelapseEncoder {
                 height = videoH
             )
         } finally {
+            runCatching { inputSurface?.release() }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             if (muxerStarted) {
@@ -193,22 +200,58 @@ object LocalTimelapseEncoder {
         withContext(Dispatchers.IO) {
             if (!mp4File.exists()) return@withContext false
             runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, "$title.mp4")
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Lookout")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.DISPLAY_NAME, "$title.mp4")
+                        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                        put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Lookout")
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: return@withContext false
+                    try {
+                        val out = resolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Unable to open output stream for $uri")
+                        out.use { stream ->
+                            mp4File.inputStream().use { inp -> inp.copyTo(stream) }
+                        }
+                        values.clear()
+                        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                        true
+                    } catch (t: Throwable) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw t
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val publicDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                        "Lookout"
+                    )
+                    val destFile = runCatching {
+                        if (!publicDir.exists()) publicDir.mkdirs()
+                        val target = File(publicDir, "$title.mp4")
+                        mp4File.copyTo(target, overwrite = true)
+                        target
+                    }.getOrElse {
+                        val fallbackDir = File(
+                            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
+                            "Lookout"
+                        ).apply { mkdirs() }
+                        val fallback = File(fallbackDir, "$title.mp4")
+                        mp4File.copyTo(fallback, overwrite = true)
+                        fallback
+                    }
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(destFile.absolutePath),
+                        arrayOf("video/mp4"),
+                        null
+                    )
+                    true
                 }
-                val resolver = context.contentResolver
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: return@withContext false
-                resolver.openOutputStream(uri)?.use { out ->
-                    mp4File.inputStream().use { inp -> inp.copyTo(out) }
-                }
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                true
             }.getOrDefault(false)
         }
 }

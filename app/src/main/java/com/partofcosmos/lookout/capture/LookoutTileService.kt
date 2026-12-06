@@ -8,6 +8,11 @@ import android.service.quicksettings.TileService
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Native Android Quick Settings Tile (impossible on PC Lookout!):
@@ -16,9 +21,25 @@ import com.partofcosmos.lookout.protocol.SessionTimerRatchet
  */
 class LookoutTileService : TileService() {
 
+    private var tileScope: CoroutineScope? = null
+
     override fun onStartListening() {
         super.onStartListening()
+        tileScope?.cancel()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        tileScope = scope
         syncTile()
+        scope.launch {
+            LookoutCaptureService.state.collect {
+                syncTile()
+            }
+        }
+    }
+
+    override fun onStopListening() {
+        tileScope?.cancel()
+        tileScope = null
+        super.onStopListening()
     }
 
     override fun onClick() {

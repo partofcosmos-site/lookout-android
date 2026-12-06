@@ -1,0 +1,19 @@
+{
+  "name": "Lookout",
+  "short_name": "Lookout",
+  "description": "Cross-platform camera and screen timelapse recorder for Hack Club Lookout.",
+  "display": "standalone",
+  "background_color": "#101116",
+  "theme_color": "#101116",
+  "start_url": "./",
+  "scope": "./",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

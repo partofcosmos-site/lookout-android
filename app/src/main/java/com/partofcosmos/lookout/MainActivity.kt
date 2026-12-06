@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -83,6 +84,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -123,6 +125,8 @@ import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import com.partofcosmos.lookout.ui.InAppVideoPlayerDialog
 import com.partofcosmos.lookout.ui.InAppWebSheet
+import com.partofcosmos.lookout.ui.LegalDocument
+import com.partofcosmos.lookout.ui.LegalDocumentDialog
 import com.partofcosmos.lookout.ui.LookoutIcons
 import com.partofcosmos.lookout.ui.NativePublishDialog
 import com.partofcosmos.lookout.ui.OnboardingScreen
@@ -286,6 +290,10 @@ private fun LookoutAppRoot(
     var topDotEnabled by remember {
         mutableStateOf(TopDotOverlayController.isEnabled(context) && Settings.canDrawOverlays(context))
     }
+    val overlayEnabledFlow by TopDotOverlayController.overlayVisibleState.collectAsState()
+    LaunchedEffect(overlayEnabledFlow) {
+        topDotEnabled = overlayEnabledFlow && Settings.canDrawOverlays(context)
+    }
     var overlayConfig by remember {
         mutableStateOf(TopDotOverlayController.loadConfig(context))
     }
@@ -295,6 +303,13 @@ private fun LookoutAppRoot(
     var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
     var inspectedFrameIdx by remember { mutableStateOf<Int?>(null) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+    var activeLegalDoc by remember { mutableStateOf<LegalDocument?>(null) }
+    LaunchedEffect(toastMsg) {
+        if (toastMsg != null) {
+            kotlinx.coroutines.delay(3200L)
+            toastMsg = null
+        }
+    }
     val uiPrefs = remember { context.getSharedPreferences("lookout_ui_prefs", Context.MODE_PRIVATE) }
     var onboardingDone by remember { mutableStateOf(uiPrefs.getBoolean("onboarding_done", false)) }
     var webSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -628,6 +643,13 @@ private fun LookoutAppRoot(
         )
     }
 
+    activeLegalDoc?.let { doc ->
+        LegalDocumentDialog(
+            doc = doc,
+            onDismiss = { activeLegalDoc = null }
+        )
+    }
+
     if (!onboardingDone) {
         OnboardingScreen(
             isLinked = isLinked,
@@ -637,7 +659,8 @@ private fun LookoutAppRoot(
                 recordToCloud = preferCloud
                 uiPrefs.edit().putBoolean("onboarding_done", true).apply()
                 onboardingDone = true
-            }
+            },
+            onOpenLegal = { activeLegalDoc = it }
         )
         return
     }
@@ -687,11 +710,17 @@ private fun LookoutAppRoot(
             )
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
         ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 680.dp)
+                    .fillMaxSize()
+            ) {
             AnimatedVisibility(visible = toastMsg != null) {
                 toastMsg?.let { msg ->
                     Row(
@@ -872,8 +901,10 @@ private fun LookoutAppRoot(
                             isUpdating = false
                         }
                     },
-                    onShowOnboarding = { onboardingDone = false }
+                    onShowOnboarding = { onboardingDone = false },
+                    onOpenLegal = { activeLegalDoc = it }
                 )
+            }
             }
         }
     }
@@ -1108,10 +1139,16 @@ private fun RecordScreen(
                         ?: state.recentFrames.lastIndex
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         itemsIndexed(state.recentFrames) { idx, bytes ->
-                            val thumb = remember(bytes) {
-                                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                            val thumb by produceState<ImageBitmap?>(initialValue = null, key1 = bytes) {
+                                value = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                                    }.getOrNull()
+                                }
                             }
-                            if (thumb != null) {
+                            val thumbBmp = thumb
+                            if (thumbBmp != null) {
                                 val isSelected = idx == selectedIdx
                                 Box(
                                     modifier = Modifier
@@ -1127,7 +1164,7 @@ private fun RecordScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Image(
-                                        bitmap = thumb,
+                                        bitmap = thumbBmp,
                                         contentDescription = "Frame ${idx + 1}",
                                         contentScale = ContentScale.Fit,
                                         modifier = Modifier
@@ -1511,7 +1548,8 @@ private fun SettingsScreen(
     isUpdating: Boolean,
     onCheckUpdates: () -> Unit,
     onInstallUpdate: (ReleaseUpdate) -> Unit,
-    onShowOnboarding: () -> Unit
+    onShowOnboarding: () -> Unit,
+    onOpenLegal: (LegalDocument) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1537,7 +1575,7 @@ private fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Dynamic Island-grade floating controller with custom vector icons over any app.", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                        Text("Floating pause/stop bar over any app", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                     }
                     Switch(
                         checked = topDotEnabled,
@@ -1765,7 +1803,7 @@ private fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("Single-App Capture Picker", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("Let Android ask for one app instead of entire screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                        Text("Pick one app instead of your full screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                     }
                     Switch(checked = singleAppCapture, onCheckedChange = onToggleSingleApp)
                 }
@@ -1773,20 +1811,44 @@ private fun SettingsScreen(
                 HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Local MP4 Capture Interval", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(2, 5, 10, 30).forEach { sec ->
-                            val active = localIntervalSec == sec
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                    .clickable { onSelectInterval(sec) }
-                                    .padding(vertical = 9.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("${sec}s", color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Timelapse Speed", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "Local MP4 only · Cloud uses Lookout's 1-min interval",
+                            color = CalmTheme.InkSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    val speedPresets = listOf(
+                        listOf(2 to "2s · Short", 5 to "5s · Medium"),
+                        listOf(10 to "10s · Long", 30 to "30s · Marathon")
+                    )
+                    speedPresets.forEach { rowItems ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            rowItems.forEach { (sec, label) ->
+                                val active = localIntervalSec == sec
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
+                                        .border(
+                                            width = if (active) 1.dp else 0.dp,
+                                            color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { onSelectInterval(sec) }
+                                        .padding(vertical = 9.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -1863,6 +1925,43 @@ private fun SettingsScreen(
                     Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                 }
                 Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // About & Legal
+        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Text(
+                    text = "About & Legal",
+                    color = CalmTheme.InkSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                listOf(
+                    LegalDocument.PRIVACY to "Privacy Policy",
+                    LegalDocument.TERMS to "Terms of Use",
+                    LegalDocument.LICENSES to "Open-Source Licenses"
+                ).forEachIndexed { index, (doc, label) ->
+                    if (index > 0) {
+                        HorizontalDivider(
+                            color = CalmTheme.Divider,
+                            thickness = 0.5.dp,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenLegal(doc) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(label, color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("View", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }

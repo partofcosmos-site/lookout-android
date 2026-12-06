@@ -10,8 +10,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -107,6 +110,9 @@ fun NativePublishDialog(
             color = Color(0xFF161820),
             modifier = Modifier
                 .fillMaxWidth()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
         ) {
             Column(
@@ -200,7 +206,7 @@ fun NativePublishDialog(
                     OutlinedTextField(
                         value = title,
                         onValueChange = { if (it.length <= 60) title = it },
-                        label = { Text("Timelapse Title (required)", color = Color(0xFF9398AA), fontSize = 12.sp) },
+                        label = { Text("Timelapse Title", color = Color(0xFF9398AA), fontSize = 12.sp) },
                         placeholder = { Text("Building Lookout Android", color = Color(0xFF5F6476)) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
