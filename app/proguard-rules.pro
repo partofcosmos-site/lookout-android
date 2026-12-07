@@ -5,3 +5,12 @@
 }
 -keep class com.partofcosmos.lookout.shizuku.IShizukuCaptureService$** { *; }
 -keep class org.lsposed.hiddenapibypass.** { *; }
+
+# Strip verbose/debug/info logs from release APKs (OWASP MASWE-0005)
+-assumenosideeffects class android.util.Log {
+    static *** v(...);
+    static *** d(...);
+    static *** i(...);
+    static *** isLoggable(...);
+}
+-maximumremovedandroidloglevel 4

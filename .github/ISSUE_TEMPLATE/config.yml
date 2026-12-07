@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Latest Releases & APKs
+    url: https://github.com/partofcosmos-site/lookout-android/releases
+    about: Download the latest signed Android APK or iOS IPA before opening a bug report.
+  - name: Hack Club Lookout (Upstream)
+    url: https://github.com/hackclub/lookout
+    about: Official desktop/web Lookout server and protocol repository.

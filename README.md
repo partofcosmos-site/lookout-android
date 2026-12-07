@@ -24,6 +24,11 @@ Native open-source Android client for **[Hack Club Lookout](https://github.com/h
   <img src="docs/screenshots/07-app-icon.jpg" width="210" alt="Lookout Optical Lens App Icon" />
 </p>
 
+## Install
+
+- **GitHub Releases (Direct APK):** Download the latest signed release APK from [GitHub Releases](https://github.com/partofcosmos-site/lookout-android/releases/latest) (requires Android 10+ / API 29+).
+- **Obtainium (1-Tap Auto-Updates):** [![Get it on Obtainium](https://img.shields.io/badge/Get%20it%20on-Obtainium-7C3AED?style=flat-square)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/partofcosmos-site/lookout-android)
+
 ## Why It Exists
 
 - Official `hackclub/lookout` only ships for macOS, Windows, and Linux.
