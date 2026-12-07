@@ -571,7 +571,7 @@ class RecallPrivacyRedactor(
         )
 
         private val PIN_BEFORE_KEYWORD_REGEX: Regex = Regex(
-            """(?i)\b(\d{4,6})\b(?=\s+(?:is\s+(?:your|the)\s+)?(?:upi\s+pin|atm\s+pin|m-?pin|t-?pin|pin\s+code)\b)"""
+            """(?i)(?<![\d-])(\d{4,6})(?![\d-])(?=\s+(?:is\s+(?:your|the)\s+)?(?:upi\s+pin|atm\s+pin|m-?pin|t-?pin|pin\s+code)\b)"""
         )
 
         /**
