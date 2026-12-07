@@ -1,13 +1,12 @@
 package com.partofcosmos.lookout.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +30,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,16 +46,22 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LapsePublishResult
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * 100% Native Publish-to-Lapse Dialog with live Hackatime project picker,
- * custom project input, Public/Unlisted selector, and direct Lapse API submission.
+ * 100% Native Publish-to-Lapse Dialog with:
+ * - Parallel panelInfo + Hackatime projects fetch with retry.
+ * - Unmistakable visual badge showing whether time will be added to an EXISTING Hackatime project
+ *   or will CREATE A BRAND-NEW Hackatime project.
+ * - Dismiss lock during submission so in-flight publishes are never aborted mid-request.
  */
 @Composable
 fun NativePublishDialog(
     panelToken: String,
     fallbackWebUrl: String?,
+    configuredProject: String = "",
     onPublished: (LapsePublishResult) -> Unit,
     onOpenWebFallback: (String) -> Unit,
     onCopyUrl: (String) -> Unit,
@@ -68,32 +73,41 @@ fun NativePublishDialog(
     var isLoading by remember { mutableStateOf(true) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
 
     var title by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
-    var visibility by remember { mutableStateOf("PUBLIC") }
+    var visibility by remember { mutableStateOf("UNLISTED") }
     var projects by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedProject by remember { mutableStateOf("") }
     var handle by remember { mutableStateOf("") }
+    var hackatimeLinked by remember { mutableStateOf(true) }
     var alreadySubmitted by remember { mutableStateOf(false) }
     var publishResult by remember { mutableStateOf<LapsePublishResult?>(null) }
 
-    LaunchedEffect(panelToken) {
+    LaunchedEffect(panelToken, reloadNonce) {
         isLoading = true
         errorMsg = null
         runCatching {
-            val info = client.fetchPanelInfo(panelToken)
-            val projs = client.fetchHackatimeProjects(panelToken)
-            info to projs
+            coroutineScope {
+                val infoDeferred = async { client.fetchPanelInfo(panelToken) }
+                val projsDeferred = async {
+                    runCatching { client.fetchHackatimeProjects(panelToken) }.getOrDefault(emptyList())
+                }
+                infoDeferred.await() to projsDeferred.await()
+            }
         }.onSuccess { (info, projs) ->
             handle = info.handle
+            hackatimeLinked = info.hackatimeLinked
             alreadySubmitted = info.alreadySubmitted
             if (title.isBlank() && !info.suggestedName.isNullOrBlank()) {
                 title = info.suggestedName
             }
             projects = projs
-            if (selectedProject.isBlank() && projs.isNotEmpty()) {
-                selectedProject = projs.first()
+            if (selectedProject.isBlank()) {
+                val configured = configuredProject.trim()
+                val matched = projs.firstOrNull { it.equals(configured, ignoreCase = true) }
+                selectedProject = matched ?: configured.ifBlank { projs.firstOrNull().orEmpty() }
             }
         }.onFailure { err ->
             errorMsg = err.message ?: "Failed to load Lapse publish panel"
@@ -102,8 +116,13 @@ fun NativePublishDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting,
+            decorFitsSystemWindows = false
+        )
     ) {
         Surface(
             shape = RoundedCornerShape(24.dp),
@@ -132,7 +151,7 @@ fun NativePublishDialog(
                             Text("@$handle", color = Color(0xFF9398AA), fontSize = 12.sp)
                         }
                     }
-                    TextButton(onClick = onDismiss) {
+                    TextButton(enabled = !isSubmitting, onClick = onDismiss) {
                         Text("Close", color = Color(0xFF9398AA))
                     }
                 }
@@ -156,6 +175,11 @@ fun NativePublishDialog(
                         color = Color(0xFF22C55E),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Your finished frames have been archived to Library so the Record screen stays clean.",
+                        color = Color(0xFF9398AA),
+                        fontSize = 12.sp
                     )
                     res.url?.let { liveUrl ->
                         Button(
@@ -199,14 +223,22 @@ fun NativePublishDialog(
                     ) { Text("Done", fontWeight = FontWeight.Bold) }
                 } else {
                     errorMsg?.let { err ->
-                        Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { reloadNonce++ }) {
+                                Text("Retry", color = Color(0xFFEC3750), fontSize = 12.sp)
+                            }
+                        }
                     }
 
-                    // Title
                     OutlinedTextField(
                         value = title,
                         onValueChange = { if (it.length <= 60) title = it },
-                        label = { Text("Timelapse Title", color = Color(0xFF9398AA), fontSize = 12.sp) },
+                        label = { Text("Timelapse Title (${title.length}/60)", color = Color(0xFF9398AA), fontSize = 12.sp) },
                         placeholder = { Text("Building Lookout Android", color = Color(0xFF5F6476)) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
@@ -221,11 +253,10 @@ fun NativePublishDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Description
                     OutlinedTextField(
                         value = description,
                         onValueChange = { if (it.length <= 280) description = it },
-                        label = { Text("Description (optional)", color = Color(0xFF9398AA), fontSize = 12.sp) },
+                        label = { Text("Description (optional · ${description.length}/280)", color = Color(0xFF9398AA), fontSize = 12.sp) },
                         maxLines = 3,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -239,13 +270,17 @@ fun NativePublishDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Hackatime Project Picker (Real Projects + Custom Name)
+                    val trimmedProject = selectedProject.trim()
+                    val matchedExisting = remember(projects, trimmedProject) {
+                        projects.firstOrNull { it.equals(trimmedProject, ignoreCase = true) }
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Hackatime Project", color = Color(0xFFF3F4F6), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         if (projects.isNotEmpty()) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(projects) { proj ->
-                                    val selected = selectedProject == proj
+                                    val selected = matchedExisting.equals(proj, ignoreCase = true)
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
@@ -266,7 +301,7 @@ fun NativePublishDialog(
                         OutlinedTextField(
                             value = selectedProject,
                             onValueChange = { if (it.length <= 128) selectedProject = it },
-                            placeholder = { Text("Select above or type project name", color = Color(0xFF5F6476), fontSize = 12.sp) },
+                            placeholder = { Text("Tap existing project above or type a new name", color = Color(0xFF5F6476), fontSize = 12.sp) },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -279,30 +314,77 @@ fun NativePublishDialog(
                             ),
                             modifier = Modifier.fillMaxWidth()
                         )
+
+                        // Explicit existing vs. new project indicator
+                        val (badgeBg, badgeBorder, badgeTextColor, badgeCopy) = when {
+                            matchedExisting != null -> Quad(
+                                Color(0x1F22C55E),
+                                Color(0x4D22C55E),
+                                Color(0xFF4ADE80),
+                                "Adding time to existing Hackatime project \u00B7 $matchedExisting"
+                            )
+                            trimmedProject.isNotEmpty() -> Quad(
+                                Color(0x1FF59E0B),
+                                Color(0x4DF59E0B),
+                                Color(0xFFFBBF24),
+                                "Will create a NEW Hackatime project \u00B7 $trimmedProject"
+                            )
+                            !hackatimeLinked -> Quad(
+                                Color(0x1F9398AA),
+                                Color(0x339398AA),
+                                Color(0xFF9398AA),
+                                "Hackatime account not linked on Lapse"
+                            )
+                            else -> Quad(
+                                Color(0x1F9398AA),
+                                Color(0x339398AA),
+                                Color(0xFF9398AA),
+                                "No Hackatime project selected (optional)"
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = badgeBg,
+                            border = BorderStroke(1.dp, badgeBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = badgeCopy,
+                                color = badgeTextColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
 
-                    // Visibility
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf("PUBLIC" to "Public", "UNLISTED" to "Unlisted").forEach { (key, label) ->
+                        listOf("UNLISTED" to "Unlisted", "PUBLIC" to "Public").forEach { (key, label) ->
                             val active = visibility == key
-                            Box(
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (active) Color(0xFF282C3A) else Color(0xFF101116),
+                                border = BorderStroke(1.dp, if (active) Color(0xFFEC3750) else Color.Transparent),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (active) Color(0xFF222530) else Color(0xFF101116))
                                     .clickable { visibility = key }
-                                    .padding(vertical = 11.dp),
-                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (active) Color(0xFFF3F4F6) else Color(0xFF9398AA),
-                                    fontSize = 13.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-                                )
+                                Box(
+                                    modifier = Modifier.padding(vertical = 11.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) Color(0xFFF3F4F6) else Color(0xFF9398AA),
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
                             }
                         }
                     }
+
+                    val finalProject = (matchedExisting ?: trimmedProject).takeIf { it.isNotBlank() }
 
                     Button(
                         enabled = !isSubmitting && title.trim().length >= 2,
@@ -313,10 +395,10 @@ fun NativePublishDialog(
                                 runCatching {
                                     client.publishTimelapse(
                                         panelToken = panelToken,
-                                        name = title,
-                                        description = description,
+                                        name = title.trim(),
+                                        description = description.trim(),
                                         visibility = visibility,
-                                        hackatimeProject = selectedProject.takeIf { it.isNotBlank() }
+                                        hackatimeProject = finalProject
                                     )
                                 }.onSuccess { res ->
                                     publishResult = res
@@ -329,24 +411,22 @@ fun NativePublishDialog(
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEC3750), contentColor = Color.White),
-                        contentPadding = PaddingValues(vertical = 15.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (isSubmitting) {
-                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Publishing...", fontWeight = FontWeight.Bold)
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         } else {
-                            Text("Publish Timelapse", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            Text("Publish Timelapse", fontWeight = FontWeight.Bold)
                         }
                     }
 
                     if (!fallbackWebUrl.isNullOrBlank()) {
                         TextButton(
+                            enabled = !isSubmitting,
                             onClick = { onOpenWebFallback(fallbackWebUrl) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Open in Web Panel instead", color = Color(0xFF9398AA), fontSize = 12.sp)
+                            Text("Open Web Publish Page Instead", color = Color(0xFF9398AA), fontSize = 12.sp)
                         }
                     }
                 }
@@ -354,3 +434,5 @@ fun NativePublishDialog(
         }
     }
 }
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

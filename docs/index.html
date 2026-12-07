@@ -1,175 +1,230 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>Lookout — Cross-Platform Timelapse Recorder</title>
-  <meta name="description" content="Installable camera and screen timelapse recorder for Hack Club Lookout with offline export and OLED dim mode.">
-  <meta name="theme-color" content="#0B0C11">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Lookout">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101116">
+  <meta name="description" content="Lookout Web Studio v3.0.0 — Local-first timelapse studio with Hack Club Lookout Clips Mode (6 fpm), Hackatime telemetry, Lapse publishing, and OLED Dim mode.">
+  <title>Lookout Web Studio v3.0</title>
   <link rel="manifest" href="./manifest.webmanifest">
-  <link rel="icon" type="image/svg+xml" href="./icon.svg">
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
-  <link rel="icon" type="image/png" sizes="512x512" href="./icon-512.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <main class="app-shell">
-    <!-- Dismissible iOS Safari Add to Home Screen Banner -->
-    <aside id="iosInstallBanner" class="install-banner hidden" aria-label="Install Lookout">
-      <span>Install Lookout on iPhone: tap <strong>Share</strong>, then <strong>Add to Home Screen</strong>.</span>
-      <button id="dismissInstallBtn" class="icon-btn" type="button" aria-label="Dismiss install hint">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="M18 6L6 18M6 6l12 12"/>
-        </svg>
-      </button>
-    </aside>
-
-    <!-- Header -->
+  <div class="app-shell">
     <header class="topbar">
       <div class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-title">Lookout</span>
+        <span>Lookout</span>
+        <span class="version-chip">Web v3.0.0</span>
       </div>
       <div class="topbar-actions">
-        <button id="oledToggleBtn" class="pill-btn" type="button" title="Pure black OLED dim screen">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>
-          </svg>
-          <span>OLED Dim</span>
-        </button>
-        <button id="legalBtn" class="pill-btn" type="button">Privacy &amp; Terms</button>
+        <button id="hackatimeBtn" class="pill-btn" type="button">Hackatime</button>
+        <button id="oledDimBtn" class="pill-btn" type="button">OLED Dim</button>
+        <button id="aboutBtn" class="pill-btn" type="button">About &amp; Privacy</button>
       </div>
     </header>
 
-    <!-- Full-Frame Preview Stage -->
-    <section class="stage-card" aria-label="Live preview">
-      <video id="previewVideo" class="stage-video" playsinline muted autoplay></video>
-      <div id="stageEmpty" class="stage-empty">
-        <p>Preview inactive</p>
-        <p class="sub">Select Camera or Screen and start your timelapse.</p>
-      </div>
-      <div class="stage-hud">
-        <div class="hud-chip tabular">
-          <span id="recDot" class="rec-dot"></span>
-          <span id="elapsedLabel">00:00:00</span>
-        </div>
-        <div class="hud-chip tabular">
-          <span id="frameCountLabel">0 frames</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- Controls Panel -->
-    <section class="panel" aria-label="Recorder controls">
-      <div class="control-row">
-        <div class="control-header">
-          <span class="control-label">Capture Source</span>
-          <span id="wakeLockStatus" class="control-meta">Wake lock idle</span>
-        </div>
-        <div class="source-bar">
-          <div class="segmented" role="tablist" aria-label="Capture source">
-            <button id="modeCameraBtn" class="seg-btn active" type="button" role="tab" aria-selected="true">Camera</button>
-            <button id="modeScreenBtn" class="seg-btn hidden" type="button" role="tab" aria-selected="false">Screen</button>
+    <main class="workspace">
+      <section class="stage-card" aria-label="Live preview stage">
+        <div class="stage-viewport">
+          <video id="previewVideo" autoplay muted playsinline></video>
+          <div id="stagePlaceholder" class="stage-placeholder">
+            <strong>Ready to record</strong>
+            <span>Choose Camera or Screen, then press Start Timelapse.</span>
           </div>
-          <button id="flipCameraBtn" class="flip-btn" type="button" aria-label="Switch rear or front camera">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
-              <path d="M3 3v5h5"/>
-              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
-              <path d="M16 16h5v5"/>
-            </svg>
-            <span id="cameraFacingLabel">Rear</span>
-          </button>
         </div>
-      </div>
-
-      <div class="control-row">
-        <div class="control-header">
-          <span class="control-label">Timelapse Speed</span>
-          <span class="control-meta tabular">1 frame per interval</span>
+        <div class="stage-hud">
+          <div class="hud-group">
+            <span id="recDot" class="rec-dot" aria-hidden="true"></span>
+            <span id="elapsedLabel" class="timer-readout">00:00</span>
+            <span id="modeBadge" class="badge-pill badge-local">Local Studio</span>
+          </div>
+          <div class="hud-group">
+            <span id="frameCountLabel" class="field-meta">0 frames</span>
+            <span id="clipBadge" class="badge-pill badge-local">0 clips</span>
+          </div>
         </div>
-        <div class="segmented tabular" id="speedGroup" role="radiogroup" aria-label="Timelapse interval">
-          <button class="seg-btn" type="button" data-interval="2">2s</button>
-          <button class="seg-btn" type="button" data-interval="5">5s</button>
-          <button class="seg-btn active" type="button" data-interval="10">10s</button>
-          <button class="seg-btn" type="button" data-interval="30">30s</button>
+      </section>
+
+      <section class="panel" aria-label="Recording controls">
+        <div class="field-group">
+          <div class="field-header">
+            <span class="field-label">Capture Source</span>
+            <span id="wakeLockStatus" class="field-meta">Wake lock idle</span>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Capture source">
+            <button id="srcCameraBtn" class="seg-btn active" type="button" role="tab" aria-selected="true">Camera</button>
+            <button id="srcScreenBtn" class="seg-btn" type="button" role="tab" aria-selected="false">Screen</button>
+          </div>
+          <div class="row-inline">
+            <button id="flipCameraBtn" class="icon-btn" type="button">Flip Camera</button>
+            <span id="sourceHint" class="field-meta">Rear lens · 1280px max</span>
+          </div>
         </div>
-      </div>
 
-      <div class="control-row">
-        <div class="control-header">
-          <label class="control-label" for="tokenInput">Hack Club Lookout Cloud Token</label>
-          <span id="cloudStatus" class="control-meta tabular">Offline only</span>
+        <div class="field-group">
+          <div class="field-header">
+            <span class="field-label">Capture Interval</span>
+            <span id="cadenceHint" class="field-meta">Local cadence</span>
+          </div>
+          <div id="speedGroup" class="segmented four" role="radiogroup" aria-label="Capture interval">
+            <button class="seg-btn" type="button" role="radio" aria-checked="false" data-interval="2">2s</button>
+            <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-interval="5">5s</button>
+            <button class="seg-btn" type="button" role="radio" aria-checked="false" data-interval="10">10s</button>
+            <button class="seg-btn" type="button" role="radio" aria-checked="false" data-interval="30">30s</button>
+          </div>
         </div>
-        <input
-          id="tokenInput"
-          class="token-input"
-          type="text"
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          placeholder="Optional session token or lookout.hackclub.com URL"
-        >
-      </div>
 
-      <div class="actions">
-        <button id="recordBtn" class="btn btn-primary" type="button">Start Timelapse</button>
-        <div class="actions-secondary">
-          <button id="pauseBtn" class="btn btn-neutral" type="button" disabled>Pause</button>
-          <button id="exportBtn" class="btn btn-export" type="button" disabled>Export Video</button>
+        <div class="field-group">
+          <div class="field-header">
+            <span class="field-label">Lookout Session Token</span>
+            <span id="cloudStatus" class="field-meta">Local Studio (unbounded)</span>
+          </div>
+          <div class="input-wrap">
+            <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="Optional: paste lookout.hackclub.com link or token">
+            <button id="toggleTokenBtn" class="icon-btn" type="button" aria-label="Show or hide token">Show</button>
+            <button id="verifyTokenBtn" class="icon-btn" type="button">Verify</button>
+          </div>
         </div>
-      </div>
 
-      <div id="exportProgressWrap" class="progress-track hidden" aria-hidden="true">
-        <div id="exportProgressFill" class="progress-fill"></div>
-      </div>
+        <div class="field-group">
+          <button id="recordBtn" class="btn-primary" type="button">Start Timelapse</button>
+          <div class="row-inline">
+            <button id="pauseBtn" class="btn-secondary" type="button" disabled>Pause</button>
+            <button id="exportBtn" class="btn-secondary" type="button" disabled>Export Video</button>
+            <button id="publishLapseBtn" class="btn-secondary btn-mint" type="button" disabled>Publish</button>
+          </div>
+        </div>
 
-      <div class="status-line">
-        <span id="statusMessage">Ready</span>
-        <span id="exportMeta" class="tabular"></span>
-      </div>
-    </section>
+        <div id="statusBanner" class="status-banner" role="status" aria-live="polite">
+          Local-first ready. Paste a Lookout session link for 6-fpm Clips Mode cloud sync, or record offline.
+        </div>
+      </section>
+    </main>
 
-    <footer class="footer-links">
-      <span>Local-first PWA &middot; 30fps export</span>
-      <button id="clearSessionBtn" class="text-link hidden" type="button">Clear frames</button>
+    <footer class="footer-shoutout">
+      <div class="row-inline">
+        <span>Lookout Web v3.0.0 · Local-first PWA</span>
+        <button id="clearFramesBtn" class="icon-btn" type="button">Clear frames</button>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/partofcosmos-site/lookout-android" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a class="sponsor-link" href="https://github.com/sponsors/partofcosmos-site" target="_blank" rel="noopener noreferrer">Sponsor FOSS</a>
+      </div>
     </footer>
-  </main>
-
-  <!-- Pure Black OLED Dim Overlay -->
-  <div id="oledOverlay" class="oled-overlay hidden" role="dialog" aria-modal="true" aria-label="OLED Dim Mode">
-    <span class="oled-dot" aria-hidden="true"></span>
-    <div id="oledTimer" class="oled-timer tabular">00:00:00</div>
-    <div id="oledFrames" class="oled-meta tabular">0 frames</div>
-    <div class="oled-hint">Tap anywhere to wake</div>
   </div>
 
-  <!-- Privacy Policy & Terms Modal -->
-  <div id="legalModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="legalTitle">
+  <!-- Native Publish to Lapse Modal -->
+  <div id="publishModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="publishModalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h2 id="legalTitle">Privacy Policy &amp; Terms</h2>
-        <button id="closeLegalBtn" class="icon-btn" type="button" aria-label="Close modal">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M18 6L6 18M6 6l12 12"/>
-          </svg>
-        </button>
+        <div>
+          <h2 id="publishModalTitle" class="modal-title">Publish to Lapse</h2>
+          <div id="publishHandle" class="field-meta">Hack Club Lapse</div>
+        </div>
+        <button id="closePublishBtn" class="icon-btn" type="button">Close</button>
       </div>
-      <div class="modal-body">
-        <h3>Local-First Processing</h3>
-        <p>All camera and screen frames are captured and encoded directly inside your browser. No telemetry, analytics, or third-party trackers are included.</p>
-        <h3>Optional Hack Club Lookout Cloud Sync</h3>
-        <p>Frames are only uploaded when you paste a Hack Club Lookout session token. Uploads go directly from your device to <code>lookout.hackclub.com</code> and its presigned storage URLs.</p>
-        <h3>Permissions</h3>
-        <p>Camera, screen capture, and Wake Lock permissions are requested strictly when you initiate a timelapse session and released immediately when you stop.</p>
-        <h3>Terms of Use</h3>
-        <p>Lookout is open-source software provided as-is without warranty. You are responsible for ensuring you have permission to record any screen content or physical workspace.</p>
+
+      <div class="field-group">
+        <div class="field-header">
+          <label class="field-label" for="publishTitleInput">Title</label>
+          <span id="publishTitleCount" class="field-meta">0/60</span>
+        </div>
+        <input id="publishTitleInput" class="text-input" type="text" maxlength="60" placeholder="What did you build?">
+      </div>
+
+      <div class="field-group">
+        <div class="field-header">
+          <label class="field-label" for="publishDescInput">Description</label>
+          <span id="publishDescCount" class="field-meta">0/280</span>
+        </div>
+        <textarea id="publishDescInput" class="text-area" maxlength="280" placeholder="Optional notes about your build session..."></textarea>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="publishProjectInput">Hackatime Project</label>
+        <div id="publishProjectChips" class="chip-row"></div>
+        <input id="publishProjectInput" class="text-input" type="text" maxlength="128" placeholder="Select existing project or type a new name">
+        <div id="projectStatusBadge" class="project-badge neutral">No Hackatime project selected (optional).</div>
+      </div>
+
+      <div class="field-group">
+        <span class="field-label">Visibility</span>
+        <div class="segmented" role="radiogroup" aria-label="Timelapse visibility">
+          <button id="visUnlistedBtn" class="seg-btn active" type="button" role="radio" aria-checked="true">Unlisted</button>
+          <button id="visPublicBtn" class="seg-btn" type="button" role="radio" aria-checked="false">Public</button>
+        </div>
+      </div>
+
+      <div id="publishFeedback" class="status-banner hidden"></div>
+
+      <button id="submitPublishBtn" class="btn-primary" type="button" disabled>Publish Timelapse</button>
+      <div class="row-inline">
+        <a id="openWebPublishLink" class="btn-secondary" style="text-align:center;text-decoration:none;" href="https://lapse.hackclub.com/" target="_blank" rel="noopener noreferrer">Open Web Publish Page Instead</a>
+        <button id="copyPublishedBtn" class="btn-secondary hidden" type="button">Copy Link</button>
       </div>
     </div>
+  </div>
+
+  <!-- Hackatime Modal -->
+  <div id="hackatimeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hackatimeModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="hackatimeModalTitle" class="modal-title">Hackatime Telemetry</h2>
+          <div id="hackatimeTodayLabel" class="field-meta">Not connected</div>
+        </div>
+        <button id="closeHackatimeBtn" class="icon-btn" type="button">Close</button>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="hackatimeKeyInput">API Key (smart paste: UUID, ~/.wakatime.cfg, or curl)</label>
+        <input id="hackatimeKeyInput" class="text-input" type="password" autocomplete="off" placeholder="Paste your Hackatime API key">
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="hackatimeProjectInput">Default Project Name</label>
+        <input id="hackatimeProjectInput" class="text-input" type="text" maxlength="128" placeholder="e.g. lookout-android">
+      </div>
+
+      <div id="hackatimeQueueStatus" class="status-banner">Offline queue: 0 pending heartbeats.</div>
+
+      <div class="row-inline">
+        <button id="saveHackatimeBtn" class="btn-primary" type="button">Save &amp; Verify</button>
+      </div>
+      <div class="row-inline">
+        <button id="flushHackatimeBtn" class="btn-secondary" type="button">Flush Queue</button>
+        <button id="disconnectHackatimeBtn" class="btn-secondary" type="button">Disconnect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- About & Privacy Modal -->
+  <div id="legalModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="legalModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="legalModalTitle" class="modal-title">About &amp; Open-Source Shoutouts</h2>
+        <button id="closeLegalBtn" class="icon-btn" type="button">Close</button>
+      </div>
+      <div class="status-banner">
+        <strong>100% Local-First &amp; FOSS:</strong> Frames stay in memory on your device unless you explicitly paste a Hack Club Lookout session token. Built with official Lookout Clips Mode (6 fpm) + RTT ClockOffset + Fastify-strict confirmation.
+      </div>
+      <div class="status-banner">
+        <strong>Built With &amp; Shoutouts:</strong> Hack Club Lookout, Lapse, Hackatime, Shizuku, Termux, and Acode.
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/partofcosmos-site/lookout-android" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+        <a class="sponsor-link" href="https://github.com/sponsors/partofcosmos-site" target="_blank" rel="noopener noreferrer">Sponsor on GitHub</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- OLED Dim Overlay -->
+  <div id="oledOverlay" class="oled-overlay hidden" role="dialog" aria-modal="true" aria-label="OLED power-saving overlay" tabindex="0">
+    <div id="oledTimer" class="timer-readout" style="color:#4B5063;">00:00</div>
+    <button id="oledWakeBtn" class="oled-wake-btn" type="button">Tap or press Escape to wake</button>
   </div>
 
   <script src="./app.js"></script>

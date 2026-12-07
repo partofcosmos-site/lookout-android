@@ -1,10 +1,12 @@
-const CACHE_NAME = 'lookout-pwa-v2';
+const CACHE_NAME = 'lookout-pwa-v3.0.0';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
-  './manifest.webmanifest',
+  './manifest.webmanifest'
+];
+const STATIC_ICONS = [
   './icon.svg',
   './icon-192.png',
   './icon-512.png',
@@ -13,7 +15,7 @@ const APP_SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll([...APP_SHELL, ...STATIC_ICONS]))
   );
   self.skipWaiting();
 });
@@ -21,11 +23,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((key) => key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
-      )
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
@@ -34,28 +32,31 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
-  const isApiRequest =
-    url.origin !== self.location.origin || url.pathname.includes('/api/');
 
-  if (isApiRequest) {
+  // Never intercept cross-origin APIs (Lookout, Lapse, Hackatime, Cloudflare R2)
+  if (url.origin !== self.location.origin || url.pathname.includes('/api/')) {
+    return;
+  }
+
+  const isIcon = STATIC_ICONS.some((p) => url.pathname.endsWith(p.replace('./', '/')));
+  if (isIcon) {
     event.respondWith(
-      fetch(request).catch(() => caches.match(request))
+      caches.match(request).then((cached) => cached || fetch(request))
     );
     return;
   }
 
+  // Network-first with cache fallback so v3.0.0 updates propagate immediately
   event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const clone = response.clone();
+    fetch(request)
+      .then((resp) => {
+        if (resp && resp.ok) {
+          const clone = resp.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
         }
-        return response;
-      });
-    })
+        return resp;
+      })
+      .catch(() => caches.match(request))
   );
 });

@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
+import com.partofcosmos.lookout.protocol.CapturedFrame
+import com.partofcosmos.lookout.protocol.EncodedClip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -31,9 +33,10 @@ data class EncodedTimelapseResult(
 )
 
 /**
- * Pure on-device H.264 MP4 timelapse stitcher using Android MediaCodec + MediaMuxer.
- * Uses deterministic monotonic presentation timestamps (frameIdx * 1_000_000L / fps)
- * so short 1fps/2fps clips play at exact intended duration on every Android/web player.
+ * Pure on-device H.264 MP4 stitcher & Official Lookout Clips Mode encoder using MediaCodec + MediaMuxer.
+ * - Sets KEY_MAX_B_FRAMES = 0 (API 29+) so deterministic PTS never scrambles on Exynos/Snapdragon B-frame reordering.
+ * - Uses numeric frame sorting via SessionStorage so sessions >9,999 frames stay strictly ordered.
+ * - `encodeClipToMp4`: encodes 6 frames/min into a single-IDR H.264 MP4 matching hackclub/lookout Clips Mode.
  */
 object LocalTimelapseEncoder {
 
@@ -50,14 +53,167 @@ object LocalTimelapseEncoder {
         return ((clamped + 8) / 16 * 16).coerceIn(minVal, maxVal)
     }
 
+    /**
+     * Encodes a 1-minute Lookout Clips Mode batch (typically 6 frames at 10s cadence) into a
+     * compact single-IDR H.264 MP4 (`video/mp4`) with zero B-frames.
+     */
+    suspend fun encodeClipToMp4(
+        frames: List<CapturedFrame>,
+        tempFile: File,
+        fps: Int = 6
+    ): EncodedClip? = withContext(Dispatchers.IO) {
+        if (frames.isEmpty()) return@withContext null
+        val first = frames.first()
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(first.jpegBytes, 0, first.jpegBytes.size, opts)
+        val srcW = opts.outWidth.takeIf { it > 0 } ?: first.width.coerceAtLeast(320)
+        val srcH = opts.outHeight.takeIf { it > 0 } ?: first.height.coerceAtLeast(320)
+
+        val maxEdge = 1280f
+        val scale = min(1f, maxEdge / maxOf(srcW, srcH).toFloat())
+        val videoW = alignTo16((srcW * scale).roundToInt())
+        val videoH = alignTo16((srcH * scale).roundToInt())
+
+        val safeFps = fps.coerceIn(1, 15)
+        val frameDurationUs = 1_000_000L / safeFps.toLong()
+        // Cadence-scaled VBR ceiling matching hackclub/lookout's CLIP_FRAME_BYTE_BUDGET (~400 KB/frame)
+        val bitrate = (videoW * videoH * 3).coerceIn(900_000, 3_200_000)
+
+        if (tempFile.exists()) tempFile.delete()
+        tempFile.parentFile?.mkdirs()
+
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoW, videoH).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            // Single IDR keyframe at frame 0 + P-frames for the remaining frames in the 1-min clip
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 60)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+        }
+
+        var codec: MediaCodec? = null
+        var inputSurface: Surface? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var trackIndex = -1
+        var writtenSamples = 0L
+
+        try {
+            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = enc
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = enc.createInputSurface()
+            inputSurface = surface
+            enc.start()
+
+            val mx = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mx
+            val bufferInfo = MediaCodec.BufferInfo()
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+            fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) enc.signalEndOfInputStream()
+                var eosRetries = 0
+                while (true) {
+                    val outIndex = enc.dequeueOutputBuffer(bufferInfo, 10_000L)
+                    when {
+                        outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            if (!endOfStream) break
+                            if (++eosRetries > 200) break
+                        }
+                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            if (!muxerStarted) {
+                                trackIndex = mx.addTrack(enc.outputFormat)
+                                mx.start()
+                                muxerStarted = true
+                            }
+                        }
+                        outIndex >= 0 -> {
+                            val encoded = enc.getOutputBuffer(outIndex)
+                            if (encoded != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
+                                encoded.position(bufferInfo.offset)
+                                encoded.limit(bufferInfo.offset + bufferInfo.size)
+                                val deterministicInfo = MediaCodec.BufferInfo().apply {
+                                    set(
+                                        bufferInfo.offset,
+                                        bufferInfo.size,
+                                        writtenSamples * frameDurationUs,
+                                        bufferInfo.flags
+                                    )
+                                }
+                                mx.writeSampleData(trackIndex, encoded, deterministicInfo)
+                                writtenSamples++
+                            }
+                            enc.releaseOutputBuffer(outIndex, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                        }
+                    }
+                }
+            }
+
+            for (frame in frames) {
+                val bmp = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size) ?: continue
+                try {
+                    val canvas = surface.lockCanvas(null)
+                    try {
+                        canvas.drawColor(Color.parseColor("#06090B"))
+                        val fitScale = min(
+                            videoW.toFloat() / bmp.width.toFloat(),
+                            videoH.toFloat() / bmp.height.toFloat()
+                        )
+                        val drawW = bmp.width * fitScale
+                        val drawH = bmp.height * fitScale
+                        val left = (videoW - drawW) / 2f
+                        val top = (videoH - drawH) / 2f
+                        canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), paint)
+                    } finally {
+                        surface.unlockCanvasAndPost(canvas)
+                    }
+                    drainEncoder(endOfStream = false)
+                    Thread.sleep(20L)
+                } finally {
+                    bmp.recycle()
+                }
+            }
+
+            drainEncoder(endOfStream = true)
+            runCatching { inputSurface?.release() }; inputSurface = null
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }; codec = null
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+                muxerStarted = false
+            }
+            runCatching { muxer?.release() }; muxer = null
+
+            if (!tempFile.exists() || tempFile.length() == 0L || writtenSamples == 0L) return@withContext null
+            val bytes = tempFile.readBytes()
+            EncodedClip(
+                mp4Bytes = bytes,
+                width = videoW,
+                height = videoH,
+                frameCount = writtenSamples.toInt().coerceAtLeast(1),
+                capturedAtIso = frames.last().capturedAtIso
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { inputSurface?.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { tempFile.delete() }
+        }
+    }
+
     suspend fun encodeSessionToMp4(
         sessionDir: File,
         outputFile: File = File(sessionDir, "timelapse.mp4")
     ): EncodedTimelapseResult? = withContext(Dispatchers.IO) {
-        val frames = sessionDir.listFiles { f ->
-            f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg")
-        }?.sortedBy { it.name }.orEmpty()
-
+        val frames = SessionStorage.listFramesSorted(sessionDir)
         if (frames.isEmpty()) return@withContext null
 
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -72,7 +228,6 @@ object LocalTimelapseEncoder {
 
         val fps = chooseAdaptiveFps(frames.size)
         val repeatPerFrame = if (frames.size == 1) 2 else 1
-        val totalOutputFrames = frames.size * repeatPerFrame
         val frameDurationUs = 1_000_000L / fps.toLong()
         val bitrate = (videoW * videoH * 4).coerceIn(1_500_000, 6_000_000)
 
@@ -83,6 +238,9 @@ object LocalTimelapseEncoder {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
         }
 
         var codec: MediaCodec? = null
@@ -125,7 +283,6 @@ object LocalTimelapseEncoder {
                             if (encoded != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
                                 encoded.position(bufferInfo.offset)
                                 encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                // Deterministic PTS eliminates Surface wall-clock jitter and preserves true 1fps-15fps duration
                                 val deterministicInfo = MediaCodec.BufferInfo().apply {
                                     set(
                                         bufferInfo.offset,
@@ -138,9 +295,7 @@ object LocalTimelapseEncoder {
                                 writtenSamples++
                             }
                             codec.releaseOutputBuffer(outIndex, false)
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                break
-                            }
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                         }
                     }
                 }
@@ -166,7 +321,7 @@ object LocalTimelapseEncoder {
                             surface.unlockCanvasAndPost(canvas)
                         }
                         drainEncoder(endOfStream = false)
-                        Thread.sleep(25L)
+                        Thread.sleep(20L)
                     }
                 } finally {
                     bmp.recycle()
@@ -175,13 +330,13 @@ object LocalTimelapseEncoder {
 
             drainEncoder(endOfStream = true)
 
-            if (!outputFile.exists() || outputFile.length() == 0L) return@withContext null
+            if (!outputFile.exists() || outputFile.length() == 0L || writtenSamples == 0L) return@withContext null
 
             EncodedTimelapseResult(
                 mp4File = outputFile,
                 frameCount = frames.size,
                 fps = fps,
-                durationSec = totalOutputFrames.toFloat() / fps.toFloat(),
+                durationSec = writtenSamples.toFloat() / fps.toFloat(),
                 width = videoW,
                 height = videoH
             )

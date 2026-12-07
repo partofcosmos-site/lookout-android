@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="apk_updates" path="updates/" />
     <cache-path name="local_captures" path="local_sessions/" />
+    <files-path name="sessions" path="sessions/" />
 </paths>

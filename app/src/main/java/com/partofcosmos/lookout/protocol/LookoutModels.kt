@@ -32,26 +32,39 @@ data class SessionInfo(
     val trackingMode: String? = null,
     val redirectUrl: String? = null,
     val panelUrl: String? = null,
-    val clips: Boolean = false
+    val clips: Boolean = false,
+    val frameIntervalMs: Long = 10_000L
 )
 
 data class UploadUrlResponse(
     val uploadUrl: String,
     val screenshotId: String,
     val nextExpectedAt: String?,
-    val trackingMode: String?
+    val trackingMode: String?,
+    val format: String? = null,
+    val serverTime: String? = null,
+    val frameIntervalMs: Long? = null
 )
 
 data class ConfirmScreenshotResponse(
     val confirmed: Boolean,
     val trackedSeconds: Int,
-    val nextExpectedAt: String?
+    val nextExpectedAt: String?,
+    val serverTime: String? = null
 )
 
 data class CapturedFrame(
     val jpegBytes: ByteArray,
     val width: Int,
     val height: Int,
+    val capturedAtIso: String
+)
+
+data class EncodedClip(
+    val mp4Bytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val frameCount: Int,
     val capturedAtIso: String
 )
 

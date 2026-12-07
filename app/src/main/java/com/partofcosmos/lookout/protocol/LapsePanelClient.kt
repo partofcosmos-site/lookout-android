@@ -94,7 +94,7 @@ class LapsePanelClient(
         val payload = JSONObject().apply {
             put("name", name.trim().take(60))
             put("description", description.trim().take(280))
-            put("visibility", if (visibility.equals("UNLISTED", ignoreCase = true)) "UNLISTED" else "PUBLIC")
+            put("visibility", if (visibility.equals("PUBLIC", ignoreCase = true)) "PUBLIC" else "UNLISTED")
             if (!hackatimeProject.isNullOrBlank()) {
                 put("hackatimeProject", hackatimeProject.trim().take(128))
             }

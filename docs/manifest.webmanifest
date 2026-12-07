@@ -1,31 +1,32 @@
 {
-  "name": "Lookout",
+  "id": "./",
+  "name": "Lookout Web Studio",
   "short_name": "Lookout",
-  "description": "Cross-platform camera and screen timelapse recorder for Hack Club Lookout.",
-  "display": "standalone",
-  "background_color": "#0B0C11",
-  "theme_color": "#0B0C11",
+  "description": "Lookout v3.0.0 local-first timelapse studio & Hack Club Lookout Clips Mode / Lapse / Hackatime PWA.",
   "start_url": "./",
   "scope": "./",
+  "display": "standalone",
   "orientation": "any",
-  "icons": [
+  "background_color": "#101116",
+  "theme_color": "#101116",
+  "categories": ["productivity", "photo", "utilities"],
+  "shortcuts": [
     {
-      "src": "./icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "name": "Camera Timelapse",
+      "short_name": "Camera",
+      "url": "./?mode=camera"
     },
     {
-      "src": "./icon-192.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any maskable"
-    },
-    {
-      "src": "./icon-512.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "name": "Screen Timelapse",
+      "short_name": "Screen",
+      "url": "./?mode=screen"
     }
+  ],
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

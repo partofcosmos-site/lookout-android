@@ -13,6 +13,8 @@ data class SavedSession(
     val videoUrl: String?,
     val redirectUrl: String?,
     val panelUrl: String? = null,
+    val publishedUrl: String? = null,
+    val publishedAtMs: Long? = null,
     val updatedAtMs: Long
 )
 
@@ -36,6 +38,8 @@ class SessionHistoryStore(context: Context) {
                             videoUrl = o.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" },
                             redirectUrl = o.optString("redirectUrl").takeIf { it.isNotBlank() && it != "null" },
                             panelUrl = o.optString("panelUrl").takeIf { it.isNotBlank() && it != "null" },
+                            publishedUrl = o.optString("publishedUrl").takeIf { it.isNotBlank() && it != "null" },
+                            publishedAtMs = if (o.has("publishedAtMs") && !o.isNull("publishedAtMs")) o.optLong("publishedAtMs") else null,
                             updatedAtMs = o.optLong("updatedAtMs", 0L)
                         )
                     )
@@ -59,11 +63,30 @@ class SessionHistoryStore(context: Context) {
             videoUrl = info.videoUrl ?: existing?.videoUrl,
             redirectUrl = info.redirectUrl ?: existing?.redirectUrl,
             panelUrl = info.panelUrl ?: existing?.panelUrl,
+            publishedUrl = existing?.publishedUrl,
+            publishedAtMs = existing?.publishedAtMs,
             updatedAtMs = System.currentTimeMillis()
         )
         val merged = (listOf(entry) + list().filterNot { it.token == token }).take(MAX_SESSIONS)
         saveAll(merged)
         return merged
+    }
+
+    fun markPublished(token: String, publishedUrl: String?): List<SavedSession> {
+        val current = list()
+        val now = System.currentTimeMillis()
+        val updated = current.map { s ->
+            if (s.token == token) {
+                s.copy(
+                    publishedUrl = publishedUrl ?: s.publishedUrl,
+                    redirectUrl = publishedUrl ?: s.redirectUrl,
+                    publishedAtMs = now,
+                    updatedAtMs = now
+                )
+            } else s
+        }
+        saveAll(updated)
+        return updated
     }
 
     fun remove(token: String): List<SavedSession> {
@@ -85,6 +108,8 @@ class SessionHistoryStore(context: Context) {
                     if (s.videoUrl != null) put("videoUrl", s.videoUrl)
                     if (s.redirectUrl != null) put("redirectUrl", s.redirectUrl)
                     if (s.panelUrl != null) put("panelUrl", s.panelUrl)
+                    if (s.publishedUrl != null) put("publishedUrl", s.publishedUrl)
+                    if (s.publishedAtMs != null) put("publishedAtMs", s.publishedAtMs)
                     put("updatedAtMs", s.updatedAtMs)
                 }
             )

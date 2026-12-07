@@ -44,6 +44,7 @@ import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.partofcosmos.lookout.BuildConfig
 import com.partofcosmos.lookout.MainActivity
+import com.partofcosmos.lookout.R
 import com.partofcosmos.lookout.protocol.CaptureMode
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.HackatimeClient
@@ -101,6 +102,8 @@ data class RecorderUiState(
     val redirectUrl: String? = null,
     val panelUrl: String? = null,
     val isLocalMode: Boolean = false,
+    val clipsMode: Boolean = false,
+    val clipBufferCount: Int = 0,
     val localIntervalSec: Int = 5,
     val isCompilingPollActive: Boolean = false,
     val skippedBlankFrames: Int = 0
@@ -130,6 +133,10 @@ class LookoutCaptureService : Service() {
     private var activeCameraId: String? = null
     private var activeMode: CaptureMode = CaptureMode.SCREEN
     private var localCadenceMs: Long = 5_000L
+    private val clipBuffer = mutableListOf<CapturedFrame>()
+    private var clipFrameIntervalMs: Long = 10_000L
+    private var consecutiveClipFailures: Int = 0
+    private var clipsLatchedOff: Boolean = false
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val lifecycleMutex = Mutex()
@@ -179,6 +186,7 @@ class LookoutCaptureService : Service() {
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
             ACTION_RESUME -> scope.launch { resumeActiveSession() }
             ACTION_STOP -> scope.launch { stopActiveSession() }
+            ACTION_DISCARD -> scope.launch { discardActiveSession() }
             ACTION_SYNC_TOP_DOT -> { ensureTopDot().showOrUpdate(_state.value) }
         }
         return START_NOT_STICKY
@@ -258,11 +266,47 @@ class LookoutCaptureService : Service() {
             putBoolean("android.requestPromotedOngoing", true)
             putCharSequence("android.shortCriticalText", shortChip)
         }
+        val cycleMax = if (cur.isLocalMode) cur.localIntervalSec.coerceAtLeast(2) else 60
+        val cycleProgress = (cycleMax - cur.nextCaptureRemainingSec).coerceIn(0, cycleMax)
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        if (Build.VERSION.SDK_INT >= 36) {
+            val nb = Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle(if (isPaused) "Lookout \u00B7 Paused" else "Lookout \u00B7 Live")
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_qs_lookout)
+                .setColor(0xFFEC3750.toInt())
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setShortCriticalText(shortChip)
+                .addExtras(liveExtras)
+                .setStyle(
+                    Notification.ProgressStyle()
+                        .setProgress(cycleProgress)
+                        .setProgressSegments(
+                            listOf(
+                                Notification.ProgressStyle.Segment(cycleMax)
+                                    .setColor(if (isPaused) 0xFFF59E0B.toInt() else 0xFFEC3750.toInt())
+                            )
+                        )
+                )
+                .setContentIntent(openIntent)
+                .addAction(Notification.Action.Builder(null, toggleLabel, togglePending).build())
+                .addAction(Notification.Action.Builder(null, "Stop", stopPending).build())
+            if (!isPaused) {
+                nb.setShowWhen(true).setUsesChronometer(true).setWhen(System.currentTimeMillis() - (cur.displaySeconds * 1_000L))
+            } else {
+                nb.setShowWhen(false).setUsesChronometer(false)
+            }
+            return nb.build()
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(if (isPaused) "Lookout \u00B7 Paused" else "Lookout \u00B7 Live")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setSmallIcon(R.drawable.ic_qs_lookout)
+            .setColor(0xFFEC3750.toInt())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -272,7 +316,14 @@ class LookoutCaptureService : Service() {
             .setContentIntent(openIntent)
             .addAction(0, toggleLabel, togglePending)
             .addAction(0, "Stop", stopPending)
-            .build()
+
+        if (!isPaused) {
+            val baseMs = System.currentTimeMillis() - (cur.displaySeconds * 1_000L)
+            builder.setShowWhen(true).setUsesChronometer(true).setWhen(baseMs)
+        } else {
+            builder.setShowWhen(false).setUsesChronometer(false)
+        }
+        return builder.build()
     }
 
     @SuppressLint("WakelockTimeout")
@@ -293,24 +344,39 @@ class LookoutCaptureService : Service() {
     }
 
     private fun resetStateIfNewToken(token: String, mode: CaptureMode, intervalSec: Int) {
-        val isNew = activeToken != null && activeToken != token
+        val isNew = activeToken != token
         val isLocal = LookoutApiClient.isLocalToken(token)
         val existing = _state.value
-        if (isNew || existing.token != token) {
-            val preserveUrls = existing.token == token
+        val wasTerminal = existing.status in setOf(
+            SessionLifecycleStatus.COMPLETE,
+            SessionLifecycleStatus.STOPPED,
+            SessionLifecycleStatus.FAILED
+        )
+        if (isNew || existing.token != token || wasTerminal) {
+            val preserveMeta = existing.token == token && !wasTerminal
             ratchet.reset()
+            ratchet.configure(intervalSeconds = if (isLocal) intervalSec else 60, unboundedLocal = isLocal)
+            clipBuffer.clear()
+            consecutiveClipFailures = 0
+            clipsLatchedOff = false
             _state.update {
                 RecorderUiState(
                     token = token,
                     mode = mode,
                     status = SessionLifecycleStatus.ACTIVE,
                     isLocalMode = isLocal,
+                    clipsMode = if (preserveMeta) existing.clipsMode else !isLocal,
                     localIntervalSec = intervalSec,
-                    panelUrl = if (preserveUrls) existing.panelUrl else null,
-                    redirectUrl = if (preserveUrls) existing.redirectUrl else null
+                    panelUrl = if (preserveMeta) existing.panelUrl else null,
+                    redirectUrl = if (preserveMeta) existing.redirectUrl else null
                 )
             }
             notifyQuickSettingsTile()
+        } else {
+            ratchet.configure(intervalSeconds = if (isLocal) intervalSec else 60, unboundedLocal = isLocal)
+        }
+        if (HackatimeClient.isEnabled(applicationContext) && HackatimeClient.isLoopbackProxyEnabled(applicationContext)) {
+            WakaTimeLoopbackProxy.start(applicationContext, scope, hackatimeClient)
         }
     }
 
@@ -341,6 +407,7 @@ class LookoutCaptureService : Service() {
             val oldReader = imageReader
             val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 3)
             runCatching {
+                vd.surface = null
                 vd.resize(newW, newH, newDpi)
                 vd.surface = newReader.surface
                 imageReader = newReader
@@ -515,19 +582,32 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private fun sessionDirFor(token: String): File {
-        val safe = token.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
-        return File(File(cacheDir, "local_sessions"), safe).apply { mkdirs() }
-    }
+    private fun sessionDirFor(token: String): File =
+        SessionStorage.sessionDirFor(applicationContext, token)
 
-    /** Always persists frames locally so Watch MP4 & Save to Gallery work for BOTH local & cloud sessions! */
+    /** Persists frames durably in filesDir/sessions/<token>/ with atomic session.json checkpoints. */
     private fun persistFrameToDisk(token: String, frameIndex: Int, jpegBytes: ByteArray): String? {
         return runCatching {
-            val sessionsRoot = File(cacheDir, "local_sessions").apply { mkdirs() }
-            File(sessionsRoot, "latest_frame.jpg").writeBytes(jpegBytes)
             val dir = sessionDirFor(token)
-            val f = File(dir, "frame_%04d.jpg".format(frameIndex))
+            val f = SessionStorage.frameFile(dir, frameIndex)
             f.writeBytes(jpegBytes)
+            val cur = _state.value
+            SessionStorage.writeCheckpointAtomic(
+                dir,
+                SessionCheckpoint(
+                    token = token,
+                    isLocalMode = cur.isLocalMode,
+                    clipsMode = cur.clipsMode,
+                    localIntervalSec = cur.localIntervalSec,
+                    status = cur.status,
+                    trackedSeconds = cur.trackedSeconds,
+                    displaySeconds = cur.displaySeconds,
+                    screenshotCount = frameIndex,
+                    panelUrl = cur.panelUrl,
+                    redirectUrl = cur.redirectUrl,
+                    localMp4Path = cur.localMp4Path
+                )
+            )
             f.absolutePath
         }.getOrNull()
     }
@@ -535,6 +615,8 @@ class LookoutCaptureService : Service() {
     private fun startCaptureLoop(token: String, initialWarmupMs: Long = 400L) {
         loopJob?.cancel()
         val isLocal = LookoutApiClient.isLocalToken(token)
+        var conflictRetries = 0
+        var seedUploaded = false // Official hackclub/lookout clears streakAnchorAt on POST /resume -> always re-seed
         loopJob = scope.launch {
             if (initialWarmupMs > 0L) delay(initialWarmupMs)
             while (isActive) {
@@ -542,7 +624,10 @@ class LookoutCaptureService : Service() {
                     if (_state.value.status == SessionLifecycleStatus.ACTIVE) {
                         launch { runCatching { HackatimeTracker.tickHeartbeatIfDue(applicationContext, hackatimeClient) } }
                     }
-                    val frame = grabValidFrameWithRetry()
+                    val rawFrame = grabValidFrameWithRetry()
+                    val frame = rawFrame?.copy(
+                        capturedAtIso = if (isLocal) rawFrame.capturedAtIso else api.clockOffset.serverNowIso()
+                    )
                     if (frame != null) {
                         val t0 = System.currentTimeMillis()
                         val newCount = _state.value.screenshotCount + 1
@@ -550,7 +635,7 @@ class LookoutCaptureService : Service() {
 
                         if (isLocal) {
                             val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                            val displaySecs = ratchet.getDisplaySeconds()
+                            val displaySecs = ratchet.commitLocalProgress()
                             val nextIso = Instant.now().plusMillis(localCadenceMs).toString()
                             _state.update { cur ->
                                 val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
@@ -575,8 +660,105 @@ class LookoutCaptureService : Service() {
                                 isPaused = false
                             )
                             delay(localCadenceMs)
+                        } else if (!seedUploaded) {
+                            val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
+                            seedUploaded = true
+                            conflictRetries = 0
+                            val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
+                            val displaySecs = ratchet.getDisplaySeconds()
+                            _state.update { cur ->
+                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                cur.copy(
+                                    status = SessionLifecycleStatus.ACTIVE,
+                                    trackedSeconds = confirm.trackedSeconds,
+                                    displaySeconds = displaySecs,
+                                    screenshotCount = newCount,
+                                    lastCaptureIso = frame.capturedAtIso,
+                                    nextExpectedAtIso = confirm.nextExpectedAt,
+                                    lastUploadLatencyMs = latencyMs,
+                                    latestPreviewJpeg = frame.jpegBytes,
+                                    latestFrameWidth = frame.width,
+                                    latestFrameHeight = frame.height,
+                                    latestFramePath = savedPath,
+                                    recentFrames = updatedStrip,
+                                    lastError = null
+                                )
+                            }
+                            val modeTag = if (activeMode == CaptureMode.CAMERA) "Camera" else "Screen"
+                            val clipBadge = if (_state.value.clipsMode && !clipsLatchedOff) "Clips 6fpm" else modeTag
+                            updateNotification(
+                                "$clipBadge \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount frames",
+                                isPaused = false
+                            )
+                            val useClips = _state.value.clipsMode && !clipsLatchedOff
+                            delay(if (useClips) clipFrameIntervalMs else api.computeDelayMs(confirm.nextExpectedAt))
+                        } else if (_state.value.clipsMode && !clipsLatchedOff) {
+                            clipBuffer.add(frame)
+                            val curCount = clipBuffer.size
+                            val displaySecsNow = ratchet.getDisplaySeconds()
+                            _state.update { cur ->
+                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                cur.copy(
+                                    status = SessionLifecycleStatus.ACTIVE,
+                                    displaySeconds = displaySecsNow,
+                                    screenshotCount = newCount,
+                                    clipBufferCount = curCount,
+                                    lastCaptureIso = frame.capturedAtIso,
+                                    latestPreviewJpeg = frame.jpegBytes,
+                                    latestFrameWidth = frame.width,
+                                    latestFrameHeight = frame.height,
+                                    latestFramePath = savedPath,
+                                    recentFrames = updatedStrip,
+                                    lastError = null
+                                )
+                            }
+                            if (curCount < CLIPS_BATCH_SIZE) {
+                                val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                delay((clipFrameIntervalMs - elapsed).coerceAtLeast(1_000L))
+                            } else {
+                                val batch = clipBuffer.toList()
+                                clipBuffer.clear()
+                                val tmpMp4 = File(sessionDirFor(token), "clip_tmp.mp4")
+                                val encoded = LocalTimelapseEncoder.encodeClipToMp4(batch, tmpMp4, fps = CLIPS_BATCH_SIZE)
+                                val (confirm, usedClip) = api.uploadClipWithJpegFallback(
+                                    token = token,
+                                    clip = encoded,
+                                    fallbackFrame = batch.last(),
+                                    isFinal = false
+                                )
+                                conflictRetries = 0
+                                if (usedClip) {
+                                    consecutiveClipFailures = 0
+                                } else {
+                                    consecutiveClipFailures++
+                                    if (consecutiveClipFailures >= 3) clipsLatchedOff = true
+                                }
+                                val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                                ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
+                                val displaySecs = ratchet.getDisplaySeconds()
+                                _state.update { cur ->
+                                    cur.copy(
+                                        trackedSeconds = confirm.trackedSeconds,
+                                        displaySeconds = displaySecs,
+                                        clipBufferCount = 0,
+                                        nextExpectedAtIso = confirm.nextExpectedAt,
+                                        lastUploadLatencyMs = latencyMs,
+                                        lastError = null
+                                    )
+                                }
+                                updateNotification(
+                                    "Clips 6fpm \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount frames",
+                                    isPaused = false
+                                )
+                                val waitTotal = api.computeDelayMs(confirm.nextExpectedAt)
+                                val windowDuration = (CLIPS_BATCH_SIZE - 1) * clipFrameIntervalMs
+                                val initialGap = (waitTotal - windowDuration).coerceIn(1_000L, clipFrameIntervalMs)
+                                delay(initialGap)
+                            }
                         } else {
                             val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
+                            conflictRetries = 0
                             val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                             ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                             val displaySecs = ratchet.getDisplaySeconds()
@@ -603,8 +785,7 @@ class LookoutCaptureService : Service() {
                                 "$modeTag \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount captures",
                                 isPaused = false
                             )
-                            val waitMs = LookoutApiClient.computeDelayMs(confirm.nextExpectedAt)
-                            delay(waitMs)
+                            delay(api.computeDelayMs(confirm.nextExpectedAt))
                         }
                     } else {
                         delay(1_200L)
@@ -613,7 +794,8 @@ class LookoutCaptureService : Service() {
                     throw e
                 } catch (e: SessionConflictException) {
                     val isPausedConflict = e.message?.contains("paused", ignoreCase = true) == true
-                    if (isPausedConflict && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                    if (isPausedConflict && conflictRetries < 2 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                        conflictRetries++
                         val resumed = runCatching { api.resumeSession(token) }.isSuccess
                         if (resumed) {
                             _state.update { it.copy(lastError = null) }
@@ -1113,7 +1295,34 @@ class LookoutCaptureService : Service() {
         return TopDotOverlayController.getInstance(applicationContext).also { topDotOverlay = it }
     }
 
+    private suspend fun discardActiveSession() = lifecycleMutex.withLock {
+        val tok = activeToken ?: _state.value.token
+        loopJob?.cancelAndJoin()
+        loopJob = null
+        tickerJob?.cancel()
+        tickerJob = null
+        clipBuffer.clear()
+        releaseWakeLock()
+        teardownCaptureResources()
+        if (tok.isNotBlank()) {
+            if (!LookoutApiClient.isLocalToken(tok)) {
+                runCatching { api.stopSession(tok) }
+            }
+            SessionStorage.deleteSessionDir(applicationContext, tok)
+        }
+        ratchet.reset()
+        activeToken = null
+        _state.value = RecorderUiState()
+        if (TopDotOverlayController.isEnabled(this)) {
+            ensureTopDot().showOrUpdate(_state.value)
+        }
+        notifyQuickSettingsTile()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        WakaTimeLoopbackProxy.stop()
         val overlay = TopDotOverlayController.getInstance(applicationContext)
         if (TopDotOverlayController.isEnabled(this)) {
             overlay.showOrUpdate(_state.value)
@@ -1243,25 +1452,77 @@ class LookoutCaptureService : Service() {
             return isBlankLumaSamples(samples)
         }
 
+        private const val CLIPS_BATCH_SIZE = 6
+        const val ACTION_DISCARD = "com.partofcosmos.lookout.ACTION_DISCARD"
+
         fun updateFromExternalSession(token: String, info: com.partofcosmos.lookout.protocol.SessionInfo) {
-            _state.update {
-                it.copy(
-                    token = token,
-                    status = info.status,
-                    trackedSeconds = info.trackedSeconds,
-                    displaySeconds = maxOf(it.displaySeconds, info.trackedSeconds),
-                    screenshotCount = maxOf(it.screenshotCount, info.screenshotCount),
-                    compiledVideoUrl = info.videoUrl ?: it.compiledVideoUrl,
-                    redirectUrl = info.redirectUrl ?: it.redirectUrl,
-                    panelUrl = info.panelUrl ?: it.panelUrl,
-                    isLocalMode = LookoutApiClient.isLocalToken(token),
-                    lastError = null
+            _state.update { cur ->
+                val isDifferent = cur.token.isNotBlank() && cur.token != token
+                val wasTerminal = cur.status in setOf(
+                    SessionLifecycleStatus.COMPLETE,
+                    SessionLifecycleStatus.STOPPED,
+                    SessionLifecycleStatus.FAILED
                 )
+                val incomingFresh = info.status in setOf(
+                    SessionLifecycleStatus.IDLE,
+                    SessionLifecycleStatus.PENDING,
+                    SessionLifecycleStatus.ACTIVE
+                )
+                if (isDifferent || (wasTerminal && incomingFresh)) {
+                    RecorderUiState(
+                        token = token,
+                        status = info.status,
+                        trackedSeconds = info.trackedSeconds,
+                        displaySeconds = info.trackedSeconds,
+                        screenshotCount = info.screenshotCount,
+                        compiledVideoUrl = info.videoUrl,
+                        redirectUrl = info.redirectUrl,
+                        panelUrl = info.panelUrl,
+                        isLocalMode = LookoutApiClient.isLocalToken(token),
+                        clipsMode = info.clips,
+                        lastError = null
+                    )
+                } else {
+                    cur.copy(
+                        token = token,
+                        status = info.status,
+                        trackedSeconds = info.trackedSeconds,
+                        displaySeconds = maxOf(cur.displaySeconds, info.trackedSeconds),
+                        screenshotCount = maxOf(cur.screenshotCount, info.screenshotCount),
+                        compiledVideoUrl = info.videoUrl ?: cur.compiledVideoUrl,
+                        redirectUrl = info.redirectUrl ?: cur.redirectUrl,
+                        panelUrl = info.panelUrl ?: cur.panelUrl,
+                        isLocalMode = LookoutApiClient.isLocalToken(token),
+                        clipsMode = info.clips || cur.clipsMode,
+                        lastError = null
+                    )
+                }
             }
         }
 
-        fun clearSession() {
+        fun clearPublishedSessionFrames(context: Context, token: String, publishedUrl: String?) {
+            SessionStorage.deleteFramesOnly(context, token)
+            _state.update { cur ->
+                if (cur.token == token) {
+                    cur.copy(
+                        latestPreviewJpeg = null,
+                        latestFramePath = null,
+                        recentFrames = emptyList(),
+                        redirectUrl = publishedUrl ?: cur.redirectUrl
+                    )
+                } else cur
+            }
+        }
+
+        fun clearSession(context: Context? = null) {
             _state.value = RecorderUiState()
+            if (context != null) {
+                runCatching {
+                    if (TopDotOverlayController.isEnabled(context)) {
+                        TopDotOverlayController.getInstance(context.applicationContext).showOrUpdate(_state.value)
+                    }
+                }
+            }
         }
 
         fun sendCommand(context: Context, action: String) {

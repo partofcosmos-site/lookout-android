@@ -160,8 +160,6 @@ class ProgramPairingManager(
             return@withContext Result.failure(IllegalStateException("Pairing request expired"))
         }
 
-        clearPendingPairing()
-
         val payload = JSONObject().apply {
             put("code", code)
             put("verifier", pending.verifier)
@@ -193,6 +191,7 @@ class ProgramPairingManager(
                     pairedAtMs = System.currentTimeMillis()
                 )
                 saveLinkedProgram(linked, deviceToken)
+                clearPendingPairing()
                 linked
             }
         }
@@ -411,14 +410,15 @@ class ProgramPairingManager(
         fun parsePairCallback(raw: String): Pair<String, String>? {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("lookout://pair", ignoreCase = true)) return null
-            val query = trimmed.substringAfter('?', "")
+            val query = trimmed.substringAfter('?', "").substringBefore('#')
             if (query.isBlank()) return null
             val params = query.split('&').mapNotNull { part ->
                 val idx = part.indexOf('=')
                 if (idx <= 0) null
                 else {
                     val k = part.substring(0, idx)
-                    val v = java.net.URLDecoder.decode(part.substring(idx + 1), StandardCharsets.UTF_8.name())
+                    val rawVal = part.substring(idx + 1)
+                    val v = runCatching { java.net.URLDecoder.decode(rawVal.replace("+", "%2B"), StandardCharsets.UTF_8.name()) }.getOrElse { rawVal }
                     k to v
                 }
             }.toMap()

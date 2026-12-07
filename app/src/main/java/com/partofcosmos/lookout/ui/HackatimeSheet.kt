@@ -348,8 +348,9 @@ fun HackatimeSetupDialog(
                         ) {
                             Button(
                                 onClick = {
-                                    val trimmedKey = apiKey.trim()
+                                    val trimmedKey = HackatimeClient.extractApiKeyFromPaste(apiKey)
                                     val trimmedProject = projectName.trim().ifBlank { "lookout-android" }
+                                    apiKey = trimmedKey
                                     HackatimeClient.setApiKey(context, trimmedKey)
                                     HackatimeClient.setProject(context, trimmedProject)
                                     projectName = trimmedProject
@@ -367,9 +368,14 @@ fun HackatimeSetupDialog(
                                         statusMessage = null
                                         runCatching { client.fetchTodayStats(trimmedKey) }
                                             .onSuccess { stats ->
+                                                if (!isEnabled) {
+                                                    isEnabled = true
+                                                    HackatimeClient.setEnabled(context, true)
+                                                }
+                                                HackatimeTracker.updateTodayStats(stats.text, stats.totalSeconds)
                                                 todayText = stats.text
                                                 statusIsError = false
-                                                statusMessage = "Verified · Today: ${stats.text}"
+                                                statusMessage = "Verified & Auto-Tracking Enabled · Today: ${stats.text}"
                                                 onToast("Hackatime connected (${stats.text})")
                                             }
                                             .onFailure { err ->

@@ -1,0 +1,281 @@
+package com.partofcosmos.lookout.capture
+
+import android.content.Context
+import android.util.Base64
+import com.partofcosmos.lookout.protocol.HackatimeClient
+import com.partofcosmos.lookout.protocol.HackatimeHeartbeatQueue
+import com.partofcosmos.lookout.protocol.HeartbeatPayload
+import com.partofcosmos.lookout.protocol.SecureTokenStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Pure-JDK localhost WakaTime/Hackatime loopback proxy (`127.0.0.1:47123`).
+ * Bypasses Android 16/17 SELinux Unix-socket blocks so Termux (`wakatime-cli`, `vim-wakatime`,
+ * `hackatime-ls`, `terminal-wakatime`, `code-server`) and Acode push rich file/language/branch
+ * heartbeats directly into Lookout's offline queue without ever storing the real API key on disk.
+ */
+object WakaTimeLoopbackProxy {
+    const val PORT = 47123
+    private const val TOKEN_KEY = "wakatime_loopback_token_v1"
+    private const val MAX_BODY_BYTES = 262_144
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var acceptJob: Job? = null
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    fun getOrCreateLocalToken(context: Context): String {
+        val existing = SecureTokenStore.getString(context, TOKEN_KEY)
+        if (!existing.isNullOrBlank()) return existing
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val created = "lk_" + Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        SecureTokenStore.putString(context, TOKEN_KEY, created)
+        return created
+    }
+
+    fun start(context: Context, scope: CoroutineScope, client: HackatimeClient) {
+        if (isRunning) return
+        val appCtx = context.applicationContext
+        val localToken = getOrCreateLocalToken(appCtx)
+        acceptJob = scope.launch(Dispatchers.IO) {
+            val srv = runCatching {
+                ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
+            }.getOrNull() ?: return@launch
+            serverSocket = srv
+            isRunning = true
+            HackatimeTracker.setProxyRunning(true)
+            try {
+                while (isActive && !srv.isClosed) {
+                    val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                    launch(Dispatchers.IO) {
+                        handleSocket(appCtx, sock, localToken, client)
+                    }
+                }
+            } finally {
+                isRunning = false
+                HackatimeTracker.setProxyRunning(false)
+                runCatching { srv.close() }
+                serverSocket = null
+            }
+        }
+    }
+
+    fun stop() {
+        isRunning = false
+        HackatimeTracker.setProxyRunning(false)
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptJob?.cancel()
+        acceptJob = null
+    }
+
+    private suspend fun handleSocket(
+        context: Context,
+        sock: Socket,
+        expectedToken: String,
+        client: HackatimeClient
+    ) {
+        sock.use { s ->
+            s.soTimeout = 5_000
+            val input = BufferedInputStream(s.getInputStream())
+            val headerBytes = readUntilHeadersEnd(input) ?: return
+            val headerStr = String(headerBytes, Charsets.ISO_8859_1)
+            val lines = headerStr.split("\r\n")
+            val reqLine = lines.firstOrNull()?.split(" ") ?: return
+            if (reqLine.size < 2) return
+            val method = reqLine[0].uppercase()
+            val path = reqLine[1].substringBefore('?')
+
+            val headers = mutableMapOf<String, String>()
+            for (i in 1 until lines.size) {
+                val idx = lines[i].indexOf(':')
+                if (idx > 0) {
+                    headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
+                }
+            }
+
+            val allowedHosts = setOf("127.0.0.1:$PORT", "localhost:$PORT")
+            val hostHeader = headers["host"]?.lowercase()
+            if (hostHeader == null || hostHeader !in allowedHosts) {
+                writeResponse(s, 403, "Forbidden", """{"error":"forbidden host"}""")
+                return
+            }
+
+            if (method == "OPTIONS") {
+                writeResponse(s, 204, "No Content", "")
+                return
+            }
+
+            if (method == "GET" && path == "/health") {
+                val q = HackatimeHeartbeatQueue.count(context)
+                writeResponse(s, 200, "OK", """{"ok":true,"port":$PORT,"queued":$q}""")
+                return
+            }
+
+            if (!verifyAuth(headers["authorization"], expectedToken)) {
+                writeResponse(s, 401, "Unauthorized", """{"error":"invalid local proxy token"}""")
+                return
+            }
+
+            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            if (contentLength < 0) {
+                writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""")
+                return
+            }
+            if (contentLength > MAX_BODY_BYTES) {
+                writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""")
+                return
+            }
+            val bodyBytes = if (contentLength > 0) readExact(input, contentLength) else ByteArray(0)
+            val bodyStr = String(bodyBytes, Charsets.UTF_8).trim()
+
+            when {
+                method == "GET" && path.endsWith("/statusbar/today") -> {
+                    val live = HackatimeTracker.liveState.value
+                    val text = live.todayText ?: "0 mins"
+                    val secs = live.todaySeconds
+                    val json = JSONObject().put(
+                        "data",
+                        JSONObject().put(
+                            "grand_total",
+                            JSONObject().put("text", text).put("total_seconds", secs)
+                        )
+                    )
+                    writeResponse(s, 200, "OK", json.toString())
+                }
+
+                method == "POST" && (path.endsWith("/heartbeats") || path.endsWith("/heartbeats.bulk")) -> {
+                    val fallbackProject = HackatimeClient.getProject(context)
+                    val parsed = parseHeartbeats(bodyStr, fallbackProject)
+                    if (parsed.isEmpty()) {
+                        writeResponse(s, 400, "Bad Request", """{"error":"no heartbeats"}""")
+                        return
+                    }
+                    val qSize = HackatimeHeartbeatQueue.enqueue(context, parsed)
+                    HackatimeTracker.setQueuedCount(qSize)
+
+                    val realApiKey = HackatimeClient.getApiKey(context)
+                    if (realApiKey.isNotBlank()) {
+                        val drain = HackatimeHeartbeatQueue.drain(context, client, realApiKey)
+                        HackatimeTracker.onDrainResult(drain, parsed.last().editor, parsed.last().entity)
+                    }
+
+                    val respArr = JSONArray()
+                    repeat(parsed.size) {
+                        respArr.put(JSONArray().put(JSONObject()).put(201))
+                    }
+                    val code = if (path.endsWith(".bulk")) 201 else 202
+                    val statusText = if (code == 201) "Created" else "Accepted"
+                    writeResponse(s, code, statusText, JSONObject().put("responses", respArr).toString())
+                }
+
+                else -> writeResponse(s, 404, "Not Found", """{"error":"unknown route"}""")
+            }
+        }
+    }
+
+    private fun verifyAuth(authHeader: String?, expectedToken: String): Boolean {
+        if (authHeader.isNullOrBlank()) return false
+        val expectedBytes = expectedToken.toByteArray(Charsets.UTF_8)
+        if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
+            val candidateBytes = authHeader.substring(7).trim().toByteArray(Charsets.UTF_8)
+            return MessageDigest.isEqual(candidateBytes, expectedBytes)
+        }
+        if (authHeader.startsWith("Basic ", ignoreCase = true)) {
+            val decoded = runCatching {
+                String(Base64.decode(authHeader.substring(6).trim(), Base64.DEFAULT), Charsets.UTF_8)
+            }.getOrDefault("")
+            val candidateBytes = decoded.substringBefore(':').trim().toByteArray(Charsets.UTF_8)
+            return MessageDigest.isEqual(candidateBytes, expectedBytes)
+        }
+        return false
+    }
+
+    private fun parseHeartbeats(bodyStr: String, fallbackProject: String): List<HeartbeatPayload> {
+        if (bodyStr.isBlank()) return emptyList()
+        return runCatching {
+            if (bodyStr.startsWith("[")) {
+                val arr = JSONArray(bodyStr)
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optJSONObject(i)?.let { HeartbeatPayload.fromJson(it, fallbackProject) }
+                }
+            } else {
+                val obj = JSONObject(bodyStr)
+                val nested = obj.optJSONObject("hackatime")?.optJSONArray("heartbeats")
+                if (nested != null) {
+                    (0 until nested.length()).mapNotNull { i ->
+                        nested.optJSONObject(i)?.let { HeartbeatPayload.fromJson(it, fallbackProject) }
+                    }
+                } else {
+                    listOf(HeartbeatPayload.fromJson(obj, fallbackProject))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readUntilHeadersEnd(input: BufferedInputStream): ByteArray? {
+        val out = ByteArrayOutputStream(512)
+        var state = 0
+        while (out.size() < 16_384) {
+            val b = input.read()
+            if (b == -1) return null
+            out.write(b)
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> return out.toByteArray()
+                else -> 0
+            }
+        }
+        return null
+    }
+
+    private fun readExact(input: BufferedInputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(buf, offset, count - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        return if (offset == count) buf else buf.copyOf(offset)
+    }
+
+    private fun writeResponse(sock: Socket, code: Int, reason: String, body: String) {
+        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        val headers = buildString {
+            append("HTTP/1.1 $code $reason\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ${bodyBytes.size}\r\n")
+            append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Machine-Name\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        runCatching {
+            val os = sock.getOutputStream()
+            os.write(headers.toByteArray(Charsets.ISO_8859_1))
+            if (bodyBytes.isNotEmpty()) os.write(bodyBytes)
+            os.flush()
+        }
+    }
+}

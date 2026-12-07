@@ -2,6 +2,7 @@ package com.partofcosmos.lookout.protocol
 
 import android.content.Context
 import android.os.Build
+import com.partofcosmos.lookout.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,6 +25,14 @@ data class HeartbeatResult(
     val message: String
 )
 
+data class BulkHeartbeatResult(
+    val acceptedIndices: Set<Int>,
+    val rejectedPermanentIndices: Set<Int>,
+    val authFailed: Boolean,
+    val httpCode: Int,
+    val message: String
+)
+
 class HackatimeClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -34,7 +43,7 @@ class HackatimeClient(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     suspend fun fetchTodayStats(apiKey: String): HackatimeTodayStats = withContext(Dispatchers.IO) {
-        val key = apiKey.trim()
+        val key = extractApiKeyFromPaste(apiKey)
         require(key.isNotEmpty()) { "Hackatime API key is required" }
 
         val req = Request.Builder()
@@ -66,9 +75,9 @@ class HackatimeClient(
         language: String,
         category: String = "coding",
         machine: String = Build.MODEL ?: "Android",
-        pluginVersion: String = "2.4.0"
+        pluginVersion: String = BuildConfig.VERSION_NAME
     ): HeartbeatResult = withContext(Dispatchers.IO) {
-        val key = apiKey.trim()
+        val key = extractApiKeyFromPaste(apiKey)
         if (key.isEmpty()) {
             return@withContext HeartbeatResult(
                 accepted = false,
@@ -110,6 +119,73 @@ class HackatimeClient(
         }
     }
 
+    suspend fun pushHeartbeatsBulk(
+        apiKey: String,
+        heartbeats: List<HeartbeatPayload>
+    ): BulkHeartbeatResult = withContext(Dispatchers.IO) {
+        val key = extractApiKeyFromPaste(apiKey)
+        if (key.isEmpty() || heartbeats.isEmpty()) {
+            return@withContext BulkHeartbeatResult(emptySet(), emptySet(), key.isEmpty(), 0, "Missing API key or empty batch")
+        }
+        val arr = JSONArray()
+        heartbeats.take(100).forEach { arr.put(it.toApiJson()) }
+
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/users/current/heartbeats.bulk")
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json")
+            .post(arr.toString().toRequestBody(jsonMedia))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.code == 401 || resp.code == 403) {
+                return@withContext BulkHeartbeatResult(
+                    acceptedIndices = emptySet(),
+                    rejectedPermanentIndices = emptySet(),
+                    authFailed = true,
+                    httpCode = resp.code,
+                    message = "Invalid Hackatime API key (HTTP ${resp.code})"
+                )
+            }
+            if (resp.code == 429 || resp.code >= 500) {
+                return@withContext BulkHeartbeatResult(
+                    acceptedIndices = emptySet(),
+                    rejectedPermanentIndices = emptySet(),
+                    authFailed = false,
+                    httpCode = resp.code,
+                    message = extractMessage(body, resp.code)
+                )
+            }
+            if (resp.code in 200..299) {
+                val accepted = mutableSetOf<Int>()
+                val rejected = mutableSetOf<Int>()
+                val parsed = runCatching { JSONObject(body).optJSONArray("responses") }.getOrNull()
+                if (parsed != null && parsed.length() == heartbeats.size) {
+                    for (i in 0 until parsed.length()) {
+                        val tuple = parsed.optJSONArray(i)
+                        val itemCode = tuple?.optInt(1, 201) ?: 201
+                        when {
+                            itemCode in 200..299 -> accepted.add(i)
+                            itemCode == 400 || itemCode == 422 -> rejected.add(i)
+                        }
+                    }
+                } else {
+                    for (i in heartbeats.indices) accepted.add(i)
+                }
+                return@withContext BulkHeartbeatResult(accepted, rejected, false, resp.code, "OK")
+            }
+            // Permanent 4xx batch error
+            BulkHeartbeatResult(
+                acceptedIndices = emptySet(),
+                rejectedPermanentIndices = heartbeats.indices.toSet(),
+                authFailed = false,
+                httpCode = resp.code,
+                message = extractMessage(body, resp.code)
+            )
+        }
+    }
+
     private fun extractMessage(body: String, httpCode: Int): String {
         val parsed = runCatching {
             val json = JSONObject(body)
@@ -122,17 +198,46 @@ class HackatimeClient(
         const val DEFAULT_BASE_URL = "https://hackatime.hackclub.com/api/hackatime/v1"
         private const val PREFS_NAME = "lookout_hackatime"
         private const val KEY_API_KEY = "api_key"
+        private const val SECURE_KEY_API_KEY = "hackatime_api_key_v1"
         private const val KEY_PROJECT = "project"
         private const val KEY_ENABLED = "enabled"
+        private const val KEY_PROXY_ENABLED = "loopback_proxy_enabled"
+
+        private val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        private val CFG_KEY_REGEX = Regex("(?m)^\\s*api_key\\s*=\\s*['\"]?([^'\"\\s\\r\\n]+)['\"]?")
+
+        /**
+         * Smart paste parser: cleanly extracts the Hackatime API key whether the user pasted
+         * a raw UUID, `api_key = <key>`, a full `~/.wakatime.cfg` block, or a curl command.
+         */
+        fun extractApiKeyFromPaste(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            CFG_KEY_REGEX.find(trimmed)?.let { return it.groupValues[1].trim() }
+            UUID_REGEX.find(trimmed)?.let { return it.value }
+            return trimmed.trim('"', '\'', ' ')
+        }
 
         private fun prefs(context: Context) =
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-        fun getApiKey(context: Context): String =
-            prefs(context).getString(KEY_API_KEY, "")?.trim().orEmpty()
+        fun getApiKey(context: Context): String {
+            return SecureTokenStore.migrateFromPlaintext(
+                context = context,
+                legacyPrefsName = PREFS_NAME,
+                legacyKey = KEY_API_KEY,
+                secureKey = SECURE_KEY_API_KEY
+            )?.trim().orEmpty()
+        }
 
         fun setApiKey(context: Context, key: String) {
-            prefs(context).edit().putString(KEY_API_KEY, key.trim()).apply()
+            val clean = extractApiKeyFromPaste(key)
+            if (clean.isEmpty()) {
+                SecureTokenStore.remove(context, SECURE_KEY_API_KEY)
+            } else {
+                SecureTokenStore.putString(context, SECURE_KEY_API_KEY, clean)
+            }
+            prefs(context).edit().remove(KEY_API_KEY).apply()
         }
 
         fun getProject(context: Context): String =
@@ -149,9 +254,21 @@ class HackatimeClient(
             prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
         }
 
+        fun isLoopbackProxyEnabled(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_PROXY_ENABLED, true)
+
+        fun setLoopbackProxyEnabled(context: Context, enabled: Boolean) {
+            prefs(context).edit().putBoolean(KEY_PROXY_ENABLED, enabled).apply()
+        }
+
         fun buildTermuxSetupCommand(apiKey: String): String {
-            val safeKey = apiKey.trim().replace("'", "'\\''")
+            val safeKey = extractApiKeyFromPaste(apiKey).replace("'", "'\\''")
             return "printf '[settings]\\napi_url = %s\\napi_key = %s\\nheartbeat_rate_limit_seconds = 30\\n' '$DEFAULT_BASE_URL' '$safeKey' > ~/.wakatime.cfg && chmod 600 ~/.wakatime.cfg"
+        }
+
+        fun buildTermuxProxySetupCommand(proxyToken: String, port: Int = 47123): String {
+            val safeToken = proxyToken.trim().replace("'", "'\\''")
+            return "printf '[settings]\\napi_url = http://127.0.0.1:%d/api/v1\\napi_key = %s\\nheartbeat_rate_limit_seconds = 30\\n' '$port' '$safeToken' > ~/.wakatime.cfg && chmod 600 ~/.wakatime.cfg"
         }
     }
 }

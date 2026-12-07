@@ -444,6 +444,8 @@ private fun LookoutAppRoot(
             isBusy = true
             when (val res = pairingManager.instantStartSession(primaryProgram, api)) {
                 is InstantStartResult.Started -> {
+                    inspectedFrameIdx = null
+                    LookoutCaptureService.clearSession(context)
                     LookoutCaptureService.updateFromExternalSession(res.sessionToken, res.sessionInfo)
                     savedSessions = historyStore.upsert(res.sessionToken, primaryProgram.displayName, res.sessionInfo)
                     launchCapture(res.sessionToken, launchPkg)
@@ -467,14 +469,17 @@ private fun LookoutAppRoot(
     fun discardCurrentSession() {
         val tok = state.token
         if (isLiveOrPaused) {
-            LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+            LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_DISCARD)
+        } else {
+            if (tok.isNotBlank()) {
+                com.partofcosmos.lookout.capture.SessionStorage.deleteSessionDir(context, tok)
+            }
+            LookoutCaptureService.clearSession(context)
         }
         if (tok.isNotBlank()) {
             savedSessions = historyStore.remove(tok)
         }
-        state.localMp4Path?.let { runCatching { File(it).parentFile?.deleteRecursively() } }
         inspectedFrameIdx = null
-        LookoutCaptureService.clearSession()
         showToast("Session discarded")
     }
 
@@ -637,10 +642,19 @@ private fun LookoutAppRoot(
     }
 
     nativePublishTarget?.let { (panelToken, fallbackUrl) ->
+        var publishedInSheet by remember(panelToken) { mutableStateOf(false) }
+        val activeSessionTok = state.token
         NativePublishDialog(
             panelToken = panelToken,
             fallbackWebUrl = fallbackUrl,
+            configuredProject = HackatimeClient.getProject(context),
             onPublished = { res ->
+                publishedInSheet = true
+                if (activeSessionTok.isNotBlank()) {
+                    savedSessions = historyStore.markPublished(activeSessionTok, res.url)
+                    LookoutCaptureService.clearPublishedSessionFrames(context, activeSessionTok, res.url)
+                }
+                inspectedFrameIdx = null
                 showToast(if (res.published) "Published to Lapse!" else "Queued for publishing on Lapse")
             },
             onOpenWebFallback = { url ->
@@ -648,7 +662,13 @@ private fun LookoutAppRoot(
                 webSheet = "Publish to Lapse" to url
             },
             onCopyUrl = { url -> copyText("Lapse URL", url) },
-            onDismiss = { nativePublishTarget = null }
+            onDismiss = {
+                nativePublishTarget = null
+                if (publishedInSheet && !isLiveOrPaused) {
+                    inspectedFrameIdx = null
+                    LookoutCaptureService.clearSession(context)
+                }
+            }
         )
     }
 
@@ -2013,6 +2033,65 @@ private fun SettingsScreen(
                     Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                 }
                 Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Open Source & Support
+        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                Text(
+                    text = "Open Source & Support",
+                    color = CalmTheme.InkSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+                val ctx = LocalContext.current
+                val openExternalUrl: (String) -> Unit = { url ->
+                    val uri = Uri.parse(url)
+                    val res = com.partofcosmos.lookout.ui.AuthBrowserLauncher.launch(ctx, uri)
+                    if (res is com.partofcosmos.lookout.ui.AuthBrowserLauncher.LaunchResult.FallbackToWebView) {
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { openExternalUrl("https://github.com/partofcosmos-site/lookout-android") }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("GitHub Repository", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Star, report issues, or contribute to Lookout Android", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                    }
+                    Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                HorizontalDivider(color = CalmTheme.Divider, modifier = Modifier.padding(horizontal = 16.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { openExternalUrl("https://github.com/sponsors/partofcosmos-site") }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sponsor Development", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Support 100% FOSS Android builds on GitHub Sponsors", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                    }
+                    Text("Support", color = CalmTheme.Mint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                HorizontalDivider(color = CalmTheme.Divider, modifier = Modifier.padding(horizontal = 16.dp))
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text("Built With & Shoutouts", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Hack Club Lookout · Lapse · Hackatime · Shizuku · Termux · Acode",
+                        color = CalmTheme.InkSecondary,
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
 
