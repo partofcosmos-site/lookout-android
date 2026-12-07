@@ -7,7 +7,7 @@ Native, 100% FOSS Android client for **[Hack Club Lookout](https://github.com/ha
 [![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/partofcosmos-site)
 
 ## About Lookout-Android
- It is a android unofficial client for lookout, hackclub timelapse monitoring software that is 100% vibecoded. Feel free to contact for further improvement feedbacks.
+ It is an android unofficial client for lookout, hackclub timelapse monitoring software that is 100% vibecoded. Feel free to contact for further improvement feedbacks.
  
 ## Why Lookout Android Exists
 
