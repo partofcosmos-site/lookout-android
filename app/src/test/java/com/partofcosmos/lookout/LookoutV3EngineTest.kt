@@ -51,6 +51,14 @@ class LookoutV3EngineTest {
         offset.observe(serverMs = localNow + 120_000L, sentAtMs = localNow - 20L, recvAtMs = localNow + 20L)
         assertTrue(offset.isSignificant())
         assertEquals(localNow + 120_000L, offset.serverNowMs())
+
+        // Transient high-RTT mobile handoff spikes (>6000ms RTT) are ignored unless they persist 3x
+        offset.observe(serverMs = localNow + 240_000L, sentAtMs = localNow - 4_000L, recvAtMs = localNow + 4_000L)
+        assertEquals(localNow + 120_000L, offset.serverNowMs())
+        offset.observe(serverMs = localNow + 240_000L, sentAtMs = localNow - 4_000L, recvAtMs = localNow + 4_000L)
+        assertEquals(localNow + 120_000L, offset.serverNowMs())
+        offset.observe(serverMs = localNow + 240_000L, sentAtMs = localNow - 4_000L, recvAtMs = localNow + 4_000L)
+        assertEquals(localNow + 240_000L, offset.serverNowMs())
     }
 
     @Test

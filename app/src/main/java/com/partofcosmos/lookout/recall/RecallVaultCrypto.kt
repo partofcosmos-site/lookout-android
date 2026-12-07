@@ -12,6 +12,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.KeyStore
@@ -130,6 +131,24 @@ class RecallVaultCrypto(
 
         val wireBytes = encryptedFile.readBytes()
         return decryptBytes(wireBytes, segmentId)
+    }
+
+    /**
+     * Decrypts an encrypted `"RCL1"` vault segment into an off-heap [ByteBuffer.allocateDirect]
+     * buffer so plaintext frames do not reside on the managed JVM heap during GC compaction,
+     * and zeroes the transient heap array immediately.
+     */
+    @Throws(IOException::class, GeneralSecurityException::class)
+    fun decryptToDirectBuffer(encryptedFile: File, segmentId: String): ByteBuffer {
+        val heapBytes = decryptToRam(encryptedFile, segmentId)
+        try {
+            val direct = ByteBuffer.allocateDirect(heapBytes.size)
+            direct.put(heapBytes)
+            direct.flip()
+            return direct
+        } finally {
+            heapBytes.fill(0)
+        }
     }
 
     /**
@@ -310,6 +329,57 @@ class RamMediaDataSource(
             if (!closed) {
                 closed = true
                 decryptedBytes.fill(0)
+            }
+        }
+    }
+}
+
+/**
+ * Off-heap [MediaDataSource] backed by a direct [ByteBuffer] (`ByteBuffer.allocateDirect`)
+ * so decrypted Recall segment bytes are not copied by Android GC heap compaction.
+ * Overwrites the entire direct buffer with zeroes when [close] is invoked.
+ */
+class DirectBufferMediaDataSource(
+    private val directBuffer: ByteBuffer
+) : MediaDataSource() {
+
+    private val lock = Any()
+
+    @Volatile
+    private var closed: Boolean = false
+
+    fun isClosed(): Boolean = closed
+
+    override fun getSize(): Long = synchronized(lock) {
+        if (closed) -1L else directBuffer.limit().toLong()
+    }
+
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int = synchronized(lock) {
+        if (closed) return -1
+        val cap = directBuffer.limit()
+        if (position < 0L || position >= cap) return -1
+        if (size <= 0) return 0
+
+        val available = cap.toLong() - position
+        val toRead = minOf(size.toLong(), available).toInt()
+        val slice = directBuffer.duplicate()
+        slice.position(position.toInt())
+        slice.limit(position.toInt() + toRead)
+        slice.get(buffer, offset, toRead)
+        return toRead
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            if (!closed) {
+                closed = true
+                val wipe = directBuffer.duplicate()
+                wipe.clear()
+                val zeros = ByteArray(minOf(4096, wipe.remaining()))
+                while (wipe.hasRemaining()) {
+                    val chunk = minOf(zeros.size, wipe.remaining())
+                    wipe.put(zeros, 0, chunk)
+                }
             }
         }
     }

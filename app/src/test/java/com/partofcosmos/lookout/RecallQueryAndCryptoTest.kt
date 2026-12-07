@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout
 
+import com.partofcosmos.lookout.recall.DirectBufferMediaDataSource
 import com.partofcosmos.lookout.recall.RecallRetentionConfig
 import com.partofcosmos.lookout.recall.RecallSegmentMeta
 import com.partofcosmos.lookout.recall.RecallVaultCrypto
@@ -153,6 +154,19 @@ class RecallQueryAndCryptoTest {
 
             val decrypted = crypto.decryptToRam(encrypted, segmentId = "seg-001")
             assertArrayEquals(plaintext, decrypted)
+
+            val directBuf = crypto.decryptToDirectBuffer(encrypted, segmentId = "seg-001")
+            assertTrue(directBuf.isDirect)
+            val ds = DirectBufferMediaDataSource(directBuf)
+            val readOut = ByteArray(plaintext.size)
+            assertEquals(plaintext.size, ds.readAt(0L, readOut, 0, plaintext.size))
+            assertArrayEquals(plaintext, readOut)
+            ds.close()
+            assertTrue(ds.isClosed())
+            assertEquals(-1, ds.readAt(0L, readOut, 0, plaintext.size))
+            val zeroCheck = ByteArray(plaintext.size)
+            directBuf.duplicate().apply { clear(); get(zeroCheck) }
+            assertArrayEquals(ByteArray(plaintext.size), zeroCheck)
         } finally {
             tempDir.deleteRecursively()
         }
