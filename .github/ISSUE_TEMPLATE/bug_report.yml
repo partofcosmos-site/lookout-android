@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a crash, recording issue, or UI glitch on Android
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device & Android Version
+      placeholder: "e.g., Galaxy M56 5G / Android 17 (One UI 9)"
+    validations:
+      required: true
+  - type: dropdown
+    id: capture_mode
+    attributes:
+      label: Capture Mode
+      options:
+        - Standard Mode (MediaProjection)
+        - Shizuku Mode
+        - Camera (Rear / Front)
+        - Local MP4
+        - Hackatime / Lapse Publish
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      placeholder: Describe the issue and steps to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots (optional)
+      placeholder: Paste relevant logcat output or attach screenshots.

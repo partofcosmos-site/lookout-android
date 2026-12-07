@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a feature or improvement for Lookout Android
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature idea
+      placeholder: What would you like Lookout Android to do?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Why is it useful?
+      placeholder: Share your workflow (e.g. Termux, Acode, Lapse, Shizuku).
