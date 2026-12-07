@@ -85,11 +85,16 @@ object LocalTimelapseEncoder {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoW, videoH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
             // Single IDR keyframe at frame 0 + P-frames for the remaining frames in the 1-min clip
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 60)
+            setInteger(MediaFormat.KEY_PRIORITY, 1) // non-realtime best-effort DVFS (low thermal on Exynos)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            if (Build.VERSION.SDK_INT >= 35) {
+                setInteger(MediaFormat.KEY_IMPORTANCE, 1)
             }
         }
 
@@ -153,6 +158,7 @@ object LocalTimelapseEncoder {
                 }
             }
 
+            var submittedFrames = 0
             for (frame in frames) {
                 val bmp = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size) ?: continue
                 try {
@@ -171,6 +177,7 @@ object LocalTimelapseEncoder {
                     } finally {
                         surface.unlockCanvasAndPost(canvas)
                     }
+                    submittedFrames++
                     drainEncoder(endOfStream = false)
                     Thread.sleep(20L)
                 } finally {
@@ -178,15 +185,16 @@ object LocalTimelapseEncoder {
                 }
             }
 
-            drainEncoder(endOfStream = true)
-            runCatching { inputSurface?.release() }; inputSurface = null
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }; codec = null
+            if (submittedFrames > 0) drainEncoder(endOfStream = true)
+            // Strict teardown order (StopCodecAfterSurfaceRemovalCrashMediaServerQuirk): muxer -> codec -> inputSurface
             if (muxerStarted) {
                 runCatching { muxer?.stop() }
                 muxerStarted = false
             }
             runCatching { muxer?.release() }; muxer = null
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }; codec = null
+            runCatching { inputSurface?.release() }; inputSurface = null
 
             if (!tempFile.exists() || tempFile.length() == 0L || writtenSamples == 0L) return@withContext null
             val bytes = tempFile.readBytes()
@@ -200,11 +208,11 @@ object LocalTimelapseEncoder {
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { inputSurface?.release() }
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
             if (muxerStarted) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { inputSurface?.release() }
             runCatching { tempFile.delete() }
         }
     }
@@ -236,10 +244,15 @@ object LocalTimelapseEncoder {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoW, videoH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 1)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            if (Build.VERSION.SDK_INT >= 35) {
+                setInteger(MediaFormat.KEY_IMPORTANCE, 1)
             }
         }
 
@@ -341,13 +354,13 @@ object LocalTimelapseEncoder {
                 height = videoH
             )
         } finally {
-            runCatching { inputSurface?.release() }
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
             if (muxerStarted) {
                 runCatching { muxer?.stop() }
             }
             runCatching { muxer?.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { inputSurface?.release() }
         }
     }
 

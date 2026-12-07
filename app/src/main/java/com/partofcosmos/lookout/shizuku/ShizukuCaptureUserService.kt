@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout.shizuku
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
@@ -25,8 +26,11 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
         initHiddenApiBypass()
     }
 
+    private var hostContext: Context? = null
+
     @Keep
-    constructor(@Suppress("UNUSED_PARAMETER") context: Context) {
+    constructor(context: Context) {
+        hostContext = context
         initHiddenApiBypass()
     }
 
@@ -63,14 +67,16 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
                     Int::class.javaPrimitiveType,
                     Surface::class.java
                 )
-                val vd = method.invoke(
-                    null,
-                    "LookoutShizukuMirror",
-                    width,
-                    height,
-                    displayId,
-                    surface
-                ) as? VirtualDisplay
+                val vd = runCatching {
+                    method.invoke(
+                        null,
+                        "LookoutShizukuMirror",
+                        width,
+                        height,
+                        displayId,
+                        surface
+                    ) as? VirtualDisplay
+                }.getOrNull() ?: createShellBoundVirtualDisplay(width, height, surface)
                 virtualDisplay = vd
                 vd != null
             } catch (t: Throwable) {
@@ -105,6 +111,33 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
             releaseLocked()
         }
         exitProcess(0)
+    }
+
+    /**
+     * Android 17 (API 37) fallback: DisplayManagerService validates callingUid == packageName,
+     * so wrap the Shizuku UID 2000 context with packageName="com.android.shell" and strictly omit
+     * VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (which triggers Samsung One UI 8/9 back-gesture lockouts).
+     */
+    private fun createShellBoundVirtualDisplay(width: Int, height: Int, surface: Surface): VirtualDisplay? {
+        val base = hostContext ?: return null
+        return runCatching {
+            val shellCtx = object : ContextWrapper(base) {
+                override fun getPackageName(): String = "com.android.shell"
+                override fun getOpPackageName(): String = "com.android.shell"
+            }
+            val dm = shellCtx.getSystemService(DisplayManager::class.java) ?: return null
+            val safeFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+            dm.createVirtualDisplay(
+                "LookoutShizukuMirror",
+                width,
+                height,
+                320,
+                surface,
+                safeFlags
+            )
+        }.onFailure {
+            Log.w(TAG, "Android 17 shell-context createVirtualDisplay fallback failed: ${it.message}")
+        }.getOrNull()
     }
 
     private fun releaseLocked() {
