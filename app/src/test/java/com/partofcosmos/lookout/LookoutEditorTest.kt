@@ -34,10 +34,10 @@ class LookoutEditorTest {
     @Test
     fun computeKeptSegments_handlesTrimAndOverlappingCuts() {
         val kept = LocalVideoEditorEngine.computeKeptSegments(
-            durationMs = 20_000L,
+            totalDurationMs = 20_000L,
             trimStartMs = 2_000L,
             trimEndMs = 18_000L,
-            cuts = listOf(
+            cutRanges = listOf(
                 TimeRangeMs(5_000L, 7_000L),
                 TimeRangeMs(6_500L, 9_000L),
                 TimeRangeMs(14_000L, 15_000L)
@@ -56,10 +56,10 @@ class LookoutEditorTest {
     @Test
     fun computeKeptSegments_emptyWhenFullyCut() {
         val kept = LocalVideoEditorEngine.computeKeptSegments(
-            durationMs = 10_000L,
+            totalDurationMs = 10_000L,
             trimStartMs = 1_000L,
             trimEndMs = 9_000L,
-            cuts = listOf(TimeRangeMs(0L, 10_000L))
+            cutRanges = listOf(TimeRangeMs(0L, 10_000L))
         )
         assertTrue(kept.isEmpty())
     }
