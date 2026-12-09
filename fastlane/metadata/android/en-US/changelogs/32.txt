@@ -1,0 +1,4 @@
+- Wired Shizuku UID 2000 zero-interruption screen capture (with Android 17 fallback & FOREGROUND_SERVICE_DATA_SYNC)
+- Migrated paired device tokens and PKCE verifier to Android Keystore SecureTokenStore
+- Fixed MediaProjection onStop() token release and surfaced service capture errors in RecordScreen
+- Hardened Lapse WebView intent:// handling, MP4 encoder 0-frame/muxer guards, and GitHub auto-updater host allowlist
