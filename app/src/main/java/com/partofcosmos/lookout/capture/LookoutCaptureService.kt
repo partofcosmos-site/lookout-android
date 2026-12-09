@@ -78,6 +78,15 @@ import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+enum class CaptureHealth {
+    CAPTURING,
+    STATIC_HOLD,
+    APP_HIDDEN,
+    UPLOADING,
+    STALE_CAPTURE,
+    SOURCE_LOSS
+}
+
 data class RecorderUiState(
     val token: String = "",
     val mode: CaptureMode = CaptureMode.SCREEN,
@@ -108,7 +117,10 @@ data class RecorderUiState(
     val localIntervalSec: Int = 5,
     val isCompilingPollActive: Boolean = false,
     val skippedBlankFrames: Int = 0,
-    val editHoldUntil: String? = null
+    val editHoldUntil: String? = null,
+    val captureHealth: CaptureHealth = CaptureHealth.CAPTURING,
+    val isSingleAppMode: Boolean = false,
+    val staleCaptureBanner: String? = null
 )
 
 class LookoutCaptureService : Service() {
@@ -125,6 +137,10 @@ class LookoutCaptureService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     @Volatile private var usingShizukuMirror: Boolean = false
     @Volatile private var isCapturedContentVisible: Boolean = true
+    @Volatile private var isSingleAppMode: Boolean = false
+    @Volatile private var lastValidScreenFrame: CapturedFrame? = null
+    @Volatile private var lastConfirmedAtMs: Long = 0L
+    @Volatile private var lastSlotAtMs: Long = 0L
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -138,7 +154,7 @@ class LookoutCaptureService : Service() {
     private var activeMode: CaptureMode = CaptureMode.SCREEN
     private var localCadenceMs: Long = 5_000L
     private val clipBuffer = mutableListOf<CapturedFrame>()
-    private var clipFrameIntervalMs: Long = 10_000L
+    private var clipFrameIntervalMs: Long = computeClipCadenceMs(60_000L)
     private var consecutiveClipFailures: Int = 0
     private var clipsLatchedOff: Boolean = false
 
@@ -372,6 +388,11 @@ class LookoutCaptureService : Service() {
             clipBuffer.clear()
             consecutiveClipFailures = 0
             clipsLatchedOff = false
+            isSingleAppMode = false
+            lastValidScreenFrame = null
+            lastConfirmedAtMs = System.currentTimeMillis()
+            lastSlotAtMs = 0L
+            clipFrameIntervalMs = computeClipCadenceMs(60_000L)
             _state.update {
                 RecorderUiState(
                     token = token,
@@ -410,6 +431,7 @@ class LookoutCaptureService : Service() {
      * between portrait and landscape mid-session, with thread-safe captureLock isolation.
      */
     private fun syncVirtualDisplayOrientationIfNeeded(): Boolean {
+        if (!shouldSyncFullScreenOrientation(isSingleAppMode)) return false
         val vd = virtualDisplay ?: return false
         val (newW, newH) = computeFullScreenCaptureSize()
         val newDpi = resources.displayMetrics.densityDpi
@@ -486,6 +508,7 @@ class LookoutCaptureService : Service() {
         val cb = object : MediaProjection.Callback() {
             override fun onCapturedContentResize(width: Int, height: Int) {
                 if (width <= 0 || height <= 0) return
+                isSingleAppMode = true
                 val (newW, newH) = scaleByLongEdge(width, height)
                 synchronized(captureLock) {
                     val vd = virtualDisplay ?: return
@@ -493,6 +516,7 @@ class LookoutCaptureService : Service() {
                     val oldReader = imageReader
                     val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 3)
                     runCatching {
+                        vd.surface = null
                         vd.resize(newW, newH, currentCaptureDpi.coerceAtLeast(160))
                         vd.surface = newReader.surface
                         imageReader = newReader
@@ -504,17 +528,34 @@ class LookoutCaptureService : Service() {
                     }
                 }
                 _state.update {
-                    it.copy(orientationLabel = if (newW > newH) "LANDSCAPE" else "PORTRAIT")
+                    it.copy(
+                        orientationLabel = if (newW > newH) "LANDSCAPE" else "PORTRAIT",
+                        isSingleAppMode = true
+                    )
                 }
             }
 
             override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
                 isCapturedContentVisible = isVisible
+                _state.update { cur ->
+                    cur.copy(
+                        captureHealth = if (!isVisible) CaptureHealth.APP_HIDDEN else CaptureHealth.CAPTURING,
+                        staleCaptureBanner = if (!isVisible) "App hidden · waiting for app to return" else null
+                    )
+                }
+                if (!isVisible && _state.value.status == SessionLifecycleStatus.ACTIVE) {
+                    updateNotification(
+                        "App hidden · waiting · ${SessionTimerRatchet.formatDuration(_state.value.displaySeconds)}",
+                        isPaused = false
+                    )
+                }
             }
 
             override fun onStop() {
                 scope.launch {
                     // Release expired MediaProjection token and VirtualDisplay immediately
+                    lastValidScreenFrame = null
+                    isSingleAppMode = false
                     synchronized(captureLock) {
                         runCatching { virtualDisplay?.release() }
                         virtualDisplay = null
@@ -527,8 +568,20 @@ class LookoutCaptureService : Service() {
                     mediaProjectionCallback = null
                     mediaProjection = null
                     if (_state.value.status == SessionLifecycleStatus.ACTIVE) {
-                        pauseActiveSession()
-                        _state.update { it.copy(lastError = "Screen projection stopped by system. Tap Record to re-grant.") }
+                        ratchet.onSourceLoss()
+                        _state.update {
+                            it.copy(
+                                captureHealth = CaptureHealth.SOURCE_LOSS,
+                                staleCaptureBanner = "Screen projection stopped by system"
+                            )
+                        }
+                        pauseActiveSession(fromSourceLoss = true)
+                        _state.update {
+                            it.copy(
+                                captureHealth = CaptureHealth.SOURCE_LOSS,
+                                lastError = "Screen projection stopped by system. Tap Record to re-grant."
+                            )
+                        }
                     }
                 }
             }
@@ -680,11 +733,45 @@ class LookoutCaptureService : Service() {
         tickerJob = scope.launch {
             while (isActive) {
                 val secs = ratchet.getDisplaySeconds()
-                val nextIso = _state.value.nextExpectedAtIso
-                val remaining = if (nextIso != null && _state.value.status == SessionLifecycleStatus.ACTIVE) {
+                val cur = _state.value
+                val nextIso = cur.nextExpectedAtIso
+                val remaining = if (nextIso != null && cur.status == SessionLifecycleStatus.ACTIVE) {
                     (LookoutApiClient.computeDelayMs(nextIso) / 1000L).toInt().coerceIn(0, 60)
                 } else 0
-                _state.update { it.copy(displaySeconds = secs, nextCaptureRemainingSec = remaining) }
+                val nowMs = System.currentTimeMillis()
+                val staleAgeSec = if (!cur.isLocalMode && cur.status == SessionLifecycleStatus.ACTIVE && lastConfirmedAtMs > 0L) {
+                    (nowMs - lastConfirmedAtMs) / 1_000L
+                } else 0L
+                val isStale = staleAgeSec >= STALE_CAPTURE_SECS
+                val newHealth = when {
+                    cur.status != SessionLifecycleStatus.ACTIVE -> cur.captureHealth
+                    !isCapturedContentVisible && activeMode == CaptureMode.SCREEN && !usingShizukuMirror -> CaptureHealth.APP_HIDDEN
+                    isStale -> CaptureHealth.STALE_CAPTURE
+                    else -> cur.captureHealth
+                }
+                val newBanner = when (newHealth) {
+                    CaptureHealth.APP_HIDDEN -> "App hidden · waiting for app to return"
+                    CaptureHealth.STALE_CAPTURE -> "No confirmed capture for ${staleAgeSec / 60}m · check app visibility or network"
+                    else -> null
+                }
+                _state.update {
+                    it.copy(
+                        displaySeconds = secs,
+                        nextCaptureRemainingSec = remaining,
+                        captureHealth = newHealth,
+                        staleCaptureBanner = newBanner
+                    )
+                }
+                if (isStale && staleAgeSec % 15L == 0L) {
+                    updateNotification(
+                        if (newHealth == CaptureHealth.APP_HIDDEN) {
+                            "App hidden · waiting · ${SessionTimerRatchet.formatDuration(secs)}"
+                        } else {
+                            "Capture stalled (${staleAgeSec / 60}m) · check connection"
+                        },
+                        isPaused = false
+                    )
+                }
                 if (TopDotOverlayController.isEnabled(this@LookoutCaptureService)) ensureTopDot().showOrUpdate(_state.value)
                 delay(1_000L)
             }
@@ -726,6 +813,7 @@ class LookoutCaptureService : Service() {
         val isLocal = LookoutApiClient.isLocalToken(token)
         var conflictRetries = 0
         var seedUploaded = false // Official hackclub/lookout clears streakAnchorAt on POST /resume -> always re-seed
+        lastConfirmedAtMs = System.currentTimeMillis()
         loopJob = scope.launch {
             if (initialWarmupMs > 0L) delay(initialWarmupMs)
             while (isActive) {
