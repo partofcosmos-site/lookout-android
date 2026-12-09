@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout
 
+import com.partofcosmos.lookout.capture.CaptureHealth
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.protocol.CapturedFrame
@@ -71,7 +72,7 @@ class LookoutProtocolTest {
     }
 
     @Test
-    fun sessionTimerRatchet_capsInterpolationAt60SecondsAndNeverDecreases() {
+    fun sessionTimerRatchet_capsInterpolationAt75SecondsWithSlackAndNeverDecreases() {
         var now = 1_000_000L
         val ratchet = SessionTimerRatchet(intervalSeconds = 60, clockMs = { now })
         ratchet.startTicking()
@@ -81,14 +82,90 @@ class LookoutProtocolTest {
         now += 45_000L
         assertEquals(165, ratchet.getDisplaySeconds())
 
+        // Official hackclub/lookout 15s latency slack: caps at 120 + 75 = 195 (no xx:00 freeze)
         now += 180_000L
-        assertEquals(180, ratchet.getDisplaySeconds())
+        assertEquals(195, ratchet.getDisplaySeconds())
 
+        // Stale/lower server value never reduces base or display
         ratchet.onServerTrackedSeconds(60)
         assertEquals(120, ratchet.baseSeconds)
+        assertEquals(195, ratchet.getDisplaySeconds())
 
         ratchet.onSessionInactive(finalServerTracked = 180)
-        assertEquals(180, ratchet.getDisplaySeconds())
+        assertEquals(195, ratchet.getDisplaySeconds())
+    }
+
+    @Test
+    fun recordingClock_carriesOvershootAndHandlesHoldAndSourceLoss() {
+        var now = 1_000_000L
+        val ratchet = SessionTimerRatchet(intervalSeconds = 60, clockMs = { now })
+        ratchet.startTicking()
+        // Advance 64s (4s past 01:00 while clip upload is in flight)
+        now += 64_000L
+        assertEquals(64, ratchet.getDisplaySeconds())
+
+        // Server confirms 60s at t=64s -> carries 4s overshoot instead of jumping 01:04 -> 01:00
+        ratchet.onServerTrackedSeconds(60)
+        assertEquals(60, ratchet.baseSeconds)
+        assertEquals(64, ratchet.getDisplaySeconds())
+
+        // Hold freezes displayed time during 12s flush budget
+        ratchet.beginHold()
+        now += 10_000L
+        assertEquals(64, ratchet.getDisplaySeconds())
+        ratchet.releaseHold()
+        assertEquals(74, ratchet.getDisplaySeconds())
+
+        // SourceLoss drops unconfirmed interpolated remainder back to server base
+        ratchet.onSourceLoss()
+        assertEquals(60, ratchet.getDisplaySeconds())
+    }
+
+    @Test
+    fun singleAppMode_andLkgFrameHold_andClipsCadence_prevent60sStoppage() {
+        // 1. Single-app mode disables full-screen VirtualDisplay orientation fight
+        assertTrue(LookoutCaptureService.shouldSyncFullScreenOrientation(isSingleAppMode = false))
+        assertFalse(LookoutCaptureService.shouldSyncFullScreenOrientation(isSingleAppMode = true))
+
+        // 2. LKG frame hold reuses cached frame on static visible screen, but blocks when hidden
+        val cached = CapturedFrame(byteArrayOf(7, 8, 9), 720, 1280, "2026-12-10T00:00:00Z")
+        val (lkgFrame, lkgHealth) = LookoutCaptureService.resolveScreenFrameWithLkg(
+            freshFrame = null,
+            lastKnownGood = cached,
+            isContentVisible = true,
+            nowIso = "2026-12-10T00:00:10Z"
+        )
+        assertNotNull(lkgFrame)
+        assertEquals("2026-12-10T00:00:10Z", lkgFrame!!.capturedAtIso)
+        assertEquals(CaptureHealth.STATIC_HOLD, lkgHealth)
+
+        val (hiddenFrame, hiddenHealth) = LookoutCaptureService.resolveScreenFrameWithLkg(
+            freshFrame = null,
+            lastKnownGood = cached,
+            isContentVisible = false,
+            nowIso = "2026-12-10T00:00:20Z"
+        )
+        assertNull(hiddenFrame)
+        assertEquals(CaptureHealth.APP_HIDDEN, hiddenHealth)
+
+        // 3. 6fpm clip cadence finishes well under 60s with 5s encode+upload headroom
+        val cadenceMs = LookoutCaptureService.computeClipCadenceMs(60_000L)
+        assertTrue("Expected cadence in 8500..9200ms, got $cadenceMs", cadenceMs in 8_500L..9_200L)
+        assertTrue(cadenceMs * 6L + 4_000L < 60_000L)
+
+        // 4. Stale nextExpectedAt guard ignores targets <= lastSlot + interval/2
+        val lastSlot = java.time.Instant.parse("2026-12-10T00:01:00Z").toEpochMilli()
+        val staleDelay = LookoutCaptureService.computeNextCaptureDelayMs(
+            nextExpectedAtIso = "2026-12-10T00:01:10Z",
+            lastSlotAtMs = lastSlot,
+            intervalMs = 60_000L,
+            nowMs = lastSlot + 2_000L
+        )
+        assertEquals(60_000L, staleDelay)
+
+        // 5. Bounded 4-min backlog age rejects frames older than 4 minutes
+        assertTrue(LookoutCaptureService.isWithinBacklogAge("2026-12-10T00:02:00Z", nowMs = java.time.Instant.parse("2026-12-10T00:05:30Z").toEpochMilli()))
+        assertFalse(LookoutCaptureService.isWithinBacklogAge("2026-12-10T00:00:00Z", nowMs = java.time.Instant.parse("2026-12-10T00:05:30Z").toEpochMilli()))
     }
 
     @Test

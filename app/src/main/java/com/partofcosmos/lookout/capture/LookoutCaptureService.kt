@@ -858,10 +858,14 @@ class LookoutCaptureService : Service() {
                             )
                             delay(localCadenceMs)
                         } else if (!seedUploaded) {
+                            _state.update { it.copy(captureHealth = CaptureHealth.UPLOADING) }
                             val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
                             seedUploaded = true
                             conflictRetries = 0
-                            val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            val confirmedNowMs = System.currentTimeMillis()
+                            lastConfirmedAtMs = confirmedNowMs
+                            lastSlotAtMs = confirmedNowMs
+                            val latencyMs = (confirmedNowMs - t0).coerceAtLeast(1L)
                             ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                             val displaySecs = ratchet.getDisplaySeconds()
                             _state.update { cur ->
@@ -879,6 +883,8 @@ class LookoutCaptureService : Service() {
                                     latestFrameHeight = frame.height,
                                     latestFramePath = savedPath,
                                     recentFrames = updatedStrip,
+                                    captureHealth = CaptureHealth.CAPTURING,
+                                    staleCaptureBanner = null,
                                     lastError = null
                                 )
                             }
@@ -889,7 +895,21 @@ class LookoutCaptureService : Service() {
                                 isPaused = false
                             )
                             val useClips = _state.value.clipsMode && !clipsLatchedOff
-                            delay(if (useClips) clipFrameIntervalMs else api.computeDelayMs(confirm.nextExpectedAt))
+                            val waitTotal = computeNextCaptureDelayMs(
+                                nextExpectedAtIso = confirm.nextExpectedAt,
+                                lastSlotAtMs = lastSlotAtMs,
+                                intervalMs = 60_000L,
+                                nowMs = api.clockOffset.serverNowMs()
+                            )
+                            if (useClips) {
+                                clipFrameIntervalMs = computeClipCadenceMs(waitTotal)
+                                val windowDuration = (CLIPS_BATCH_SIZE - 1) * clipFrameIntervalMs
+                                val initialGap = (waitTotal - windowDuration - ENCODE_UPLOAD_HEADROOM_MS)
+                                    .coerceIn(1_000L, clipFrameIntervalMs)
+                                delay(initialGap)
+                            } else {
+                                delay(waitTotal)
+                            }
                         } else if (_state.value.clipsMode && !clipsLatchedOff) {
                             clipBuffer.add(frame)
                             val curCount = clipBuffer.size
@@ -914,10 +934,13 @@ class LookoutCaptureService : Service() {
                                 val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
                                 delay((clipFrameIntervalMs - elapsed).coerceAtLeast(1_000L))
                             } else {
-                                val batch = clipBuffer.toList()
+                                val serverNow = api.clockOffset.serverNowMs()
+                                val freshBatch = clipBuffer.filter { isWithinBacklogAge(it.capturedAtIso, serverNow) }
+                                val batch = if (freshBatch.isNotEmpty()) freshBatch else listOf(clipBuffer.last())
                                 clipBuffer.clear()
+                                _state.update { it.copy(captureHealth = CaptureHealth.UPLOADING) }
                                 val tmpMp4 = File(sessionDirFor(token), "clip_tmp.mp4")
-                                val encoded = LocalTimelapseEncoder.encodeClipToMp4(batch, tmpMp4, fps = CLIPS_BATCH_SIZE)
+                                val encoded = LocalTimelapseEncoder.encodeClipToMp4(batch, tmpMp4, fps = batch.size.coerceAtLeast(1))
                                 val (confirm, usedClip) = api.uploadClipWithJpegFallback(
                                     token = token,
                                     clip = encoded,
@@ -931,7 +954,10 @@ class LookoutCaptureService : Service() {
                                     consecutiveClipFailures++
                                     if (consecutiveClipFailures >= 3) clipsLatchedOff = true
                                 }
-                                val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                                val confirmedNowMs = System.currentTimeMillis()
+                                lastConfirmedAtMs = confirmedNowMs
+                                lastSlotAtMs = confirmedNowMs
+                                val latencyMs = (confirmedNowMs - t0).coerceAtLeast(1L)
                                 ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                                 val displaySecs = ratchet.getDisplaySeconds()
                                 _state.update { cur ->
@@ -941,6 +967,8 @@ class LookoutCaptureService : Service() {
                                         clipBufferCount = 0,
                                         nextExpectedAtIso = confirm.nextExpectedAt,
                                         lastUploadLatencyMs = latencyMs,
+                                        captureHealth = CaptureHealth.CAPTURING,
+                                        staleCaptureBanner = null,
                                         lastError = null
                                     )
                                 }
@@ -948,15 +976,26 @@ class LookoutCaptureService : Service() {
                                     "Clips 6fpm \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount frames",
                                     isPaused = false
                                 )
-                                val waitTotal = api.computeDelayMs(confirm.nextExpectedAt)
+                                val waitTotal = computeNextCaptureDelayMs(
+                                    nextExpectedAtIso = confirm.nextExpectedAt,
+                                    lastSlotAtMs = lastSlotAtMs,
+                                    intervalMs = 60_000L,
+                                    nowMs = api.clockOffset.serverNowMs()
+                                )
+                                clipFrameIntervalMs = computeClipCadenceMs(waitTotal)
                                 val windowDuration = (CLIPS_BATCH_SIZE - 1) * clipFrameIntervalMs
-                                val initialGap = (waitTotal - windowDuration).coerceIn(1_000L, clipFrameIntervalMs)
+                                val initialGap = (waitTotal - windowDuration - ENCODE_UPLOAD_HEADROOM_MS)
+                                    .coerceIn(1_000L, clipFrameIntervalMs)
                                 delay(initialGap)
                             }
                         } else {
+                            _state.update { it.copy(captureHealth = CaptureHealth.UPLOADING) }
                             val confirm = api.uploadFrameEndToEnd(token, frame, isFinal = false)
                             conflictRetries = 0
-                            val latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                            val confirmedNowMs = System.currentTimeMillis()
+                            lastConfirmedAtMs = confirmedNowMs
+                            lastSlotAtMs = confirmedNowMs
+                            val latencyMs = (confirmedNowMs - t0).coerceAtLeast(1L)
                             ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                             val displaySecs = ratchet.getDisplaySeconds()
                             _state.update { cur ->
@@ -974,6 +1013,8 @@ class LookoutCaptureService : Service() {
                                     latestFrameHeight = frame.height,
                                     latestFramePath = savedPath,
                                     recentFrames = updatedStrip,
+                                    captureHealth = CaptureHealth.CAPTURING,
+                                    staleCaptureBanner = null,
                                     lastError = null
                                 )
                             }
@@ -982,7 +1023,14 @@ class LookoutCaptureService : Service() {
                                 "$modeTag \u00B7 ${SessionTimerRatchet.formatDuration(displaySecs)} \u00B7 $newCount captures",
                                 isPaused = false
                             )
-                            delay(api.computeDelayMs(confirm.nextExpectedAt))
+                            delay(
+                                computeNextCaptureDelayMs(
+                                    nextExpectedAtIso = confirm.nextExpectedAt,
+                                    lastSlotAtMs = lastSlotAtMs,
+                                    intervalMs = 60_000L,
+                                    nowMs = api.clockOffset.serverNowMs()
+                                )
+                            )
                         }
                     } else {
                         delay(1_200L)
@@ -1022,7 +1070,10 @@ class LookoutCaptureService : Service() {
     }
 
     private suspend fun grabValidFrameWithRetry(): CapturedFrame? {
-        if (activeMode == CaptureMode.SCREEN && syncVirtualDisplayOrientationIfNeeded()) {
+        if (activeMode == CaptureMode.SCREEN &&
+            shouldSyncFullScreenOrientation(isSingleAppMode) &&
+            syncVirtualDisplayOrientationIfNeeded()
+        ) {
             delay(350L) // Let rotated surface render before capture
         }
         repeat(3) { attempt ->
@@ -1030,8 +1081,24 @@ class LookoutCaptureService : Service() {
                 CaptureMode.SCREEN -> grabScreenFrame()
                 CaptureMode.CAMERA -> grabCamera2Frame()
             }
-            if (frame != null) return frame
+            if (frame != null) {
+                if (activeMode == CaptureMode.SCREEN) {
+                    lastValidScreenFrame = frame
+                }
+                _state.update { it.copy(captureHealth = CaptureHealth.CAPTURING) }
+                return frame
+            }
             if (attempt < 2) delay(300L)
+        }
+        if (activeMode == CaptureMode.SCREEN && !usingShizukuMirror) {
+            val (resolved, health) = resolveScreenFrameWithLkg(
+                freshFrame = null,
+                lastKnownGood = lastValidScreenFrame,
+                isContentVisible = isCapturedContentVisible,
+                nowIso = Instant.now().toString()
+            )
+            _state.update { it.copy(captureHealth = health) }
+            return resolved
         }
         return null
     }
@@ -1275,15 +1342,16 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private suspend fun pauseActiveSession() = lifecycleMutex.withLock {
+    private suspend fun pauseActiveSession(fromSourceLoss: Boolean = false) = lifecycleMutex.withLock {
         val token = activeToken ?: return
         val isLocal = LookoutApiClient.isLocalToken(token)
+        ratchet.beginHold()
         loopJob?.cancelAndJoin()
         loopJob = null
         releaseWakeLock()
         try {
             if (isLocal) {
-                ratchet.onSessionInactive()
+                ratchet.onSessionInactive(dropInterpolatedRemainder = fromSourceLoss)
                 val secs = ratchet.getDisplaySeconds()
                 _state.update {
                     it.copy(
@@ -1297,14 +1365,21 @@ class LookoutCaptureService : Service() {
                 notifyQuickSettingsTile()
                 updateNotification("Local Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             } else {
-                grabValidFrameWithRetry()?.let { frame ->
-                    runCatching {
-                        val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
-                        ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+                if (!fromSourceLoss) {
+                    withTimeoutOrNull(FLUSH_BUDGET_MS) {
+                        grabValidFrameWithRetry()?.let { frame ->
+                            runCatching {
+                                val flushed = api.uploadFrameEndToEnd(token, frame, isFinal = true)
+                                ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+                            }
+                        }
                     }
                 }
                 val info = api.pauseSession(token)
-                ratchet.onSessionInactive(info.trackedSeconds)
+                ratchet.onSessionInactive(
+                    finalServerTracked = info.trackedSeconds,
+                    dropInterpolatedRemainder = fromSourceLoss
+                )
                 val secs = ratchet.getDisplaySeconds()
                 _state.update {
                     it.copy(
@@ -1319,8 +1394,10 @@ class LookoutCaptureService : Service() {
                 updateNotification("Paused \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
             }
         } catch (e: CancellationException) {
+            ratchet.releaseHold()
             throw e
         } catch (t: Throwable) {
+            ratchet.releaseHold()
             _state.update { it.copy(lastError = t.message) }
         }
     }
@@ -1375,28 +1452,31 @@ class LookoutCaptureService : Service() {
     private suspend fun stopActiveSession(openEditHold: Boolean = false) = lifecycleMutex.withLock {
         val token = activeToken ?: return
         val isLocal = LookoutApiClient.isLocalToken(token)
+        ratchet.beginHold()
         loopJob?.cancelAndJoin()
         loopJob = null
         tickerJob?.cancelAndJoin()
         tickerJob = null
         releaseWakeLock()
         try {
-            // Grab one final frame before releasing VirtualDisplay
-            grabValidFrameWithRetry()?.let { frame ->
-                val newCount = _state.value.screenshotCount + 1
-                val savedPath = persistFrameToDisk(token, newCount, frame.jpegBytes)
-                _state.update { cur ->
-                    cur.copy(
-                        screenshotCount = newCount,
-                        latestPreviewJpeg = frame.jpegBytes,
-                        latestFrameWidth = frame.width,
-                        latestFrameHeight = frame.height,
-                        latestFramePath = savedPath,
-                        recentFrames = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
-                    )
-                }
-                if (!isLocal) {
-                    runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
+            // Grab one final frame before releasing VirtualDisplay (bounded by 12s flush budget)
+            withTimeoutOrNull(FLUSH_BUDGET_MS) {
+                grabValidFrameWithRetry()?.let { frame ->
+                    val newCount = _state.value.screenshotCount + 1
+                    val savedPath = persistFrameToDisk(token, newCount, frame.jpegBytes)
+                    _state.update { cur ->
+                        cur.copy(
+                            screenshotCount = newCount,
+                            latestPreviewJpeg = frame.jpegBytes,
+                            latestFrameWidth = frame.width,
+                            latestFrameHeight = frame.height,
+                            latestFramePath = savedPath,
+                            recentFrames = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                        )
+                    }
+                    if (!isLocal) {
+                        runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
+                    }
                 }
             }
 
@@ -1499,6 +1579,8 @@ class LookoutCaptureService : Service() {
     private fun teardownCaptureResources() {
         unregisterDisplayRotationListener()
         releaseWakeLock()
+        lastValidScreenFrame = null
+        isSingleAppMode = false
         if (usingShizukuMirror) {
             ShizukuCaptureManager.stopMirror()
             usingShizukuMirror = false
@@ -1687,7 +1769,62 @@ class LookoutCaptureService : Service() {
         }
 
         private const val CLIPS_BATCH_SIZE = 6
+        const val STALE_CAPTURE_SECS = 180L
+        const val FLUSH_BUDGET_MS = 12_000L
+        const val BACKLOG_MAX_AGE_MS = 4 * 60_000L
+        const val ENCODE_UPLOAD_HEADROOM_MS = 5_000L
         const val ACTION_DISCARD = "com.partofcosmos.lookout.ACTION_DISCARD"
+
+        fun shouldSyncFullScreenOrientation(isSingleAppMode: Boolean): Boolean = !isSingleAppMode
+
+        fun resolveScreenFrameWithLkg(
+            freshFrame: CapturedFrame?,
+            lastKnownGood: CapturedFrame?,
+            isContentVisible: Boolean,
+            nowIso: String
+        ): Pair<CapturedFrame?, CaptureHealth> {
+            if (!isContentVisible) return null to CaptureHealth.APP_HIDDEN
+            if (freshFrame != null) return freshFrame to CaptureHealth.CAPTURING
+            if (lastKnownGood != null) {
+                return lastKnownGood.copy(capturedAtIso = nowIso) to CaptureHealth.STATIC_HOLD
+            }
+            return null to CaptureHealth.CAPTURING
+        }
+
+        fun computeClipCadenceMs(
+            waitTotalMs: Long,
+            batchSize: Int = CLIPS_BATCH_SIZE,
+            encodeUploadHeadroomMs: Long = ENCODE_UPLOAD_HEADROOM_MS
+        ): Long {
+            val safeBatch = batchSize.coerceAtLeast(1)
+            val budget = (waitTotalMs - encodeUploadHeadroomMs).coerceAtLeast(safeBatch * 5_000L)
+            return (budget / safeBatch).coerceIn(5_000L, 9_200L)
+        }
+
+        fun computeNextCaptureDelayMs(
+            nextExpectedAtIso: String?,
+            lastSlotAtMs: Long,
+            intervalMs: Long = 60_000L,
+            nowMs: Long = System.currentTimeMillis()
+        ): Long {
+            if (nextExpectedAtIso.isNullOrBlank()) return intervalMs
+            val targetMs = runCatching { Instant.parse(nextExpectedAtIso).toEpochMilli() }.getOrNull()
+                ?: return intervalMs
+            // Official hackclub/lookout stale-target guard: ignore nextExpectedAt if <= lastSlot + interval/2
+            if (lastSlotAtMs > 0L && targetMs <= lastSlotAtMs + intervalMs / 2L) {
+                return intervalMs
+            }
+            return (targetMs - nowMs).coerceAtLeast(1_000L)
+        }
+
+        fun isWithinBacklogAge(
+            capturedAtIso: String,
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = BACKLOG_MAX_AGE_MS
+        ): Boolean {
+            val capMs = runCatching { Instant.parse(capturedAtIso).toEpochMilli() }.getOrNull() ?: return true
+            return (nowMs - capMs) <= maxAgeMs
+        }
 
         fun updateFromExternalSession(token: String, info: com.partofcosmos.lookout.protocol.SessionInfo) {
             _state.update { cur ->
