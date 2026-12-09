@@ -1,10 +1,16 @@
 package com.partofcosmos.lookout.ui
 
+import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.net.Uri
-import android.widget.VideoView
+import android.os.Build
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,7 +47,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,8 +75,9 @@ private object CalmTheme {
 }
 
 /**
- * Built-in looping MP4 player for both Local Offline Studio MP4s and Cloud R2/Lapse MP4s.
- * Preserves true video aspect ratio (Fit, zero cropping or distortion) and loops automatically.
+ * Built-in looping MP4 player powered by TextureView + MediaPlayer (SEEK_CLOSEST).
+ * Eliminates SurfaceView z-order punch-through in dialogs, supports tap-to-play/pause,
+ * preserves true video aspect ratio on phones & tablets, and loops cleanly.
  */
 @Composable
 fun InAppVideoPlayerDialog(
@@ -81,9 +92,11 @@ fun InAppVideoPlayerDialog(
     onOpenExternal: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var videoViewRef by remember(videoUri) { mutableStateOf<VideoView?>(null) }
+    var mediaPlayerRef by remember(videoUri) { mutableStateOf<MediaPlayer?>(null) }
+    var activeSurfaceRef by remember(videoUri) { mutableStateOf<Surface?>(null) }
     var isPrepared by remember(videoUri) { mutableStateOf(false) }
     var isPlaying by remember(videoUri) { mutableStateOf(true) }
     var wasPlayingBeforePause by remember(videoUri) { mutableStateOf(false) }
@@ -95,32 +108,60 @@ fun InAppVideoPlayerDialog(
     var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
     var errorMsg by remember(videoUri) { mutableStateOf<String?>(null) }
 
-    DisposableEffect(videoUri) {
-        onDispose {
-            videoViewRef?.let { vv ->
-                runCatching { vv.stopPlayback() }
-                vv.setOnPreparedListener(null)
-                vv.setOnErrorListener(null)
+    fun releasePlayer() {
+        runCatching { mediaPlayerRef?.stop() }
+        runCatching { mediaPlayerRef?.release() }
+        mediaPlayerRef = null
+        runCatching { activeSurfaceRef?.release() }
+        activeSurfaceRef = null
+        isPrepared = false
+    }
+
+    fun seekToMs(ms: Int) {
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        val safe = ms.coerceIn(0, durationMs.coerceAtLeast(1))
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(safe.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                mp.seekTo(safe)
             }
-            videoViewRef = null
         }
+    }
+
+    fun togglePlayPause() {
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                isPlaying = false
+            } else {
+                mp.start()
+                isPlaying = true
+            }
+        }
+    }
+
+    DisposableEffect(videoUri) {
+        onDispose { releasePlayer() }
     }
 
     DisposableEffect(lifecycleOwner, videoUri) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    val active = isPlaying || (runCatching { videoViewRef?.isPlaying == true }.getOrDefault(false))
+                    val active = isPlaying || (runCatching { mediaPlayerRef?.isPlaying == true }.getOrDefault(false))
                     wasPlayingBeforePause = active
                     if (active) {
-                        runCatching { videoViewRef?.pause() }
+                        runCatching { mediaPlayerRef?.pause() }
                         isPlaying = false
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     if (wasPlayingBeforePause && isPrepared) {
-                        wasPlayingBeforePause = false
-                        runCatching { videoViewRef?.start() }
+                        runCatching { mediaPlayerRef?.start() }
                         isPlaying = true
                     }
                 }
@@ -128,21 +169,19 @@ fun InAppVideoPlayerDialog(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(videoViewRef, isPrepared, isPlaying) {
-        while (isPrepared && videoViewRef != null) {
-            if (!isScrubbing) {
+    LaunchedEffect(videoUri, isPrepared, isPlaying, isScrubbing) {
+        while (isPrepared && isPlaying && !isScrubbing) {
+            val mp = mediaPlayerRef
+            if (mp != null) {
                 runCatching {
-                    positionMs = videoViewRef?.currentPosition ?: 0
-                    val d = videoViewRef?.duration ?: 0
-                    if (d > 0) durationMs = d
+                    val cur = mp.currentPosition
+                    if (cur >= 0) positionMs = cur
                 }
             }
-            delay(150L)
+            delay(80L)
         }
     }
 
@@ -157,14 +196,14 @@ fun InAppVideoPlayerDialog(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // Top Header
+            // Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(CalmTheme.Surface)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -175,34 +214,40 @@ fun InAppVideoPlayerDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val dimSuffix = if (videoWidth > 0 && videoHeight > 0) " \u00B7 ${videoWidth}\u00D7${videoHeight}" else ""
+                    val resTag = if (videoWidth > 0 && videoHeight > 0) " · ${videoWidth}×${videoHeight}" else ""
                     Text(
-                        text = subtitle + dimSuffix,
+                        text = "$subtitle$resTag",
                         color = CalmTheme.InkSecondary,
                         fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (onEditVideo != null) {
-                    TextButton(onClick = onEditVideo) {
-                        Text("Edit", color = CalmTheme.Crimson, fontWeight = FontWeight.Bold)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onEditVideo != null) {
+                        TextButton(onClick = onEditVideo) {
+                            Text("Edit", color = CalmTheme.Crimson, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
                     }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("Close", color = CalmTheme.InkSecondary, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = onDismiss) {
+                        Text("Close", color = CalmTheme.InkSecondary, fontSize = 13.sp)
+                    }
                 }
             }
 
             HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
 
-            // Video Viewport — True Fit Aspect Ratio (Zero Crop / Zero Distortion)
+            // Video Viewport — True Fit Aspect Ratio (TextureView + Tap-to-Play/Pause)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color.Black),
+                    .background(Color.Black)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { togglePlayPause() },
                 contentAlignment = Alignment.Center
             ) {
                 if (errorMsg != null) {
@@ -249,137 +294,147 @@ fun InAppVideoPlayerDialog(
 
                     AndroidView(
                         factory = { ctx ->
-                            VideoView(ctx).apply {
-                                setVideoURI(videoUri)
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    runCatching {
-                                        mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                                    }
-                                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                                        videoWidth = mp.videoWidth
-                                        videoHeight = mp.videoHeight
-                                        videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
-                                    }
-                                    mp.setOnVideoSizeChangedListener { _, width, height ->
-                                        if (width > 0 && height > 0) {
-                                            videoWidth = width
-                                            videoHeight = height
-                                            videoAspectRatio = width.toFloat() / height.toFloat()
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        releasePlayer()
+                                        val surface = Surface(st)
+                                        activeSurfaceRef = surface
+                                        val mp = MediaPlayer()
+                                        mediaPlayerRef = mp
+                                        runCatching {
+                                            mp.setSurface(surface)
+                                            mp.setDataSource(context, videoUri)
+                                            mp.isLooping = true
+                                            mp.setOnVideoSizeChangedListener { _, vw, vh ->
+                                                if (vw > 0 && vh > 0) {
+                                                    videoWidth = vw
+                                                    videoHeight = vh
+                                                    videoAspectRatio = vw.toFloat() / vh.toFloat()
+                                                }
+                                            }
+                                            mp.setOnPreparedListener { prepared ->
+                                                if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
+                                                    videoWidth = prepared.videoWidth
+                                                    videoHeight = prepared.videoHeight
+                                                    videoAspectRatio = prepared.videoWidth.toFloat() / prepared.videoHeight.toFloat()
+                                                }
+                                                durationMs = prepared.duration.coerceAtLeast(1)
+                                                isPrepared = true
+                                                prepared.start()
+                                                isPlaying = true
+                                            }
+                                            mp.setOnErrorListener { _, what, extra ->
+                                                errorMsg = "MediaPlayer error ($what / $extra)"
+                                                true
+                                            }
+                                            mp.prepareAsync()
+                                        }.onFailure { err ->
+                                            errorMsg = err.message ?: "Failed to open video"
                                         }
                                     }
-                                    isPrepared = true
-                                    durationMs = mp.duration.coerceAtLeast(1)
-                                    start()
-                                    isPlaying = true
+
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        releasePlayer()
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                 }
-                                setOnErrorListener { _, what, extra ->
-                                    errorMsg = "MediaPlayer error ($what / $extra)"
-                                    true
-                                }
-                                videoViewRef = this
                             }
                         },
-                        onRelease = {
-                            it.stopPlayback()
-                            it.setOnPreparedListener(null)
-                            it.setOnErrorListener(null)
-                        },
+                        onRelease = { releasePlayer() },
                         modifier = videoModifier
                     )
 
                     if (!isPrepared) {
                         CircularProgressIndicator(color = CalmTheme.Crimson, strokeWidth = 2.5.dp)
+                    } else if (!isPlaying) {
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xB30D0E14)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = LookoutIcons.Play,
+                                contentDescription = "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
                     }
                 }
             }
 
             HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
 
-            // Transport & Export Bar
+            // Transport & Export Bar (centered max-width on tablets)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = CalmTheme.Surface
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    if (isPrepared && durationMs > 0) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 880.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isPrepared && durationMs > 0) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "%.1fs".format(positionMs / 1000f),
+                                    color = CalmTheme.InkSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Slider(
+                                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
+                                    onValueChange = { target ->
+                                        isScrubbing = true
+                                        positionMs = target.toInt()
+                                        seekToMs(positionMs)
+                                    },
+                                    onValueChangeFinished = {
+                                        seekToMs(positionMs)
+                                        isScrubbing = false
+                                    },
+                                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = CalmTheme.Crimson,
+                                        activeTrackColor = CalmTheme.Crimson,
+                                        inactiveTrackColor = CalmTheme.SurfaceHigh
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "%.1fs".format(durationMs / 1000f),
+                                    color = CalmTheme.InkSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "%.1fs".format(positionMs / 1000f),
-                                color = CalmTheme.InkSecondary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Slider(
-                                value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
-                                onValueChange = { target ->
-                                    isScrubbing = true
-                                    positionMs = target.toInt()
-                                },
-                                onValueChangeFinished = {
-                                    runCatching { videoViewRef?.seekTo(positionMs) }
-                                    isScrubbing = false
-                                },
-                                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = CalmTheme.Crimson,
-                                    activeTrackColor = CalmTheme.Crimson,
-                                    inactiveTrackColor = CalmTheme.SurfaceHigh
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "%.1fs".format(durationMs / 1000f),
-                                color = CalmTheme.InkSecondary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val vv = videoViewRef ?: return@Button
-                                if (vv.isPlaying) {
-                                    vv.pause()
-                                    isPlaying = false
-                                } else {
-                                    vv.start()
-                                    isPlaying = true
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = CalmTheme.Crimson,
-                                contentColor = Color.White
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (isPlaying) "Pause" else "Play", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        }
-
-                        if (onPublishVideo != null) {
                             Button(
-                                onClick = onPublishVideo,
+                                onClick = { togglePlayPause() },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = CalmTheme.Crimson,
@@ -389,60 +444,82 @@ fun InAppVideoPlayerDialog(
                                     .weight(1f)
                                     .height(44.dp)
                             ) {
-                                Text("Publish", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            }
-                        }
-
-                        if (canSaveToGallery && onSaveToGallery != null) {
-                            Button(
-                                onClick = onSaveToGallery,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = CalmTheme.Mint,
-                                    contentColor = CalmTheme.Canvas
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
-                                Text("Save Gallery", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                            }
-                        }
-
-                        if (onShareVideo != null) {
-                            Button(
-                                onClick = onShareVideo,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = CalmTheme.SurfaceHigh,
-                                    contentColor = CalmTheme.InkPrimary
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
                                 Icon(
-                                    LookoutIcons.Share,
+                                    imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
                                     contentDescription = null,
-                                    tint = CalmTheme.InkPrimary,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(Modifier.width(5.dp))
-                                Text("Share", fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isPlaying) "Pause" else "Play", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             }
-                        } else if (onOpenExternal != null) {
-                            Button(
-                                onClick = onOpenExternal,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = CalmTheme.SurfaceHigh,
-                                    contentColor = CalmTheme.InkPrimary
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
-                                Text("External", fontWeight = FontWeight.Medium, fontSize = 12.sp)
+
+                            if (onPublishVideo != null) {
+                                Button(
+                                    onClick = onPublishVideo,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.Crimson,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                ) {
+                                    Text("Publish", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+
+                            if (canSaveToGallery && onSaveToGallery != null) {
+                                Button(
+                                    onClick = onSaveToGallery,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.Mint,
+                                        contentColor = CalmTheme.Canvas
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                ) {
+                                    Text("Save Gallery", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                }
+                            }
+
+                            if (onShareVideo != null) {
+                                Button(
+                                    onClick = onShareVideo,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.SurfaceHigh,
+                                        contentColor = CalmTheme.InkPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                ) {
+                                    Icon(
+                                        LookoutIcons.Share,
+                                        contentDescription = null,
+                                        tint = CalmTheme.InkPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Share", fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                                }
+                            } else if (onOpenExternal != null) {
+                                Button(
+                                    onClick = onOpenExternal,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.SurfaceHigh,
+                                        contentColor = CalmTheme.InkPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                ) {
+                                    Text("External", fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                                }
                             }
                         }
                     }

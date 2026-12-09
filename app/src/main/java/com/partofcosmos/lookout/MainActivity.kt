@@ -30,6 +30,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -58,6 +60,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -422,7 +427,7 @@ private fun LookoutAppRoot(
             showToast("Recording started")
             if (!launchPkg.isNullOrBlank()) {
                 context.packageManager.getLaunchIntentForPackage(launchPkg)?.let {
-                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                     runCatching { context.startActivity(it) }
                 }
             }
@@ -449,7 +454,7 @@ private fun LookoutAppRoot(
                 showToast("Recording via Shizuku")
                 if (!launchPkg.isNullOrBlank()) {
                     context.packageManager.getLaunchIntentForPackage(launchPkg)?.let {
-                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                         runCatching { context.startActivity(it) }
                     }
                 }
@@ -511,7 +516,6 @@ private fun LookoutAppRoot(
 
     fun startLocalSession(launchPkg: String? = null) {
         val localTok = LookoutApiClient.generateLocalToken()
-        LookoutCaptureService.clearSession()
         launchCapture(localTok, launchPkg)
     }
 
@@ -883,33 +887,47 @@ private fun LookoutAppRoot(
         )
     }
 
-    Scaffold(
-        containerColor = CalmTheme.Canvas,
-        topBar = {
-            MinimalTopBar(
-                tab = activeTab,
-                state = state,
-                isLinked = isLinked
-            )
-        },
-        bottomBar = {
-            DockedBottomBar(
-                selected = activeTab,
-                onSelect = { activeTab = it }
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .fillMaxSize()
-            ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(CalmTheme.Canvas)) {
+        val isTablet = maxWidth >= 600.dp
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isTablet) {
+                TabletNavigationRail(
+                    selected = activeTab,
+                    state = state,
+                    isLinked = isLinked,
+                    onSelect = { activeTab = it }
+                )
+            }
+            Scaffold(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                containerColor = CalmTheme.Canvas,
+                topBar = {
+                    MinimalTopBar(
+                        tab = activeTab,
+                        state = state,
+                        isLinked = isLinked
+                    )
+                },
+                bottomBar = {
+                    if (!isTablet) {
+                        DockedBottomBar(
+                            selected = activeTab,
+                            onSelect = { activeTab = it }
+                        )
+                    }
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = if (isTablet) 1220.dp else 680.dp)
+                            .fillMaxSize()
+                    ) {
             AnimatedVisibility(visible = toastMsg != null) {
                 toastMsg?.let { msg ->
                     Row(
@@ -929,6 +947,7 @@ private fun LookoutAppRoot(
 
             when (activeTab) {
                 MainTab.RECORD -> RecordScreen(
+                    isTablet = isTablet,
                     state = state,
                     source = source,
                     onSourceChange = { source = it },
@@ -1008,17 +1027,29 @@ private fun LookoutAppRoot(
                 )
 
                 MainTab.APPS -> AppsScreen(
+                    isTablet = isTablet,
+                    isLiveOrPaused = isLiveOrPaused,
                     apps = installedApps,
                     search = appSearch,
                     onSearchChange = { appSearch = it },
                     onRecordApp = { pkg ->
-                        source = SourceKind.SCREEN
-                        if (recordToCloud && isLinked) startCloudSession(launchPkg = pkg)
-                        else startLocalSession(launchPkg = pkg)
+                        if (isLiveOrPaused) {
+                            val label = installedApps.firstOrNull { it.packageName == pkg }?.label ?: pkg
+                            context.packageManager.getLaunchIntentForPackage(pkg)?.let {
+                                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                                runCatching { context.startActivity(it) }
+                            }
+                            showToast("Opened $label \u00B7 Recording continues")
+                        } else {
+                            source = SourceKind.SCREEN
+                            if (recordToCloud && isLinked) startCloudSession(launchPkg = pkg)
+                            else startLocalSession(launchPkg = pkg)
+                        }
                     }
                 )
 
                 MainTab.LIBRARY -> LibraryScreen(
+                    isTablet = isTablet,
                     sessions = savedSessions,
                     onWatch = { s ->
                         val v = s.videoUrl ?: return@LibraryScreen
@@ -1068,6 +1099,7 @@ private fun LookoutAppRoot(
                 )
 
                 MainTab.SETTINGS -> SettingsScreen(
+                    isTablet = isTablet,
                     topDotEnabled = topDotEnabled,
                     onToggleTopDot = { desired ->
                         if (desired && !Settings.canDrawOverlays(context)) {
@@ -1151,6 +1183,8 @@ private fun LookoutAppRoot(
                     onOpenLegal = { activeLegalDoc = it }
                 )
             }
+                    }
+                }
             }
         }
     }
@@ -1201,6 +1235,93 @@ private fun MinimalTopBar(
                 Text(text = label, color = dotColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
+    }
+}
+
+@Composable
+private fun TabletNavigationRail(
+    selected: MainTab,
+    state: RecorderUiState,
+    isLinked: Boolean,
+    onSelect: (MainTab) -> Unit
+) {
+    Row(modifier = Modifier.fillMaxHeight().background(CalmTheme.Surface)) {
+        Column(
+            modifier = Modifier
+                .width(88.dp)
+                .fillMaxHeight()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(vertical = 18.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CalmTheme.CrimsonSoft)
+                        .border(1.dp, CalmTheme.Crimson.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(CalmTheme.Crimson)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                MainTab.entries.forEach { tab ->
+                    val active = tab == selected
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (active) CalmTheme.SurfaceHigh else Color.Transparent)
+                            .border(
+                                width = if (active) 1.dp else 0.dp,
+                                color = if (active) Color(0x1EFFFFFF) else Color.Transparent,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .clickable { onSelect(tab) }
+                            .padding(vertical = 10.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = tab.label,
+                            tint = if (active) CalmTheme.Crimson else CalmTheme.InkMuted,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Text(
+                            text = tab.label,
+                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkMuted,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            val dotColor = when (state.status) {
+                SessionLifecycleStatus.ACTIVE -> CalmTheme.Crimson
+                SessionLifecycleStatus.PAUSED -> CalmTheme.Amber
+                else -> if (isLinked) CalmTheme.Mint else CalmTheme.InkMuted
+            }
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+        }
+        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(CalmTheme.Divider))
     }
 }
 
@@ -1259,6 +1380,7 @@ private fun DockedBottomBar(
 
 @Composable
 private fun RecordScreen(
+    isTablet: Boolean = false,
     state: RecorderUiState,
     source: SourceKind,
     onSourceChange: (SourceKind) -> Unit,
@@ -1317,10 +1439,12 @@ private fun RecordScreen(
             }
         }
 
-        // 1. Hero Timer & Preview Surface (clean, borderless tonal card)
+        // 1. Hero Timer & Preview Surface
+        val heroCard: @Composable () -> Unit = {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = CalmTheme.Surface,
+            border = BorderStroke(1.dp, Color(0x14FFFFFF)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -1463,11 +1587,16 @@ private fun RecordScreen(
             }
         }
 
-        // 2. Clean Result Actions (ONLY shown when finished — and 1-tap Discard clears it!)
+        }
+
+        val controlsPane: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+        // 2. Clean Result Actions (ONLY shown when finished)
         if (hasCompletedResult) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = CalmTheme.Surface,
+                border = BorderStroke(1.dp, Color(0x14FFFFFF)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1648,51 +1777,113 @@ private fun RecordScreen(
                 }
             }
         }
+        }
+        }
+
+        if (isTablet) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(modifier = Modifier.weight(1.22f)) { heroCard() }
+                Box(modifier = Modifier.weight(0.92f)) { controlsPane() }
+            }
+        } else {
+            heroCard()
+            controlsPane()
+        }
     }
 }
 
 @Composable
 private fun AppsScreen(
+    isTablet: Boolean = false,
+    isLiveOrPaused: Boolean = false,
     apps: List<InstalledAppEntry>,
     search: String,
     onSearchChange: (String) -> Unit,
     onRecordApp: (String) -> Unit
 ) {
-    val filtered = remember(apps, search) {
+    var onlyCoding by remember { mutableStateOf(false) }
+    val filtered = remember(apps, search, onlyCoding) {
         val q = search.trim().lowercase()
-        if (q.isEmpty()) apps else apps.filter { it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+        apps.filter { app ->
+            val matchesQuery = q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q)
+            val matchesCoding = !onlyCoding || CodingAppRegistry.findKnownApp(app.packageName) != null
+            matchesQuery && matchesCoding
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = search,
-            onValueChange = onSearchChange,
-            placeholder = { Text("Search apps...", color = CalmTheme.InkMuted, fontSize = 14.sp) },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = CalmTheme.Surface,
-                unfocusedContainerColor = CalmTheme.Surface,
-                focusedBorderColor = Color.Transparent,
-                unfocusedBorderColor = Color.Transparent,
-                focusedTextColor = CalmTheme.InkPrimary,
-                unfocusedTextColor = CalmTheme.InkPrimary
-            ),
+        if (isLiveOrPaused) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = CalmTheme.MintSoft,
+                border = BorderStroke(1.dp, CalmTheme.Mint.copy(alpha = 0.3f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = "Recording active \u00B7 Tap any app to switch to it without interrupting Lookout",
+                    color = CalmTheme.Mint,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                )
+            }
+        }
+
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
-        )
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = search,
+                onValueChange = onSearchChange,
+                placeholder = { Text("Search apps...", color = CalmTheme.InkMuted, fontSize = 14.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CalmTheme.Surface,
+                    unfocusedContainerColor = CalmTheme.Surface,
+                    focusedBorderColor = Color(0x24FFFFFF),
+                    unfocusedBorderColor = Color(0x12FFFFFF),
+                    focusedTextColor = CalmTheme.InkPrimary,
+                    unfocusedTextColor = CalmTheme.InkPrimary
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (onlyCoding) CalmTheme.CrimsonSoft else CalmTheme.Surface,
+                border = BorderStroke(1.dp, if (onlyCoding) CalmTheme.Crimson.copy(alpha = 0.55f) else Color(0x14FFFFFF)),
+                modifier = Modifier.clickable { onlyCoding = !onlyCoding }
+            ) {
+                Text(
+                    text = if (onlyCoding) "Coding" else "All",
+                    color = if (onlyCoding) CalmTheme.Crimson else CalmTheme.InkSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp)
+                )
+            }
+        }
 
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
-            items(filtered, key = { it.packageName }) { app ->
-                val knownCodingApp = remember(app.packageName) { CodingAppRegistry.findKnownApp(app.packageName) }
+        val renderAppItem: @Composable (InstalledAppEntry, Boolean) -> Unit = { app, asCard ->
+            val knownCodingApp = remember(app.packageName) { CodingAppRegistry.findKnownApp(app.packageName) }
+            val rowContent: @Composable () -> Unit = {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onRecordApp(app.packageName) }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                        .padding(horizontal = if (asCard) 14.dp else 20.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (app.icon != null) {
                         Image(
@@ -1741,17 +1932,50 @@ private fun AppsScreen(
                         }
                         Text(app.packageName, color = CalmTheme.InkMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Surface(shape = RoundedCornerShape(999.dp), color = CalmTheme.SurfaceHigh) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isLiveOrPaused) CalmTheme.MintSoft else CalmTheme.SurfaceHigh
+                    ) {
                         Text(
-                            text = "Record",
-                            color = CalmTheme.InkPrimary,
+                            text = if (isLiveOrPaused) "Open" else "Record",
+                            color = if (isLiveOrPaused) CalmTheme.Mint else CalmTheme.InkPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
                 }
+            }
+            if (asCard) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, Color(0x12FFFFFF)),
+                    modifier = Modifier.fillMaxWidth()
+                ) { rowContent() }
+            } else {
+                rowContent()
                 HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp, modifier = Modifier.padding(start = 74.dp))
+            }
+        }
+
+        if (isTablet) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 290.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                gridItems(filtered, key = { it.packageName }) { app ->
+                    renderAppItem(app, true)
+                }
+            }
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(filtered, key = { it.packageName }) { app ->
+                    renderAppItem(app, false)
+                }
             }
         }
     }
@@ -1759,6 +1983,7 @@ private fun AppsScreen(
 
 @Composable
 private fun LibraryScreen(
+    isTablet: Boolean = false,
     sessions: List<SavedSession>,
     onWatch: (SavedSession) -> Unit,
     onEdit: (SavedSession) -> Unit,
@@ -1773,25 +1998,32 @@ private fun LibraryScreen(
         return
     }
 
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
-        items(sessions, key = { it.token }) { s ->
+    val sessionCard: @Composable (SavedSession) -> Unit = { s ->
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = CalmTheme.Surface,
+            border = BorderStroke(1.dp, Color(0x14FFFFFF)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "${s.programName} \u00B7 #${s.token.takeLast(6).uppercase()}",
                             color = CalmTheme.InkPrimary,
                             fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "${s.screenshotCount} frames \u00B7 ${SessionTimerRatchet.formatDuration(s.trackedSeconds)} \u00B7 ${s.status.raw}",
@@ -1835,7 +2067,7 @@ private fun LibraryScreen(
                     if (s.redirectUrl != null || s.videoUrl != null) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = CalmTheme.Surface,
+                            color = CalmTheme.Canvas,
                             modifier = Modifier.clickable { onCopy(s) }
                         ) {
                             Text("Copy Link", color = CalmTheme.InkSecondary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
@@ -1843,13 +2075,33 @@ private fun LibraryScreen(
                     }
                 }
             }
-            HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+        }
+    }
+
+    if (isTablet) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 330.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            gridItems(sessions, key = { it.token }) { s -> sessionCard(s) }
+        }
+    } else {
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(sessions, key = { it.token }) { s -> sessionCard(s) }
         }
     }
 }
 
 @Composable
 private fun SettingsScreen(
+    isTablet: Boolean = false,
     topDotEnabled: Boolean,
     onToggleTopDot: (Boolean) -> Unit,
     overlayConfig: OverlayConfig,
@@ -1882,6 +2134,8 @@ private fun SettingsScreen(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        val leftColumnCards: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
         // Floating Recording Bar Studio
         var studioExpanded by remember { mutableStateOf(false) }
         val showStudio = topDotEnabled || studioExpanded
@@ -2094,6 +2348,11 @@ private fun SettingsScreen(
             }
         }
 
+        }
+        }
+
+        val rightColumnCards: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
         // Lapse Account
         Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -2381,6 +2640,22 @@ private fun SettingsScreen(
                     }
                 }
             }
+        }
+        }
+        }
+
+        if (isTablet) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(modifier = Modifier.weight(1f)) { leftColumnCards() }
+                Box(modifier = Modifier.weight(1f)) { rightColumnCards() }
+            }
+        } else {
+            leftColumnCards()
+            rightColumnCards()
         }
     }
 }

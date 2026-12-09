@@ -153,6 +153,7 @@ class LookoutCaptureService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        topDotOverlay?.reclampForDisplayChange()
         if (activeMode == CaptureMode.SCREEN && virtualDisplay != null) {
             scope.launch { syncVirtualDisplayOrientationIfNeeded() }
         }
@@ -444,8 +445,11 @@ class LookoutCaptureService : Service() {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
-                if (displayId == Display.DEFAULT_DISPLAY && activeMode == CaptureMode.SCREEN) {
-                    scope.launch { syncVirtualDisplayOrientationIfNeeded() }
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    topDotOverlay?.reclampForDisplayChange()
+                    if (activeMode == CaptureMode.SCREEN) {
+                        scope.launch { syncVirtualDisplayOrientationIfNeeded() }
+                    }
                 }
             }
         }

@@ -1,0 +1,6 @@
+v3.3.0:
+- Galaxy Tab S9 FE+ & tablet layout: adaptive left Navigation Rail, 2-column Record Studio split view, 2-column Apps & Library grids, 2-column Settings layout, and centered dialog sheets.
+- Active-session protection: selecting an app in the Apps tab while recording opens it cleanly without interrupting or resetting your running Lookout timelapse.
+- Floating Recording Bar: non-focusable touch-through flags plus automatic position reclamping on tablet rotation, Split Screen, and Samsung DeX changes.
+- In-app Video Player upgraded from VideoView to TextureView + MediaPlayer (SEEK_CLOSEST) with tap-to-play/pause.
+- Preserved session state when cancelling screen capture permission and added Coding/FOSS quick filter on Apps tab.

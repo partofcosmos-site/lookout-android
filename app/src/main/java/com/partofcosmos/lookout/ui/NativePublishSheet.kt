@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -192,6 +193,7 @@ fun NativePublishDialog(
             shape = RoundedCornerShape(24.dp),
             color = Color(0xFF161820),
             modifier = Modifier
+                .widthIn(max = 580.dp)
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .navigationBarsPadding()

@@ -357,6 +357,22 @@ class TopDotOverlayController private constructor(private val context: Context) 
         }
     }
 
+    fun reclampForDisplayChange() {
+        mainHandler.post {
+            val outer = rootView ?: return@post
+            val lp = layoutParams ?: return@post
+            val maxHalfX = maxHalfOffsetX(outer.width)
+            val maxY = maxOffsetY(outer.height)
+            val clampedX = lp.x.coerceIn(-maxHalfX, maxHalfX)
+            val clampedY = lp.y.coerceIn(dp(4f), maxY)
+            if (clampedX != lp.x || clampedY != lp.y) {
+                lp.x = clampedX
+                lp.y = clampedY
+                runCatching { wm.updateViewLayout(outer, lp) }
+            }
+        }
+    }
+
     fun hide() {
         mainHandler.post { hideInternal() }
     }
@@ -867,7 +883,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setExpanded(nextExpanded, animate = true)
         }
 
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
         if (style.useBlurBehind && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
         }
