@@ -105,12 +105,18 @@ import kotlin.math.roundToInt
 sealed interface VideoEditorTarget {
     data class LocalFile(
         val title: String,
-        val file: File
+        val file: File,
+        val sessionToken: String? = null,
+        val panelUrl: String? = null,
+        val redirectUrl: String? = null
     ) : VideoEditorTarget
 
     data class CloudSession(
         val title: String,
-        val token: String
+        val token: String,
+        val panelUrl: String? = null,
+        val redirectUrl: String? = null,
+        val localFallbackFile: File? = null
     ) : VideoEditorTarget
 }
 
@@ -145,8 +151,10 @@ private object StudioTheme {
 fun VideoEditorDialog(
     target: VideoEditorTarget,
     api: LookoutApiClient,
-    onLocalExported: (File) -> Unit,
+    onLocalExported: (File, Boolean) -> Unit,
     onCloudCompiled: (CompileSessionResponse) -> Unit,
+    onPublishToLapse: ((panelUrl: String?, redirectUrl: String?, token: String?) -> Unit)? = null,
+    onSwitchToLocalFallback: ((File) -> Unit)? = null,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -527,8 +535,28 @@ fun VideoEditorDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(24.dp)
                     ) {
-                        Text("Cannot open cloud editor", color = StudioTheme.InkPrimary, fontWeight = FontWeight.Bold)
+                        Text("Cloud editor unavailable", color = StudioTheme.InkPrimary, fontWeight = FontWeight.Bold)
                         Text(cloudError.orEmpty(), color = StudioTheme.InkSecondary, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (target is VideoEditorTarget.CloudSession &&
+                                (target.panelUrl != null || target.redirectUrl != null) &&
+                                onPublishToLapse != null
+                            ) {
+                                Button(
+                                    onClick = { onPublishToLapse(target.panelUrl, target.redirectUrl, target.token) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = StudioTheme.Mint, contentColor = Color.Black)
+                                ) { Text("Publish to Lapse", fontWeight = FontWeight.Bold) }
+                            }
+                            if (target is VideoEditorTarget.CloudSession &&
+                                target.localFallbackFile != null &&
+                                onSwitchToLocalFallback != null
+                            ) {
+                                Button(
+                                    onClick = { onSwitchToLocalFallback(target.localFallbackFile) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = StudioTheme.Crimson, contentColor = Color.White)
+                                ) { Text("Edit Local MP4", fontWeight = FontWeight.Bold) }
+                            }
+                        }
                         Button(
                             onClick = onDismiss,
                             colors = ButtonDefaults.buttonColors(containerColor = StudioTheme.SurfaceHigh)
@@ -1230,60 +1258,74 @@ fun VideoEditorDialog(
                                         .height(46.dp)
                                 ) {
                                     Text(
-                                        text = if (isExporting) "Publishing..." else "Save & Publish Edits",
+                                        text = if (isExporting) "Publishing..." else "Save & Publish to Lapse",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp
                                     )
                                 }
+                                if ((target.panelUrl != null || target.redirectUrl != null) && onPublishToLapse != null) {
+                                    Button(
+                                        enabled = !isExporting,
+                                        onClick = { onPublishToLapse(target.panelUrl, target.redirectUrl, target.token) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = StudioTheme.Crimson,
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier.height(46.dp)
+                                    ) {
+                                        Text("Publish", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
+                                }
                             } else if (target is VideoEditorTarget.LocalFile) {
+                                fun runLocalExport(shareAfter: Boolean) {
+                                    scope.launch {
+                                        runCatching { videoViewRef?.pause() }
+                                        isPlaying = false
+                                        isExporting = true
+                                        exportProgress = 0
+                                        exportStatusText = "Rendering edited MP4 (Media3 H.264)..."
+                                        val outFile = File(
+                                            target.file.parentFile ?: context.filesDir,
+                                            "lookout_edited_${System.currentTimeMillis()}.mp4"
+                                        )
+                                        val exportRes = runCatching {
+                                            LocalVideoEditorEngine.exportEditedVideo(
+                                                context = context,
+                                                inputUri = Uri.fromFile(target.file),
+                                                outputFile = outFile,
+                                                totalDurationMs = durationMs,
+                                                trimStartMs = trimStartMs,
+                                                trimEndMs = trimEndMs,
+                                                cutRanges = cutRanges,
+                                                redactions = masks,
+                                                speedMultiplier = speedMultiplier,
+                                                onProgress = { pct -> exportProgress = pct }
+                                            )
+                                        }
+                                        val exported = exportRes.getOrNull()
+                                        if (exported != null && exported.outputFile.exists()) {
+                                            exportStatusText = "Saving to Movies/Lookout..."
+                                            val savedGallery = LocalTimelapseEncoder.saveMp4ToGallery(
+                                                context,
+                                                exported.outputFile,
+                                                "Lookout_Edited_${System.currentTimeMillis()}"
+                                            )
+                                            isExporting = false
+                                            onLocalExported(exported.outputFile, shareAfter)
+                                            onShowMessage(
+                                                if (savedGallery) "Edited MP4 saved to Movies/Lookout"
+                                                else "Edited MP4 exported"
+                                            )
+                                        } else {
+                                            isExporting = false
+                                            onShowMessage("Export failed: ${exportRes.exceptionOrNull()?.message ?: "unknown error"}")
+                                        }
+                                    }
+                                }
                                 Button(
                                     enabled = !isExporting && keptSegments.isNotEmpty(),
-                                    onClick = {
-                                        scope.launch {
-                                            runCatching { videoViewRef?.pause() }
-                                            isPlaying = false
-                                            isExporting = true
-                                            exportProgress = 0
-                                            exportStatusText = "Rendering edited MP4 (Media3 H.264)..."
-                                            val outFile = File(
-                                                target.file.parentFile ?: context.filesDir,
-                                                "lookout_edited_${System.currentTimeMillis()}.mp4"
-                                            )
-                                            val exportRes = runCatching {
-                                                LocalVideoEditorEngine.exportEditedVideo(
-                                                    context = context,
-                                                    inputUri = Uri.fromFile(target.file),
-                                                    outputFile = outFile,
-                                                    totalDurationMs = durationMs,
-                                                    trimStartMs = trimStartMs,
-                                                    trimEndMs = trimEndMs,
-                                                    cutRanges = cutRanges,
-                                                    redactions = masks,
-                                                    speedMultiplier = speedMultiplier,
-                                                    onProgress = { pct -> exportProgress = pct }
-                                                )
-                                            }
-                                            val exported = exportRes.getOrNull()
-                                            if (exported != null && exported.outputFile.exists()) {
-                                                exportStatusText = "Saving to Movies/Lookout..."
-                                                val savedGallery = LocalTimelapseEncoder.saveMp4ToGallery(
-                                                    context,
-                                                    exported.outputFile,
-                                                    "Lookout_Edited_${System.currentTimeMillis()}"
-                                                )
-                                                isExporting = false
-                                                onLocalExported(exported.outputFile)
-                                                onShowMessage(
-                                                    if (savedGallery) "Edited MP4 exported & saved to Movies/Lookout"
-                                                    else "Edited MP4 exported"
-                                                )
-                                                onDismiss()
-                                            } else {
-                                                isExporting = false
-                                                onShowMessage("Export failed: ${exportRes.exceptionOrNull()?.message ?: "unknown error"}")
-                                            }
-                                        }
-                                    },
+                                    onClick = { runLocalExport(shareAfter = false) },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = StudioTheme.Mint,
@@ -1294,10 +1336,41 @@ fun VideoEditorDialog(
                                         .height(46.dp)
                                 ) {
                                     Text(
-                                        text = if (isExporting) "Exporting $exportProgress%..." else "Export Edited MP4",
+                                        text = if (isExporting) "Exporting $exportProgress%..." else "Export MP4",
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp
                                     )
+                                }
+                                if ((target.panelUrl != null || target.redirectUrl != null) && onPublishToLapse != null) {
+                                    Button(
+                                        enabled = !isExporting,
+                                        onClick = { onPublishToLapse(target.panelUrl, target.redirectUrl, target.sessionToken) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = StudioTheme.Crimson,
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp)
+                                    ) {
+                                        Text("Publish to Lapse", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
+                                } else {
+                                    Button(
+                                        enabled = !isExporting && keptSegments.isNotEmpty(),
+                                        onClick = { runLocalExport(shareAfter = true) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = StudioTheme.Crimson,
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp)
+                                    ) {
+                                        Text("Export & Share", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
                                 }
                             }
                         }

@@ -75,6 +75,7 @@ fun InAppVideoPlayerDialog(
     subtitle: String,
     canSaveToGallery: Boolean,
     onEditVideo: (() -> Unit)? = null,
+    onPublishVideo: (() -> Unit)? = null,
     onSaveToGallery: (() -> Unit)? = null,
     onShareVideo: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)? = null,
@@ -374,6 +375,22 @@ fun InAppVideoPlayerDialog(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(if (isPlaying) "Pause" else "Play", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+
+                        if (onPublishVideo != null) {
+                            Button(
+                                onClick = onPublishVideo,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.Crimson,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                            ) {
+                                Text("Publish", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
                         }
 
                         if (canSaveToGallery && onSaveToGallery != null) {

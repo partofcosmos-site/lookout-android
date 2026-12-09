@@ -338,7 +338,9 @@ private fun LookoutAppRoot(
     var onboardingDone by remember { mutableStateOf(uiPrefs.getBoolean("onboarding_done", false)) }
     var webSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
     var nativePublishTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var nativePublishSessionToken by remember { mutableStateOf<String?>(null) }
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
+    var playerPublishMeta by remember { mutableStateOf<Triple<String?, String?, String?>?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showHackatimeDialog by remember { mutableStateOf(false) }
     val hackatimeLive by HackatimeTracker.liveState.collectAsState()
@@ -366,11 +368,14 @@ private fun LookoutAppRoot(
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
 
-    fun openPublish(panelUrl: String?, redirectUrl: String?) {
+    fun openPublish(panelUrl: String?, redirectUrl: String?, sessionToken: String? = null) {
+        nativePublishSessionToken = sessionToken ?: state.token.takeIf { it.isNotBlank() }
         val token = LapsePanelClient.extractPanelToken(panelUrl)
+            ?: LapsePanelClient.extractPanelToken(redirectUrl)
         when {
-            token != null -> nativePublishTarget = token to redirectUrl
+            token != null -> nativePublishTarget = token to (redirectUrl ?: panelUrl)
             !redirectUrl.isNullOrBlank() -> webSheet = "Publish to Lapse" to redirectUrl
+            !panelUrl.isNullOrBlank() -> webSheet = "Publish to Lapse" to panelUrl
             else -> showToast("No Lapse publish link available yet")
         }
     }
@@ -687,7 +692,7 @@ private fun LookoutAppRoot(
 
     nativePublishTarget?.let { (panelToken, fallbackUrl) ->
         var publishedInSheet by remember(panelToken) { mutableStateOf(false) }
-        val activeSessionTok = state.token
+        val activeSessionTok = nativePublishSessionToken ?: state.token
         NativePublishDialog(
             panelToken = panelToken,
             fallbackWebUrl = fallbackUrl,
@@ -764,8 +769,21 @@ private fun LookoutAppRoot(
             },
             onEditVideo = localFile?.let { file ->
                 {
+                    val meta = playerPublishMeta
                     playerData = null
-                    editorTarget = VideoEditorTarget.LocalFile(title, file)
+                    editorTarget = VideoEditorTarget.LocalFile(
+                        title = title,
+                        file = file,
+                        sessionToken = meta?.first,
+                        panelUrl = meta?.second,
+                        redirectUrl = meta?.third
+                    )
+                }
+            },
+            onPublishVideo = playerPublishMeta?.takeIf { it.second != null || it.third != null }?.let { (tok, pUrl, rUrl) ->
+                {
+                    playerData = null
+                    openPublish(pUrl, rUrl, tok)
                 }
             },
             onShareVideo = localFile?.let { file ->
@@ -779,7 +797,10 @@ private fun LookoutAppRoot(
                     context.startActivity(Intent.createChooser(share, "Share timelapse"))
                 }
             },
-            onDismiss = { playerData = null }
+            onDismiss = {
+                playerData = null
+                playerPublishMeta = null
+            }
         )
     }
 
@@ -787,17 +808,72 @@ private fun LookoutAppRoot(
         VideoEditorDialog(
             target = target,
             api = api,
-            onLocalExported = { exportedFile ->
-                LookoutCaptureService.updateLocalMp4Path(exportedFile.absolutePath)
+            onLocalExported = { exportedFile, shareAfter ->
+                val tok = (target as? VideoEditorTarget.LocalFile)?.sessionToken
+                val pUrl = (target as? VideoEditorTarget.LocalFile)?.panelUrl
+                val rUrl = (target as? VideoEditorTarget.LocalFile)?.redirectUrl
+                if (tok != null) {
+                    savedSessions = historyStore.updateVideoUrl(tok, exportedFile.absolutePath)
+                }
+                if (tok == null || tok == state.token) {
+                    LookoutCaptureService.updateLocalMp4Path(exportedFile.absolutePath)
+                }
                 editorTarget = null
-                playerData = Triple("Edited Timelapse", Uri.fromFile(exportedFile), exportedFile)
-                showToast("Exported edited MP4")
+                if (shareAfter) {
+                    val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", exportedFile)
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "video/mp4"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(share, "Share edited timelapse"))
+                } else {
+                    playerPublishMeta = Triple(tok, pUrl, rUrl)
+                    playerData = Triple("Edited Timelapse", Uri.fromFile(exportedFile), exportedFile)
+                }
             },
             onCloudCompiled = { resp ->
+                val cloudTarget = target as? VideoEditorTarget.CloudSession
+                val tok = cloudTarget?.token
+                val pUrl = resp.panelUrl ?: cloudTarget?.panelUrl
+                val rUrl = resp.redirectUrl ?: cloudTarget?.redirectUrl
                 editorTarget = null
-                showToast(
-                    if (!resp.instant) "Compiling edited timelapse on Lookout..."
-                    else "Published edited timelapse!"
+                if (tok != null) {
+                    val existing = savedSessions.firstOrNull { it.token == tok }
+                    savedSessions = historyStore.upsert(
+                        token = tok,
+                        programName = existing?.programName ?: "Lapse",
+                        info = SessionInfo(
+                            status = resp.status,
+                            trackedSeconds = existing?.trackedSeconds ?: state.trackedSeconds,
+                            screenshotCount = existing?.screenshotCount ?: state.screenshotCount,
+                            videoUrl = existing?.videoUrl,
+                            redirectUrl = rUrl,
+                            panelUrl = pUrl
+                        )
+                    )
+                }
+                if (pUrl != null || rUrl != null) {
+                    openPublish(pUrl, rUrl, tok)
+                } else {
+                    showToast(
+                        if (!resp.instant) "Compiling edited timelapse on Lookout..."
+                        else "Saved & compiled edited timelapse!"
+                    )
+                }
+            },
+            onPublishToLapse = { pUrl, rUrl, tok ->
+                editorTarget = null
+                openPublish(pUrl, rUrl, tok)
+            },
+            onSwitchToLocalFallback = { fallbackFile ->
+                val cloudTarget = target as? VideoEditorTarget.CloudSession
+                editorTarget = VideoEditorTarget.LocalFile(
+                    title = cloudTarget?.title ?: "Edit Timelapse",
+                    file = fallbackFile,
+                    sessionToken = cloudTarget?.token,
+                    panelUrl = cloudTarget?.panelUrl,
+                    redirectUrl = cloudTarget?.redirectUrl
                 )
             },
             onShowMessage = { msg -> showToast(msg) },
@@ -881,12 +957,22 @@ private fun LookoutAppRoot(
                     onEdit = {
                         val localPath = state.localMp4Path
                         val localFile = localPath?.let { File(it) }?.takeIf { it.exists() }
-                        if (!state.isLocalMode && !state.editHoldUntil.isNullOrBlank() && state.token.isNotBlank()) {
-                            editorTarget = VideoEditorTarget.CloudSession("Edit Cloud Timelapse", state.token)
+                        if (!state.isLocalMode && state.token.isNotBlank()) {
+                            editorTarget = VideoEditorTarget.CloudSession(
+                                title = "Edit Cloud Timelapse",
+                                token = state.token,
+                                panelUrl = state.panelUrl,
+                                redirectUrl = state.redirectUrl,
+                                localFallbackFile = localFile
+                            )
                         } else if (localFile != null) {
-                            editorTarget = VideoEditorTarget.LocalFile("Edit Timelapse", localFile)
-                        } else if (!state.isLocalMode && state.token.isNotBlank()) {
-                            editorTarget = VideoEditorTarget.CloudSession("Edit Cloud Timelapse", state.token)
+                            editorTarget = VideoEditorTarget.LocalFile(
+                                title = "Edit Timelapse",
+                                file = localFile,
+                                sessionToken = state.token.takeIf { it.isNotBlank() },
+                                panelUrl = state.panelUrl,
+                                redirectUrl = state.redirectUrl
+                            )
                         } else {
                             showToast("No editable video available yet")
                         }
@@ -945,16 +1031,28 @@ private fun LookoutAppRoot(
                     onEdit = { s ->
                         val v = s.videoUrl
                         val localFile = if (!v.isNullOrBlank() && !v.startsWith("http")) File(v).takeIf { it.exists() } else null
-                        if (localFile != null) {
-                            editorTarget = VideoEditorTarget.LocalFile("Edit ${s.programName}", localFile)
-                        } else if (!LookoutApiClient.isLocalToken(s.token)) {
-                            editorTarget = VideoEditorTarget.CloudSession("Edit ${s.programName}", s.token)
+                        if (!LookoutApiClient.isLocalToken(s.token)) {
+                            editorTarget = VideoEditorTarget.CloudSession(
+                                title = "Edit ${s.programName}",
+                                token = s.token,
+                                panelUrl = s.panelUrl,
+                                redirectUrl = s.redirectUrl,
+                                localFallbackFile = localFile
+                            )
+                        } else if (localFile != null) {
+                            editorTarget = VideoEditorTarget.LocalFile(
+                                title = "Edit ${s.programName}",
+                                file = localFile,
+                                sessionToken = s.token,
+                                panelUrl = s.panelUrl,
+                                redirectUrl = s.redirectUrl
+                            )
                         } else {
                             showToast("Local video file not found")
                         }
                     },
                     onPublish = { s ->
-                        openPublish(s.panelUrl, s.redirectUrl)
+                        openPublish(s.panelUrl, s.redirectUrl, s.token)
                     },
                     onCopy = { s ->
                         val link = s.redirectUrl ?: s.videoUrl

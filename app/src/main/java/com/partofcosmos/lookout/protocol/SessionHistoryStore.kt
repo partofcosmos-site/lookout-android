@@ -89,6 +89,15 @@ class SessionHistoryStore(context: Context) {
         return updated
     }
 
+    fun updateVideoUrl(token: String, videoUrl: String): List<SavedSession> {
+        val now = System.currentTimeMillis()
+        val updated = list().map { s ->
+            if (s.token == token) s.copy(videoUrl = videoUrl, updatedAtMs = now) else s
+        }
+        saveAll(updated)
+        return updated
+    }
+
     fun remove(token: String): List<SavedSession> {
         val updated = list().filterNot { it.token == token }
         saveAll(updated)
