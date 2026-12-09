@@ -12,8 +12,8 @@ android {
         applicationId = "com.partofcosmos.lookout"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30
-        versionName = "3.0.0"
+        versionCode = 31
+        versionName = "3.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -84,6 +84,13 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+
+    // Jetpack Media3 Transformer for native on-device trim, multi-cut, redaction & speed export
+    val media3Version = "1.11.1"
+    implementation("androidx.media3:media3-transformer:$media3Version")
+    implementation("androidx.media3:media3-effect:$media3Version")
+    implementation("androidx.media3:media3-common:$media3Version")
+    implementation("androidx.media3:media3-muxer:$media3Version")
 
     // Shizuku optional zero-interruption capture (UID 2000)
     val shizukuVersion = "13.1.5"

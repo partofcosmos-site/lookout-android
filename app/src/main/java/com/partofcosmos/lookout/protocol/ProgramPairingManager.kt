@@ -116,7 +116,9 @@ class ProgramPairingManager(
     }
 
     fun getDeviceToken(programName: String): String? {
-        return prefs.getString("$KEY_TOKEN_PREFIX$programName", null)?.takeIf { it.isNotBlank() }
+        val ctx = context ?: return null
+        val key = "$KEY_TOKEN_PREFIX$programName"
+        return SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, key, key)?.takeIf { it.isNotBlank() }
     }
 
     fun beginPairing(program: LookoutProgram): Uri {
@@ -262,13 +264,18 @@ class ProgramPairingManager(
     fun unlinkLocal(programName: String) {
         val updated = getLinkedPrograms().filterNot { it.program == programName }
         persistLinkedList(updated)
-        prefs.edit().remove("$KEY_TOKEN_PREFIX$programName").apply()
+        val key = "$KEY_TOKEN_PREFIX$programName"
+        context?.let { SecureTokenStore.remove(it, key) }
+        prefs.edit().remove(key).apply()
     }
 
     private fun saveLinkedProgram(link: LinkedProgram, deviceToken: String) {
         val updated = getLinkedPrograms().filterNot { it.program == link.program } + link
         persistLinkedList(updated)
-        prefs.edit().putString("$KEY_TOKEN_PREFIX${link.program}", deviceToken).apply()
+        val key = "$KEY_TOKEN_PREFIX${link.program}"
+        val ctx = requireNotNull(context) { "Context required for persistent pairing store" }
+        SecureTokenStore.putString(ctx, key, deviceToken)
+        prefs.edit().remove(key).apply()
     }
 
     private fun persistLinkedList(list: List<LinkedProgram>) {
@@ -301,11 +308,15 @@ class ProgramPairingManager(
             if (p.iconUrl != null) put("iconUrl", p.iconUrl)
             put("createdAtMs", p.createdAtMs)
         }
-        prefs.edit().putString(KEY_PENDING_PAIRING, obj.toString()).apply()
+        val ctx = requireNotNull(context) { "Context required for persistent pairing store" }
+        SecureTokenStore.putString(ctx, KEY_PENDING_PAIRING, obj.toString())
+        prefs.edit().remove(KEY_PENDING_PAIRING).apply()
     }
 
     private fun loadPendingPairing(): PendingPairing? {
-        val raw = prefs.getString(KEY_PENDING_PAIRING, null) ?: return null
+        val ctx = context ?: return null
+        val raw = SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, KEY_PENDING_PAIRING, KEY_PENDING_PAIRING)
+            ?: return null
         return runCatching {
             val o = JSONObject(raw)
             PendingPairing(
@@ -323,6 +334,7 @@ class ProgramPairingManager(
     }
 
     private fun clearPendingPairing() {
+        context?.let { SecureTokenStore.remove(it, KEY_PENDING_PAIRING) }
         prefs.edit().remove(KEY_PENDING_PAIRING).apply()
     }
 

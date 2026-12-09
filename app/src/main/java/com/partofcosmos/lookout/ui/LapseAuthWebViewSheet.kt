@@ -260,7 +260,17 @@ fun InAppWebSheet(
                                     ) {
                                         runCatching {
                                             val intent = if (raw.startsWith("intent:", ignoreCase = true)) {
-                                                Intent.parseUri(raw, Intent.URI_INTENT_SCHEME)
+                                                Intent.parseUri(raw, Intent.URI_INTENT_SCHEME).apply {
+                                                    component = null
+                                                    selector = null
+                                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                                    flags = flags and (
+                                                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                                        ).inv()
+                                                }
                                             } else {
                                                 Intent(Intent.ACTION_VIEW, Uri.parse(raw))
                                             }

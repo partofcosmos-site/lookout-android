@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
@@ -220,7 +221,176 @@ class LookoutApiClient(
 
     suspend fun resumeSession(token: String): SessionInfo = postLifecycle(token, "resume")
 
-    suspend fun stopSession(token: String): SessionInfo = postLifecycle(token, "stop")
+    /**
+     * Stops a recording session. When [edit] is true, opens Lookout's 120s lease-backed
+     * pre-publication edit hold (`{"edit": true}`) so cuts and pixelation masks can be applied
+     * before final compilation.
+     */
+    suspend fun stopSession(token: String, edit: Boolean = false): SessionInfo =
+        withContext(Dispatchers.IO) {
+            val bodyJson = if (edit) """{"edit":true}""" else "{}"
+            val req = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/sessions/$token/stop")
+                .header("X-Lookout-Client", clientInfo)
+                .post(bodyJson.toRequestBody(jsonMediaType))
+                .build()
+            executeJson(req) { json -> parseSessionInfo(json, defaultStatus = "stopped") }
+        }
+
+    // --- Official hackclub/lookout Pre-Publication Video Editor API ---
+
+    suspend fun getSessionUnits(token: String): SessionUnitsResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/units")
+            .header("X-Lookout-Client", clientInfo)
+            .get()
+            .build()
+        executeJson(req) { json ->
+            SessionUnitsResponse(
+                units = parseUnits(json.optJSONArray("units")),
+                cuts = parseCuts(json.optJSONArray("cuts")),
+                masks = parseMasks(json.optJSONArray("masks")),
+                editable = json.optBoolean("editable", false),
+                editableReason = optCleanString(json, "editableReason"),
+                editHoldUntil = optCleanString(json, "editHoldUntil"),
+                expectedUnits = json.optInt("expectedUnits", 0),
+                originalVideoUrl = optCleanString(json, "originalVideoUrl"),
+                recompilesRemaining = json.optInt("recompilesRemaining", 0)
+            )
+        }
+    }
+
+    suspend fun renewEditHold(token: String): EditHeartbeatResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/editing")
+            .header("X-Lookout-Client", clientInfo)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        executeJson(req) { json ->
+            EditHeartbeatResponse(
+                editHoldUntil = optCleanString(json, "editHoldUntil"),
+                held = json.optBoolean("held", false)
+            )
+        }
+    }
+
+    suspend fun putSessionEdits(
+        token: String,
+        cuts: List<CutInterval>,
+        masks: List<MaskRegion>
+    ): PutCutsResponse = withContext(Dispatchers.IO) {
+        val cutsArr = JSONArray().apply {
+            cuts.forEach { c ->
+                put(JSONObject().apply {
+                    put("start", c.start)
+                    put("end", c.end)
+                })
+            }
+        }
+        val masksArr = JSONArray().apply {
+            masks.forEach { m ->
+                put(JSONObject().apply {
+                    put("id", m.id)
+                    put("start", m.start)
+                    put("end", m.end)
+                    put("startSec", m.startSec)
+                    put("endSec", m.endSec)
+                    put("x", m.x)
+                    put("y", m.y)
+                    put("width", m.width)
+                    put("height", m.height)
+                })
+            }
+        }
+        val payload = JSONObject().apply {
+            put("cuts", cutsArr)
+            put("masks", masksArr)
+        }
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/cuts")
+            .header("X-Lookout-Client", clientInfo)
+            .put(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        executeJson(req) { json ->
+            PutCutsResponse(
+                cuts = parseCuts(json.optJSONArray("cuts")),
+                masks = parseMasks(json.optJSONArray("masks")),
+                unitsTotal = json.optInt("unitsTotal", 0),
+                unitsCut = json.optInt("unitsCut", 0),
+                trackedSeconds = json.optInt("trackedSeconds", 0),
+                uncutTrackedSeconds = json.optInt("uncutTrackedSeconds", 0)
+            )
+        }
+    }
+
+    suspend fun compileSession(token: String): CompileSessionResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/sessions/$token/compile")
+            .header("X-Lookout-Client", clientInfo)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        executeJson(req) { json ->
+            CompileSessionResponse(
+                status = SessionLifecycleStatus.fromRaw(json.optString("status", "compiling")),
+                instant = json.optBoolean("instant", false),
+                recompilesRemaining = json.optInt("recompilesRemaining", 0),
+                redirectUrl = optCleanString(json, "redirectUrl"),
+                panelUrl = optCleanString(json, "panelUrl"),
+                panelResolved = json.optBoolean("panelResolved", false)
+            )
+        }
+    }
+
+    private fun parseUnits(arr: JSONArray?): List<VideoUnit> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val capturedAt = o.optString("capturedAt")
+                val screenshotId = o.optString("screenshotId")
+                if (capturedAt.isNotBlank()) {
+                    add(VideoUnit(capturedAt = capturedAt, screenshotId = screenshotId, frameCount = o.optInt("frameCount", 1)))
+                }
+            }
+        }
+    }
+
+    private fun parseCuts(arr: JSONArray?): List<CutInterval> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val start = o.optString("start")
+                val end = o.optString("end")
+                if (start.isNotBlank() && end.isNotBlank()) {
+                    add(CutInterval(start = start, end = end))
+                }
+            }
+        }
+    }
+
+    private fun parseMasks(arr: JSONArray?): List<MaskRegion> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { "mask-$i" }
+                add(
+                    MaskRegion(
+                        id = id,
+                        start = o.optString("start"),
+                        end = o.optString("end"),
+                        startSec = o.optDouble("startSec", 0.0),
+                        endSec = o.optDouble("endSec", 0.0),
+                        x = o.optDouble("x", 0.0),
+                        y = o.optDouble("y", 0.0),
+                        width = o.optDouble("width", 0.0),
+                        height = o.optDouble("height", 0.0)
+                    )
+                )
+            }
+        }
+    }
 
     private suspend fun postLifecycle(token: String, action: String): SessionInfo =
         withContext(Dispatchers.IO) {
@@ -244,7 +414,8 @@ class LookoutApiClient(
             redirectUrl = optCleanString(json, "redirectUrl"),
             panelUrl = optCleanString(json, "panelUrl"),
             clips = json.optBoolean("clips", false),
-            frameIntervalMs = json.optLong("frameIntervalMs", 10_000L).coerceIn(500L, 30_000L)
+            frameIntervalMs = json.optLong("frameIntervalMs", 10_000L).coerceIn(500L, 30_000L),
+            editHoldUntil = optCleanString(json, "editHoldUntil")
         )
     }
 

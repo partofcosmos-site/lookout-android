@@ -14,3 +14,11 @@
 *.hprof
 
 .kotlin/
+
+# Secrets & local release artifacts
+*.p12
+*.pem
+.env
+.env.*
+*.apk
+*.aab

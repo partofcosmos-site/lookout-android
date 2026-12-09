@@ -1,0 +1,423 @@
+package com.partofcosmos.lookout.editor
+
+import android.content.Context
+import android.media.MediaCodecInfo
+import android.net.Uri
+import android.opengl.GLES20
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.GlProgram
+import androidx.media3.common.util.GlUtil
+import androidx.media3.common.util.Size
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.GlShaderProgram
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.InAppMp4Muxer
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+enum class RedactionStyle(val label: String) {
+    PIXELATE("Pixelate"),
+    SOLID_BLACK("Black Box")
+}
+
+data class TimeRangeMs(
+    val startMs: Long,
+    val endMs: Long
+) {
+    val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+}
+
+/**
+ * Normalized [0..1] top-left origin redaction box (matches Compose Canvas coordinates).
+ * Converted to OpenGL bottom-left UV coordinates inside [TimedRedactionShaderProgram].
+ */
+data class LocalRedactionBox(
+    val id: String,
+    val startMs: Long,
+    val endMs: Long,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val style: RedactionStyle = RedactionStyle.PIXELATE
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0.02f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0.02f)
+}
+
+data class LocalVideoExportResult(
+    val outputFile: File,
+    val keptDurationMs: Long,
+    val fileSizeBytes: Long
+)
+
+/**
+ * Pure Kotlin + Jetpack Media3 1.11.1 hardware-accelerated video editor engine:
+ * - Multi-segment trimming & middle-cut deletion via [EditedMediaItemSequence]
+ * - Time-bounded regional 16px mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
+ * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [EditedMediaItem.Builder.setFrameRate]
+ * - Faststart (moov-at-front) H.264 MP4 output via [InAppMp4Muxer]
+ * - Samsung Exynos/Qualcomm Android 16-17 stability: CodecDbLite, fallback enabled,
+ *   repeatPreviousFrameIntervalUs=100ms (avoids VFR muxing timeout #3357), maxFramesInEncoder=4 (#2342).
+ */
+object LocalVideoEditorEngine {
+
+    /**
+     * Subtracts [cutRanges] from [[trimStartMs], [trimEndMs]] and returns sorted, non-overlapping kept ranges.
+     */
+    fun computeKeptSegments(
+        totalDurationMs: Long,
+        trimStartMs: Long = 0L,
+        trimEndMs: Long = totalDurationMs,
+        cutRanges: List<TimeRangeMs> = emptyList()
+    ): List<TimeRangeMs> {
+        val safeTotal = totalDurationMs.coerceAtLeast(0L)
+        val windowStart = trimStartMs.coerceIn(0L, safeTotal)
+        val windowEnd = trimEndMs.coerceIn(windowStart, safeTotal)
+        if (windowEnd <= windowStart) return emptyList()
+
+        val mergedCuts = cutRanges
+            .map {
+                TimeRangeMs(
+                    startMs = it.startMs.coerceIn(windowStart, windowEnd),
+                    endMs = it.endMs.coerceIn(windowStart, windowEnd)
+                )
+            }
+            .filter { it.endMs > it.startMs }
+            .sortedBy { it.startMs }
+            .fold(mutableListOf<TimeRangeMs>()) { acc, range ->
+                val last = acc.lastOrNull()
+                if (last != null && range.startMs <= last.endMs) {
+                    acc[acc.lastIndex] = TimeRangeMs(last.startMs, maxOf(last.endMs, range.endMs))
+                } else {
+                    acc.add(range)
+                }
+                acc
+            }
+
+        val kept = mutableListOf<TimeRangeMs>()
+        var cursor = windowStart
+        for (cut in mergedCuts) {
+            if (cut.startMs > cursor) {
+                kept.add(TimeRangeMs(cursor, cut.startMs))
+            }
+            cursor = maxOf(cursor, cut.endMs)
+        }
+        if (cursor < windowEnd) {
+            kept.add(TimeRangeMs(cursor, windowEnd))
+        }
+        return kept
+    }
+
+    @OptIn(UnstableApi::class)
+    suspend fun exportEditedVideo(
+        context: Context,
+        inputUri: Uri,
+        outputFile: File,
+        totalDurationMs: Long,
+        trimStartMs: Long,
+        trimEndMs: Long,
+        cutRanges: List<TimeRangeMs>,
+        redactions: List<LocalRedactionBox>,
+        speedMultiplier: Float = 1.0f,
+        onProgress: (Int) -> Unit = {}
+    ): LocalVideoExportResult {
+        val keptSegments = computeKeptSegments(totalDurationMs, trimStartMs, trimEndMs, cutRanges)
+        require(keptSegments.isNotEmpty()) { "Cuts remove the entire video. Keep at least one segment." }
+
+        val safeSpeed = speedMultiplier.coerceIn(0.25f, 16f)
+        val keptDurationMs = (keptSegments.sumOf { it.durationMs } / safeSpeed).toLong().coerceAtLeast(100L)
+
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        val hasEffects = redactions.isNotEmpty() || safeSpeed != 1.0f
+        val isSingleClipTrimOnly = keptSegments.size == 1 && !hasEffects
+
+        val editedItems = keptSegments.map { seg ->
+            val clippedMediaItem = MediaItem.Builder()
+                .setUri(inputUri)
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(seg.startMs)
+                        .setEndPositionMs(seg.endMs)
+                        .build()
+                )
+                .build()
+
+            // Shift redaction timestamps into this clipped segment's local timeline [0..seg.durationMs]
+            val segBoxes = redactions.mapNotNull { box ->
+                val overlapStart = maxOf(box.startMs, seg.startMs)
+                val overlapEnd = minOf(box.endMs, seg.endMs)
+                if (overlapEnd <= overlapStart) null
+                else box.copy(
+                    startMs = ((overlapStart - seg.startMs) / safeSpeed).toLong(),
+                    endMs = ((overlapEnd - seg.startMs) / safeSpeed).toLong()
+                )
+            }
+
+            val builder = EditedMediaItem.Builder(clippedMediaItem)
+                .setRemoveAudio(true)
+
+            if (safeSpeed != 1.0f) {
+                val speedProvider = object : SpeedProvider {
+                    override fun getSpeed(presentationTimeUs: Long): Float = safeSpeed
+                    override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+                }
+                builder.setSpeed(speedProvider)
+                builder.setFrameRate(30)
+            }
+
+            if (segBoxes.isNotEmpty()) {
+                builder.setEffects(
+                    Effects(
+                        emptyList(),
+                        listOf(TimedRedactionGlEffect(segBoxes))
+                    )
+                )
+            }
+
+            builder.build()
+        }
+
+        val sequence = EditedMediaItemSequence.withVideoFrom(editedItems)
+        val composition = Composition.Builder(sequence)
+            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+            .build()
+
+        return suspendCancellableCoroutine { cont ->
+            val mainHandler = Handler(Looper.getMainLooper())
+            val progressHolder = ProgressHolder()
+            var transformerRef: Transformer? = null
+            var finished = false
+
+            val pollRunnable = object : Runnable {
+                override fun run() {
+                    if (finished) return
+                    val t = transformerRef ?: return
+                    when (t.getProgress(progressHolder)) {
+                        Transformer.PROGRESS_STATE_AVAILABLE -> {
+                            onProgress(progressHolder.progress.coerceIn(0, 99))
+                            mainHandler.postDelayed(this, 200L)
+                        }
+                        Transformer.PROGRESS_STATE_WAITING_FOR_AVAILABILITY -> {
+                            mainHandler.postDelayed(this, 200L)
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            val listener = object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                    if (finished) return
+                    finished = true
+                    mainHandler.removeCallbacks(pollRunnable)
+                    onProgress(100)
+                    cont.resume(
+                        LocalVideoExportResult(
+                            outputFile = outputFile,
+                            keptDurationMs = keptDurationMs,
+                            fileSizeBytes = outputFile.length()
+                        )
+                    )
+                }
+
+                override fun onError(
+                    composition: Composition,
+                    exportResult: ExportResult,
+                    exportException: ExportException
+                ) {
+                    if (finished) return
+                    finished = true
+                    mainHandler.removeCallbacks(pollRunnable)
+                    if (outputFile.exists()) outputFile.delete()
+                    cont.resumeWithException(exportException)
+                }
+            }
+
+            mainHandler.post {
+                try {
+                    val encoderSettings = VideoEncoderSettings.Builder()
+                        .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                        .setRepeatPreviousFrameIntervalUs(100_000L)
+                        .build()
+
+                    val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
+                        .setRequestedVideoEncoderSettings(encoderSettings)
+                        .setEnableFallback(true)
+                        .setEnableCodecDbLite(true)
+                        .build()
+
+                    val muxerFactory = InAppMp4Muxer.Factory()
+                        .setAttemptStreamableOutputEnabled(true)
+
+                    val transformer = Transformer.Builder(context.applicationContext)
+                        .setLooper(Looper.getMainLooper())
+                        .setVideoMimeType(MimeTypes.VIDEO_H264)
+                        .setEncoderFactory(encoderFactory)
+                        .setMuxerFactory(muxerFactory)
+                        .setMaxDelayBetweenMuxerSamplesMs(30_000L)
+                        .experimentalSetMaxFramesInEncoder(4)
+                        .apply {
+                            if (isSingleClipTrimOnly) {
+                                experimentalSetTrimOptimizationEnabled(true)
+                            }
+                        }
+                        .addListener(listener)
+                        .build()
+
+                    transformerRef = transformer
+                    transformer.start(composition, outputFile.absolutePath)
+                    mainHandler.postDelayed(pollRunnable, 200L)
+                } catch (t: Throwable) {
+                    if (!finished) {
+                        finished = true
+                        cont.resumeWithException(t)
+                    }
+                }
+            }
+
+            cont.invokeOnCancellation {
+                finished = true
+                mainHandler.post {
+                    mainHandler.removeCallbacks(pollRunnable)
+                    runCatching { transformerRef?.cancel() }
+                    transformerRef = null
+                    if (outputFile.exists()) outputFile.delete()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class TimedRedactionGlEffect(
+    private val boxes: List<LocalRedactionBox>
+) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        TimedRedactionShaderProgram(useHdr, boxes)
+}
+
+@OptIn(UnstableApi::class)
+private class TimedRedactionShaderProgram(
+    useHdr: Boolean,
+    private val boxes: List<LocalRedactionBox>
+) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ 1) {
+
+    private var frameWidth = 1
+    private var frameHeight = 1
+
+    private val glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).apply {
+        setBufferAttribute(
+            "aFramePosition",
+            GlUtil.getNormalizedCoordinateBounds(),
+            GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+        )
+        val identity = GlUtil.create4x4IdentityMatrix()
+        setFloatsUniform("uTransformationMatrix", identity)
+        setFloatsUniform("uTexTransformationMatrix", identity)
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        frameWidth = inputWidth.coerceAtLeast(1)
+        frameHeight = inputHeight.coerceAtLeast(1)
+        return Size(frameWidth, frameHeight)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        val timeMs = presentationTimeUs / 1000L
+        val active = boxes.filter { timeMs in it.startMs..it.endMs }.take(MAX_BOXES)
+
+        val rectData = FloatArray(MAX_BOXES * 4)
+        val styleData = FloatArray(MAX_BOXES)
+        active.forEachIndexed { idx, box ->
+            val base = idx * 4
+            // Flip Y from Compose top-left [0..1] to OpenGL UV bottom-left [0..1]
+            rectData[base] = box.left.coerceIn(0f, 1f)
+            rectData[base + 1] = (1f - box.bottom).coerceIn(0f, 1f)
+            rectData[base + 2] = box.right.coerceIn(0f, 1f)
+            rectData[base + 3] = (1f - box.top).coerceIn(0f, 1f)
+            styleData[idx] = if (box.style == RedactionStyle.SOLID_BLACK) 1f else 0f
+        }
+
+        glProgram.use()
+        glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+        glProgram.setIntUniform("uBoxCount", active.size)
+        glProgram.setFloatsUniform("uBoxes", rectData)
+        glProgram.setFloatsUniform("uStyles", styleData)
+        glProgram.setFloatsUniform("uResolution", floatArrayOf(frameWidth.toFloat(), frameHeight.toFloat()))
+        glProgram.setFloatUniform("uPixelSize", 18f)
+        glProgram.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    override fun release() {
+        super.release()
+        glProgram.delete()
+    }
+
+    companion object {
+        private const val MAX_BOXES = 16
+
+        private const val VERTEX_SHADER = """
+            attribute vec4 aFramePosition;
+            uniform mat4 uTransformationMatrix;
+            uniform mat4 uTexTransformationMatrix;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                gl_Position = uTransformationMatrix * aFramePosition;
+                vec4 texCoord = vec4(aFramePosition.x * 0.5 + 0.5, aFramePosition.y * 0.5 + 0.5, 0.0, 1.0);
+                vTexSamplingCoord = (uTexTransformationMatrix * texCoord).xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uTexSampler;
+            uniform int uBoxCount;
+            uniform vec4 uBoxes[16];
+            uniform float uStyles[16];
+            uniform vec2 uResolution;
+            uniform float uPixelSize;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                vec2 uv = vTexSamplingCoord;
+                for (int i = 0; i < 16; i++) {
+                    if (i >= uBoxCount) break;
+                    vec4 b = uBoxes[i];
+                    if (uv.x >= b.x && uv.x <= b.z && uv.y >= b.y && uv.y <= b.w) {
+                        if (uStyles[i] > 0.5) {
+                            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                            return;
+                        }
+                        vec2 stepUv = vec2(uPixelSize) / uResolution;
+                        uv = (floor(uv / stepUv) + 0.5) * stepUv;
+                        uv = clamp(uv, b.xy, b.zw);
+                        break;
+                    }
+                }
+                gl_FragColor = texture2D(uTexSampler, uv);
+            }
+        """
+    }
+}

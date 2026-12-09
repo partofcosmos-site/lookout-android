@@ -314,6 +314,7 @@ object LocalTimelapseEncoder {
                 }
             }
 
+            var submittedFrames = 0
             for (frameFile in frames) {
                 val bmp = BitmapFactory.decodeFile(frameFile.absolutePath) ?: continue
                 try {
@@ -333,6 +334,7 @@ object LocalTimelapseEncoder {
                         } finally {
                             surface.unlockCanvasAndPost(canvas)
                         }
+                        submittedFrames++
                         drainEncoder(endOfStream = false)
                         Thread.sleep(20L)
                     }
@@ -341,7 +343,18 @@ object LocalTimelapseEncoder {
                 }
             }
 
-            drainEncoder(endOfStream = true)
+            if (submittedFrames > 0) {
+                drainEncoder(endOfStream = true)
+            }
+
+            if (muxerStarted) {
+                try {
+                    muxer?.stop()
+                    muxerStarted = false
+                } catch (_: Throwable) {
+                    return@withContext null
+                }
+            }
 
             if (!outputFile.exists() || outputFile.length() == 0L || writtenSamples == 0L) return@withContext null
 

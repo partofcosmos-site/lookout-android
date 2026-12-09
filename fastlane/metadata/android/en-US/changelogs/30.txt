@@ -1,0 +1,3 @@
+- Android 17 Shizuku shell-context virtual display fallback and Exynos MediaCodec teardown hardening
+- Keystore AES-256-GCM encryption for paired Lapse device tokens and PKCE verifiers
+- Hardened WebView intent:// handling, HTTPS-only GitHub auto-updater, and Locale.ROOT frame sorting

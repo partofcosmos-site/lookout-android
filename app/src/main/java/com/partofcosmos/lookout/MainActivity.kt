@@ -108,6 +108,7 @@ import com.partofcosmos.lookout.capture.HackatimeTracker
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.capture.LookoutCaptureService
 import com.partofcosmos.lookout.capture.RecorderUiState
+import com.partofcosmos.lookout.shizuku.ShizukuCaptureManager
 import com.partofcosmos.lookout.capture.OverlayConfig
 import com.partofcosmos.lookout.capture.OverlaySize
 import com.partofcosmos.lookout.capture.OverlayTheme
@@ -128,6 +129,8 @@ import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
 import com.partofcosmos.lookout.ui.HackatimeSetupDialog
 import com.partofcosmos.lookout.ui.InAppVideoPlayerDialog
+import com.partofcosmos.lookout.ui.VideoEditorDialog
+import com.partofcosmos.lookout.ui.VideoEditorTarget
 import com.partofcosmos.lookout.ui.InAppWebSheet
 import com.partofcosmos.lookout.ui.LegalDocument
 import com.partofcosmos.lookout.ui.LegalDocumentDialog
@@ -280,10 +283,11 @@ private fun LookoutAppRoot(
     val incomingPair by incomingPairCallbackFlow.collectAsState()
     val incomingOverlayAction by incomingOverlayActionFlow.collectAsState()
 
+    val uiPrefs = remember { context.getSharedPreferences("lookout_ui_prefs", Context.MODE_PRIVATE) }
     var activeTab by remember { mutableStateOf(MainTab.RECORD) }
     var source by remember { mutableStateOf(SourceKind.SCREEN) }
     var recordToCloud by remember { mutableStateOf(true) }
-    var singleAppCapture by remember { mutableStateOf(false) }
+    var singleAppCapture by remember { mutableStateOf(uiPrefs.getBoolean("single_app_capture", true)) }
     var localIntervalSec by remember { mutableIntStateOf(5) }
     var programs by remember { mutableStateOf(listOf(FALLBACK_LAPSE)) }
     var linkedPrograms by remember { mutableStateOf(pairingManager.getLinkedPrograms()) }
@@ -314,11 +318,27 @@ private fun LookoutAppRoot(
             toastMsg = null
         }
     }
-    val uiPrefs = remember { context.getSharedPreferences("lookout_ui_prefs", Context.MODE_PRIVATE) }
+    LaunchedEffect(state.status, state.token, state.editHoldUntil, state.localMp4Path, pendingEditToken) {
+        val wantTok = pendingEditToken ?: return@LaunchedEffect
+        if (state.token == wantTok && state.status != SessionLifecycleStatus.ACTIVE && state.status != SessionLifecycleStatus.PAUSED) {
+            val localFile = state.localMp4Path?.let { File(it) }?.takeIf { it.exists() }
+            if (!state.isLocalMode && !state.editHoldUntil.isNullOrBlank()) {
+                pendingEditToken = null
+                editorTarget = VideoEditorTarget.CloudSession("Edit Cloud Timelapse", state.token)
+            } else if (localFile != null) {
+                pendingEditToken = null
+                editorTarget = VideoEditorTarget.LocalFile("Edit Timelapse", localFile)
+            } else if (state.status == SessionLifecycleStatus.COMPLETE || state.status == SessionLifecycleStatus.STOPPED || state.status == SessionLifecycleStatus.FAILED) {
+                pendingEditToken = null
+            }
+        }
+    }
     var onboardingDone by remember { mutableStateOf(uiPrefs.getBoolean("onboarding_done", false)) }
     var webSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
     var nativePublishTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
+    var editorTarget by remember { mutableStateOf<VideoEditorTarget?>(null) }
+    var pendingEditToken by remember { mutableStateOf<String?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showHackatimeDialog by remember { mutableStateOf(false) }
     val hackatimeLive by HackatimeTracker.liveState.collectAsState()
@@ -411,9 +431,33 @@ private fun LookoutAppRoot(
         pendingToken = token
         pendingLaunchPkg = launchPkg
         if (source == SourceKind.SCREEN || !launchPkg.isNullOrBlank()) {
+            if (!singleAppCapture && ShizukuCaptureManager.isAvailableAndGranted()) {
+                pendingToken = null
+                pendingLaunchPkg = null
+                val intent = Intent(context, LookoutCaptureService::class.java).apply {
+                    action = LookoutCaptureService.ACTION_START_SCREEN_SHIZUKU
+                    putExtra(LookoutCaptureService.EXTRA_TOKEN, token)
+                    putExtra(LookoutCaptureService.EXTRA_LOCAL_INTERVAL_SEC, localIntervalSec)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+                showToast("Recording via Shizuku")
+                if (!launchPkg.isNullOrBlank()) {
+                    context.packageManager.getLaunchIntentForPackage(launchPkg)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(it) }
+                    }
+                }
+                return
+            }
             val mpm = context.getSystemService(MediaProjectionManager::class.java)
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !singleAppCapture) {
-                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val cfg = if (singleAppCapture) {
+                    MediaProjectionConfig.createConfigForUserChoice()
+                } else {
+                    MediaProjectionConfig.createConfigForDefaultDisplay()
+                }
+                mpm.createScreenCaptureIntent(cfg)
             } else {
                 mpm.createScreenCaptureIntent()
             }
@@ -718,6 +762,12 @@ private fun LookoutAppRoot(
                     }
                 }
             },
+            onEditVideo = localFile?.let { file ->
+                {
+                    playerData = null
+                    editorTarget = VideoEditorTarget.LocalFile(title, file)
+                }
+            },
             onShareVideo = localFile?.let { file ->
                 {
                     val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -730,6 +780,28 @@ private fun LookoutAppRoot(
                 }
             },
             onDismiss = { playerData = null }
+        )
+    }
+
+    editorTarget?.let { target ->
+        VideoEditorDialog(
+            target = target,
+            api = api,
+            onLocalExported = { exportedFile ->
+                LookoutCaptureService.updateLocalMp4Path(exportedFile.absolutePath)
+                editorTarget = null
+                playerData = Triple("Edited Timelapse", Uri.fromFile(exportedFile), exportedFile)
+                showToast("Exported edited MP4")
+            },
+            onCloudCompiled = { resp ->
+                editorTarget = null
+                showToast(
+                    if (resp.compiling) "Compiling edited timelapse on Lookout..."
+                    else "Published edited timelapse!"
+                )
+            },
+            onShowMessage = { msg -> showToast(msg) },
+            onDismiss = { editorTarget = null }
         )
     }
 
@@ -801,6 +873,24 @@ private fun LookoutAppRoot(
                         LookoutCaptureService.sendCommand(context, action)
                     },
                     onStop = { LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP) },
+                    onStopAndEdit = {
+                        pendingEditToken = state.token
+                        LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP_AND_EDIT)
+                        showToast("Stopping & opening Studio Editor...")
+                    },
+                    onEdit = {
+                        val localPath = state.localMp4Path
+                        val localFile = localPath?.let { File(it) }?.takeIf { it.exists() }
+                        if (!state.isLocalMode && !state.editHoldUntil.isNullOrBlank() && state.token.isNotBlank()) {
+                            editorTarget = VideoEditorTarget.CloudSession("Edit Cloud Timelapse", state.token)
+                        } else if (localFile != null) {
+                            editorTarget = VideoEditorTarget.LocalFile("Edit Timelapse", localFile)
+                        } else if (!state.isLocalMode && state.token.isNotBlank()) {
+                            editorTarget = VideoEditorTarget.CloudSession("Edit Cloud Timelapse", state.token)
+                        } else {
+                            showToast("No editable video available yet")
+                        }
+                    },
                     onDiscard = { showDiscardDialog = true },
                     onWatch = {
                         val localPath = state.localMp4Path
@@ -850,6 +940,17 @@ private fun LookoutAppRoot(
                             val f = File(v)
                             if (f.exists()) playerData = Triple(s.programName, Uri.fromFile(f), f)
                             else showToast("Local file no longer exists")
+                        }
+                    },
+                    onEdit = { s ->
+                        val v = s.videoUrl
+                        val localFile = if (!v.isNullOrBlank() && !v.startsWith("http")) File(v).takeIf { it.exists() } else null
+                        if (localFile != null) {
+                            editorTarget = VideoEditorTarget.LocalFile("Edit ${s.programName}", localFile)
+                        } else if (!LookoutApiClient.isLocalToken(s.token)) {
+                            editorTarget = VideoEditorTarget.CloudSession("Edit ${s.programName}", s.token)
+                        } else {
+                            showToast("Local video file not found")
                         }
                     },
                     onPublish = { s ->
@@ -904,7 +1005,10 @@ private fun LookoutAppRoot(
                         }
                     },
                     singleAppCapture = singleAppCapture,
-                    onToggleSingleApp = { singleAppCapture = it },
+                    onToggleSingleApp = { enabled ->
+                        singleAppCapture = enabled
+                        uiPrefs.edit().putBoolean("single_app_capture", enabled).apply()
+                    },
                     localIntervalSec = localIntervalSec,
                     onSelectInterval = { localIntervalSec = it },
                     manualInput = manualInput,
@@ -1068,6 +1172,8 @@ private fun RecordScreen(
     onStart: () -> Unit,
     onPauseResume: () -> Unit,
     onStop: () -> Unit,
+    onStopAndEdit: () -> Unit,
+    onEdit: () -> Unit,
     onDiscard: () -> Unit,
     onWatch: () -> Unit,
     onPublish: () -> Unit,
@@ -1094,6 +1200,23 @@ private fun RecordScreen(
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
+        // Inline capture error banner when service reports lastError
+        val serviceError = state.lastError
+        if (!serviceError.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0x26E53935),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = serviceError,
+                    color = Color(0xFFFFB4AB),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+        }
+
         // 1. Hero Timer & Preview Surface (clean, borderless tonal card)
         Surface(
             shape = RoundedCornerShape(24.dp),
@@ -1258,6 +1381,15 @@ private fun RecordScreen(
                                 modifier = Modifier.weight(1f)
                             ) { Text("Watch MP4", fontWeight = FontWeight.Bold) }
                         }
+                        if (state.localMp4Path != null || !state.editHoldUntil.isNullOrBlank() || (!state.isLocalMode && state.token.isNotBlank())) {
+                            Button(
+                                onClick = onEdit,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Crimson, contentColor = Color.White),
+                                contentPadding = PaddingValues(vertical = 13.dp),
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Edit Video", fontWeight = FontWeight.Bold) }
+                        }
                         if (state.localMp4Path != null) {
                             Button(
                                 onClick = onSaveGallery,
@@ -1374,6 +1506,15 @@ private fun RecordScreen(
                 ) {
                     Text("Stop", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
+            }
+            Button(
+                onClick = onStopAndEdit,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
+                contentPadding = PaddingValues(vertical = 13.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Stop & Open Video Editor (Trim / Blur / Cut)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
             TextButton(
                 onClick = onDiscard,
@@ -1520,6 +1661,7 @@ private fun AppsScreen(
 private fun LibraryScreen(
     sessions: List<SavedSession>,
     onWatch: (SavedSession) -> Unit,
+    onEdit: (SavedSession) -> Unit,
     onPublish: (SavedSession) -> Unit,
     onCopy: (SavedSession) -> Unit,
     onDelete: (SavedSession) -> Unit
@@ -1570,6 +1712,15 @@ private fun LibraryScreen(
                             modifier = Modifier.clickable { onWatch(s) }
                         ) {
                             Text("Watch", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                        }
+                    }
+                    if (s.videoUrl != null || !LookoutApiClient.isLocalToken(s.token)) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = CalmTheme.Crimson,
+                            modifier = Modifier.clickable { onEdit(s) }
+                        ) {
+                            Text("Edit", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
                         }
                     }
                     if (s.panelUrl != null || s.redirectUrl != null) {

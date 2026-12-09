@@ -5,8 +5,11 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import java.nio.charset.StandardCharsets
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -86,8 +89,14 @@ object SecureTokenStore {
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
             String(cipher.doFinal(ct), StandardCharsets.UTF_8)
-        }.onFailure {
-            prefs.edit().remove(key).apply()
+        }.onFailure { err ->
+            val unrecoverable = err is AEADBadTagException ||
+                err is KeyPermanentlyInvalidatedException ||
+                err is InvalidKeyException ||
+                err is IllegalArgumentException
+            if (unrecoverable) {
+                prefs.edit().remove(key).apply()
+            }
         }.getOrNull()
     }
 

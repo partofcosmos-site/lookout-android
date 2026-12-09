@@ -74,6 +74,7 @@ fun InAppVideoPlayerDialog(
     videoUri: Uri,
     subtitle: String,
     canSaveToGallery: Boolean,
+    onEditVideo: (() -> Unit)? = null,
     onSaveToGallery: (() -> Unit)? = null,
     onShareVideo: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)? = null,
@@ -182,6 +183,11 @@ fun InAppVideoPlayerDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+                if (onEditVideo != null) {
+                    TextButton(onClick = onEditVideo) {
+                        Text("Edit", color = CalmTheme.Crimson, fontWeight = FontWeight.Bold)
+                    }
                 }
                 TextButton(onClick = onDismiss) {
                     Text("Close", color = CalmTheme.InkSecondary, fontWeight = FontWeight.SemiBold)

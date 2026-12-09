@@ -5,6 +5,7 @@ import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
+import java.util.Locale
 import java.nio.file.StandardCopyOption
 
 data class SessionCheckpoint(
@@ -40,7 +41,7 @@ object SessionStorage {
         File(sessionsRoot(context), sanitizeToken(token)).apply { mkdirs() }
 
     fun frameFile(sessionDir: File, frameIndex: Int): File =
-        File(sessionDir, String.format("frame_%06d.jpg", frameIndex))
+        File(sessionDir, String.format(Locale.ROOT, "frame_%06d.jpg", frameIndex))
 
     fun listFramesSorted(sessionDir: File): List<File> {
         val raw = sessionDir.listFiles { f ->

@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout.protocol
 
+import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.min
 
@@ -87,9 +88,9 @@ class SessionTimerRatchet(
             val m = (safe % 3600) / 60
             val s = safe % 60
             return if (h > 0) {
-                String.format("%d:%02d:%02d", h, m, s)
+                String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s)
             } else {
-                String.format("%02d:%02d", m, s)
+                String.format(Locale.ROOT, "%02d:%02d", m, s)
             }
         }
     }

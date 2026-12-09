@@ -2,6 +2,9 @@ package com.partofcosmos.lookout.update
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -69,8 +72,17 @@ class GitHubAutoUpdater(
 
     suspend fun downloadAndTriggerInstall(context: Context, update: ReleaseUpdate): File =
         withContext(Dispatchers.IO) {
+            val uri = Uri.parse(update.apkDownloadUrl)
+            val host = uri.host?.lowercase().orEmpty()
+            val allowedHost = host == "github.com" ||
+                host == "objects.githubusercontent.com" ||
+                host == "release-assets.githubusercontent.com"
+            if (!uri.scheme.equals("https", ignoreCase = true) || !allowedHost) {
+                throw IOException("Blocked untrusted APK download host: $host")
+            }
+            val safeTag = update.versionTag.removePrefix("v").replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
             val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val apkFile = File(outDir, "lookout-android-${update.versionTag.removePrefix("v")}.apk")
+            val apkFile = File(outDir, "lookout-android-$safeTag.apk")
             val req = Request.Builder()
                 .url(update.apkDownloadUrl)
                 .header("User-Agent", "Lookout-Android-Updater")
@@ -88,6 +100,14 @@ class GitHubAutoUpdater(
                 "${context.packageName}.fileprovider",
                 apkFile
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(permIntent)
+                return@withContext apkFile
+            }
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

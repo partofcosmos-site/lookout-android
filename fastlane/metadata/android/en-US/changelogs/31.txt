@@ -1,0 +1,3 @@
+v3.1.0 — Studio Video Editor & Single-App Capture
+- Added built-in Studio Video Editor supporting both official Lookout pre-publication cloud editing (edit-hold, cuts, 16px pixelation masks, 30s lease heartbeat, and cloud compile) and on-device Media3 1.11.1 hardware MP4 editing (trim, middle-cuts, blur/black-box redaction masks, 0.5x–8x speed, undo/redo, gallery save).
+- Fixed Android 14–17 / One UI 9 "Share one app — Not supported by the app" by enabling MediaProjectionConfig.createConfigForUserChoice() by default and adding onCapturedContentResize() + onCapturedContentVisibilityChanged() lifecycle support.

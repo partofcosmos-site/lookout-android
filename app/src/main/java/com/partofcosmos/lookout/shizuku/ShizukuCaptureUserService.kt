@@ -59,15 +59,15 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
         synchronized(lock) {
             releaseLocked()
             return try {
-                val method: Method = DisplayManager::class.java.getMethod(
-                    "createVirtualDisplay",
-                    String::class.java,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    Surface::class.java
-                )
                 val vd = runCatching {
+                    val method: Method = DisplayManager::class.java.getMethod(
+                        "createVirtualDisplay",
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Surface::class.java
+                    )
                     method.invoke(
                         null,
                         "LookoutShizukuMirror",
@@ -121,17 +121,22 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
     private fun createShellBoundVirtualDisplay(width: Int, height: Int, surface: Surface): VirtualDisplay? {
         val base = hostContext ?: return null
         return runCatching {
-            val shellCtx = object : ContextWrapper(base) {
-                override fun getPackageName(): String = "com.android.shell"
-                override fun getOpPackageName(): String = "com.android.shell"
+            val shellCtx = runCatching {
+                base.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
+            }.getOrElse {
+                object : ContextWrapper(base) {
+                    override fun getPackageName(): String = "com.android.shell"
+                    override fun getOpPackageName(): String = "com.android.shell"
+                }
             }
             val dm = shellCtx.getSystemService(DisplayManager::class.java) ?: return null
+            val densityDpi = base.resources?.displayMetrics?.densityDpi?.coerceAtLeast(160) ?: 320
             val safeFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
             dm.createVirtualDisplay(
                 "LookoutShizukuMirror",
                 width,
                 height,
-                320,
+                densityDpi,
                 surface,
                 safeFlags
             )
