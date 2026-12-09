@@ -88,7 +88,7 @@ class LookoutEditorTest {
                 .setResponseCode(200)
                 .setBody(
                     """{
-                      "units":[{"id":"u0","kind":"screenshot","duration":1.0,"videoStart":0.0,"videoEnd":1.0,"tracked":60}],
+                      "units":[{"capturedAt":"2026-12-09T10:00:00Z","screenshotId":"s0","frameCount":1}],
                       "cuts":[],
                       "masks":[],
                       "editable":true,
@@ -104,6 +104,7 @@ class LookoutEditorTest {
         assertEquals(1, unitsResp.units.size)
         assertEquals(5, unitsResp.recompilesRemaining)
         assertEquals("https://cdn.example.com/orig.mp4", unitsResp.originalVideoUrl)
+        assertEquals("/api/sessions/tok_edit_1/units", server.takeRequest().path)
 
         // 3. POST /editing heartbeat
         server.enqueue(
@@ -114,21 +115,22 @@ class LookoutEditorTest {
         val hb = api.renewEditHold("tok_edit_1")
         assertEquals("2026-12-09T11:02:00Z", hb.editHoldUntil)
         assertTrue(hb.held)
+        assertEquals("/api/sessions/tok_edit_1/editing", server.takeRequest().path)
 
         // 4. PUT /cuts
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"cuts":[{"start":"u1","end":"u2"}],"masks":[],"unitsTotal":10,"unitsCut":2,"trackedSeconds":480,"uncutTrackedSeconds":600}""")
+                .setBody("""{"cuts":[{"start":"2026-12-09T10:01:00Z","end":"2026-12-09T10:02:00Z"}],"masks":[],"unitsTotal":10,"unitsCut":2,"trackedSeconds":480,"uncutTrackedSeconds":600}""")
         )
         val putResp = api.putSessionEdits(
             token = "tok_edit_1",
-            cuts = listOf(CutInterval("u1", "u2")),
+            cuts = listOf(CutInterval("2026-12-09T10:01:00Z", "2026-12-09T10:02:00Z")),
             masks = listOf(
                 MaskRegion(
                     id = "m1",
-                    start = "u0",
-                    end = "u5",
+                    start = "2026-12-09T10:00:00Z",
+                    end = "2026-12-09T10:05:00Z",
                     startSec = 0.0,
                     endSec = 5.0,
                     x = 0.1,
@@ -153,5 +155,6 @@ class LookoutEditorTest {
         val comp = api.compileSession("tok_edit_1")
         assertFalse(comp.instant)
         assertEquals(4, comp.recompilesRemaining)
+        assertEquals("/api/sessions/tok_edit_1/compile", server.takeRequest().path)
     }
 }
