@@ -1,0 +1,2 @@
+- Overhauled Video Editor: TextureView + SEEK_CLOSEST live frame scrubbing, real-time speed preview, direct-manipulation filmstrip with draggable trim handles, precision frame nudges (-1s/-0.1s/+0.1s/+1s), 4-corner + drag-to-draw blur/black-box redaction masks, interactive Crop & 90° Rotate with aspect presets, and automatic Media3 trim fallback.
+- Fixed "HTTP 404: no draft for that panel" when publishing from Library/Local Editor: NativePublishDialog now automatically finalizes edit-held Lookout sessions and waits for Lapse to create the draft.

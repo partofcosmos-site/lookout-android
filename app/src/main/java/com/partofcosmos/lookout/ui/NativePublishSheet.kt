@@ -46,12 +46,18 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LapsePublishResult
+import com.partofcosmos.lookout.protocol.LookoutApiClient
+import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * 100% Native Publish-to-Lapse Dialog with:
+ * - Self-healing 404 "no draft for that panel" recovery: if the Lookout session is still in
+ *   edit-hold or hasn't finished compiling into a Lapse draft yet, automatically triggers
+ *   Lookout /compile and polls until Lapse creates the draft.
  * - Parallel panelInfo + Hackatime projects fetch with retry.
  * - Unmistakable visual badge showing whether time will be added to an EXISTING Hackatime project
  *   or will CREATE A BRAND-NEW Hackatime project.
@@ -62,6 +68,8 @@ fun NativePublishDialog(
     panelToken: String,
     fallbackWebUrl: String?,
     configuredProject: String = "",
+    sessionToken: String? = null,
+    lookoutApi: LookoutApiClient? = null,
     onPublished: (LapsePublishResult) -> Unit,
     onOpenWebFallback: (String) -> Unit,
     onCopyUrl: (String) -> Unit,
@@ -70,9 +78,12 @@ fun NativePublishDialog(
     val scope = rememberCoroutineScope()
     val client = remember { LapsePanelClient() }
 
+    var activePanelToken by remember(panelToken) { mutableStateOf(panelToken) }
     var isLoading by remember { mutableStateOf(true) }
+    var loadingMessage by remember { mutableStateOf("Loading Hackatime projects...") }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var draftMissingPermanently by remember { mutableStateOf(false) }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
     var title by remember { mutableStateOf("") }
@@ -87,16 +98,63 @@ fun NativePublishDialog(
 
     LaunchedEffect(panelToken, reloadNonce) {
         isLoading = true
+        loadingMessage = "Loading Hackatime projects..."
         errorMsg = null
-        runCatching {
-            coroutineScope {
-                val infoDeferred = async { client.fetchPanelInfo(panelToken) }
-                val projsDeferred = async {
-                    runCatching { client.fetchHackatimeProjects(panelToken) }.getOrDefault(emptyList())
-                }
-                infoDeferred.await() to projsDeferred.await()
+        draftMissingPermanently = false
+        var currentToken = activePanelToken
+
+        suspend fun loadPanel(tok: String) = coroutineScope {
+            val infoDeferred = async { client.fetchPanelInfo(tok) }
+            val projsDeferred = async {
+                runCatching { client.fetchHackatimeProjects(tok) }.getOrDefault(emptyList())
             }
-        }.onSuccess { (info, projs) ->
+            infoDeferred.await() to projsDeferred.await()
+        }
+
+        var loaded = runCatching { loadPanel(currentToken) }
+
+        // Auto-recover when Lapse returns 404 "no draft for that panel" (e.g. session stuck in Lookout edit-hold)
+        val initialErr = loaded.exceptionOrNull()?.message.orEmpty()
+        if (loaded.isFailure &&
+            (initialErr.contains("404") || initialErr.contains("no draft", ignoreCase = true)) &&
+            !sessionToken.isNullOrBlank() &&
+            lookoutApi != null
+        ) {
+            loadingMessage = "Finalizing Lookout session for Lapse..."
+            val sessionInfo = runCatching { lookoutApi.getSession(sessionToken) }.getOrNull()
+            if (sessionInfo != null) {
+                val refreshedTok = LapsePanelClient.extractPanelToken(sessionInfo.panelUrl)
+                    ?: LapsePanelClient.extractPanelToken(sessionInfo.redirectUrl)
+                if (!refreshedTok.isNullOrBlank()) {
+                    currentToken = refreshedTok
+                    activePanelToken = refreshedTok
+                }
+                if (sessionInfo.status == SessionLifecycleStatus.STOPPED ||
+                    sessionInfo.status == SessionLifecycleStatus.ACTIVE ||
+                    sessionInfo.status == SessionLifecycleStatus.PAUSED
+                ) {
+                    val comp = runCatching { lookoutApi.compileSession(sessionToken) }.getOrNull()
+                    val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
+                        ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
+                    if (!compTok.isNullOrBlank()) {
+                        currentToken = compTok
+                        activePanelToken = compTok
+                    }
+                }
+                // Poll Lapse panel up to 8 times (16s) while Lookout finishes pushing the draft
+                for (attempt in 1..8) {
+                    delay(2_000L)
+                    loadingMessage = "Waiting for Lapse draft ($attempt/8)..."
+                    val retryRes = runCatching { loadPanel(currentToken) }
+                    if (retryRes.isSuccess) {
+                        loaded = retryRes
+                        break
+                    }
+                }
+            }
+        }
+
+        loaded.onSuccess { (info, projs) ->
             handle = info.handle
             hackatimeLinked = info.hackatimeLinked
             alreadySubmitted = info.alreadySubmitted
@@ -110,7 +168,13 @@ fun NativePublishDialog(
                 selectedProject = matched ?: configured.ifBlank { projs.firstOrNull().orEmpty() }
             }
         }.onFailure { err ->
-            errorMsg = err.message ?: "Failed to load Lapse publish panel"
+            val msg = err.message ?: "Failed to load Lapse publish panel"
+            if (msg.contains("404") || msg.contains("no draft", ignoreCase = true)) {
+                draftMissingPermanently = true
+                errorMsg = "Lapse has no active draft for this session (it may already be published, expired, or still compiling on Lookout)."
+            } else {
+                errorMsg = msg
+            }
         }
         isLoading = false
     }
@@ -165,7 +229,7 @@ fun NativePublishDialog(
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(color = Color(0xFFEC3750), strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-                            Text("Loading Hackatime projects...", color = Color(0xFF9398AA), fontSize = 13.sp)
+                            Text(loadingMessage, color = Color(0xFF9398AA), fontSize = 13.sp)
                         }
                     }
                 } else if (publishResult != null) {
@@ -387,14 +451,14 @@ fun NativePublishDialog(
                     val finalProject = (matchedExisting ?: trimmedProject).takeIf { it.isNotBlank() }
 
                     Button(
-                        enabled = !isSubmitting && title.trim().length >= 2,
+                        enabled = !isSubmitting && !draftMissingPermanently && title.trim().length >= 2,
                         onClick = {
                             scope.launch {
                                 isSubmitting = true
                                 errorMsg = null
                                 runCatching {
                                     client.publishTimelapse(
-                                        panelToken = panelToken,
+                                        panelToken = activePanelToken,
                                         name = title.trim(),
                                         description = description.trim(),
                                         visibility = visibility,

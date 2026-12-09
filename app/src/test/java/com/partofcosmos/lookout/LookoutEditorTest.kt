@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout
 
 import com.partofcosmos.lookout.editor.LocalVideoEditorEngine
+import com.partofcosmos.lookout.editor.NormalizedCropRect
 import com.partofcosmos.lookout.editor.TimeRangeMs
 import com.partofcosmos.lookout.protocol.CutInterval
 import com.partofcosmos.lookout.protocol.LookoutApiClient
@@ -62,6 +63,31 @@ class LookoutEditorTest {
             cutRanges = listOf(TimeRangeMs(0L, 10_000L))
         )
         assertTrue(kept.isEmpty())
+    }
+
+    @Test
+    fun cropAndRotationHelpers_convertComposeCoordsToMedia3NdcAndCcwDegrees() {
+        assertTrue(NormalizedCropRect.FULL.isFullFrame)
+        val fullNdc = LocalVideoEditorEngine.toMedia3CropNdc(NormalizedCropRect.FULL)
+        assertEquals(-1f, fullNdc[0], 0.001f)
+        assertEquals(1f, fullNdc[1], 0.001f)
+        assertEquals(-1f, fullNdc[2], 0.001f)
+        assertEquals(1f, fullNdc[3], 0.001f)
+
+        // Top-left quarter [0..0.5, 0..0.5] -> left=-1, right=0, bottom=0, top=1
+        val topLeft = NormalizedCropRect(0f, 0f, 0.5f, 0.5f)
+        assertFalse(topLeft.isFullFrame)
+        val tlNdc = LocalVideoEditorEngine.toMedia3CropNdc(topLeft)
+        assertEquals(-1f, tlNdc[0], 0.001f)
+        assertEquals(0f, tlNdc[1], 0.001f)
+        assertEquals(0f, tlNdc[2], 0.001f)
+        assertEquals(1f, tlNdc[3], 0.001f)
+
+        // Clockwise 90° UI rotation -> 270° CCW in OpenGL/Media3
+        assertEquals(0f, LocalVideoEditorEngine.toMedia3CcwRotationDegrees(0), 0.001f)
+        assertEquals(270f, LocalVideoEditorEngine.toMedia3CcwRotationDegrees(90), 0.001f)
+        assertEquals(180f, LocalVideoEditorEngine.toMedia3CcwRotationDegrees(180), 0.001f)
+        assertEquals(90f, LocalVideoEditorEngine.toMedia3CcwRotationDegrees(270), 0.001f)
     }
 
     @Test

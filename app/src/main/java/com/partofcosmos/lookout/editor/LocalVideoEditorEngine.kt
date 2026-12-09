@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.SpeedProvider
@@ -16,8 +17,10 @@ import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.Crop
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -47,6 +50,25 @@ data class TimeRangeMs(
 }
 
 /**
+ * Normalized [0..1] top-left origin crop rectangle (matches Compose Canvas coordinates).
+ */
+data class NormalizedCropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0.05f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0.05f)
+    val isFullFrame: Boolean
+        get() = left <= 0.005f && top <= 0.005f && right >= 0.995f && bottom >= 0.995f
+
+    companion object {
+        val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
+    }
+}
+
+/**
  * Normalized [0..1] top-left origin redaction box (matches Compose Canvas coordinates).
  * Converted to OpenGL bottom-left UV coordinates inside [TimedRedactionShaderProgram].
  */
@@ -73,13 +95,36 @@ data class LocalVideoExportResult(
 /**
  * Pure Kotlin + Jetpack Media3 1.11.1 hardware-accelerated video editor engine:
  * - Multi-segment trimming & middle-cut deletion via [EditedMediaItemSequence]
- * - Time-bounded regional 16px mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
+ * - Time-bounded regional 18px mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
+ * - Normalized [Crop] and clockwise [ScaleAndRotateTransformation] (applied after redaction so masks stay pixel-locked)
  * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [EditedMediaItem.Builder.setFrameRate]
  * - Faststart (moov-at-front) H.264 MP4 output via [InAppMp4Muxer]
- * - Samsung Exynos/Qualcomm Android 16-17 stability: CodecDbLite, fallback enabled,
- *   repeatPreviousFrameIntervalUs=100ms (avoids VFR muxing timeout #3357), maxFramesInEncoder=4 (#2342).
+ * - Automatic retry without trim optimization if a device's hardware decoder/muxer rejects fast-trim keyframe alignment.
  */
 object LocalVideoEditorEngine {
+
+    /**
+     * Converts a normalized top-left [0..1] crop rectangle into Media3 NDC [left, right, bottom, top] in [-1..1].
+     */
+    fun toMedia3CropNdc(crop: NormalizedCropRect): FloatArray {
+        val l = crop.left.coerceIn(0f, 0.94f)
+        val t = crop.top.coerceIn(0f, 0.94f)
+        val r = crop.right.coerceIn(l + 0.05f, 1f)
+        val b = crop.bottom.coerceIn(t + 0.05f, 1f)
+        val leftNdc = (l * 2f - 1f).coerceIn(-1f, 0.9f)
+        val rightNdc = (r * 2f - 1f).coerceIn(leftNdc + 0.05f, 1f)
+        val topNdc = (1f - t * 2f).coerceIn(-0.9f, 1f)
+        val bottomNdc = (1f - b * 2f).coerceIn(-1f, topNdc - 0.05f)
+        return floatArrayOf(leftNdc, rightNdc, bottomNdc, topNdc)
+    }
+
+    /**
+     * Normalizes clockwise UI rotation degrees (0, 90, 180, 270) to Media3 OpenGL counter-clockwise degrees.
+     */
+    fun toMedia3CcwRotationDegrees(clockwiseDegrees: Int): Float {
+        val cw = ((clockwiseDegrees % 360) + 360) % 360
+        return ((360 - cw) % 360).toFloat()
+    }
 
     /**
      * Subtracts [cutRanges] from [[trimStartMs], [trimEndMs]] and returns sorted, non-overlapping kept ranges.
@@ -139,19 +184,66 @@ object LocalVideoEditorEngine {
         cutRanges: List<TimeRangeMs>,
         redactions: List<LocalRedactionBox>,
         speedMultiplier: Float = 1.0f,
+        crop: NormalizedCropRect = NormalizedCropRect.FULL,
+        rotationDegrees: Int = 0,
         onProgress: (Int) -> Unit = {}
     ): LocalVideoExportResult {
         val keptSegments = computeKeptSegments(totalDurationMs, trimStartMs, trimEndMs, cutRanges)
         require(keptSegments.isNotEmpty()) { "Cuts remove the entire video. Keep at least one segment." }
 
         val safeSpeed = speedMultiplier.coerceIn(0.25f, 16f)
+        val normRotation = ((rotationDegrees % 360) + 360) % 360
+        val hasEffects = redactions.isNotEmpty() || safeSpeed != 1.0f || !crop.isFullFrame || normRotation != 0
+        val isSingleClipTrimOnly = keptSegments.size == 1 && !hasEffects
+
+        return try {
+            runTransformerExport(
+                context = context,
+                inputUri = inputUri,
+                outputFile = outputFile,
+                keptSegments = keptSegments,
+                redactions = redactions,
+                safeSpeed = safeSpeed,
+                crop = crop,
+                normRotation = normRotation,
+                enableTrimOptimization = isSingleClipTrimOnly,
+                onProgress = onProgress
+            )
+        } catch (err: ExportException) {
+            if (!isSingleClipTrimOnly) throw err
+            // Samsung/Exynos fallback: retry with full clean transcode when fast-trim keyframe alignment fails
+            runTransformerExport(
+                context = context,
+                inputUri = inputUri,
+                outputFile = outputFile,
+                keptSegments = keptSegments,
+                redactions = redactions,
+                safeSpeed = safeSpeed,
+                crop = crop,
+                normRotation = normRotation,
+                enableTrimOptimization = false,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private suspend fun runTransformerExport(
+        context: Context,
+        inputUri: Uri,
+        outputFile: File,
+        keptSegments: List<TimeRangeMs>,
+        redactions: List<LocalRedactionBox>,
+        safeSpeed: Float,
+        crop: NormalizedCropRect,
+        normRotation: Int,
+        enableTrimOptimization: Boolean,
+        onProgress: (Int) -> Unit
+    ): LocalVideoExportResult {
         val keptDurationMs = (keptSegments.sumOf { it.durationMs } / safeSpeed).toLong().coerceAtLeast(100L)
 
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
-
-        val hasEffects = redactions.isNotEmpty() || safeSpeed != 1.0f
-        val isSingleClipTrimOnly = keptSegments.size == 1 && !hasEffects
 
         val editedItems = keptSegments.map { seg ->
             val clippedMediaItem = MediaItem.Builder()
@@ -187,13 +279,23 @@ object LocalVideoEditorEngine {
                 builder.setFrameRate(30)
             }
 
+            val videoEffects = mutableListOf<Effect>()
             if (segBoxes.isNotEmpty()) {
-                builder.setEffects(
-                    Effects(
-                        emptyList(),
-                        listOf(TimedRedactionGlEffect(segBoxes))
-                    )
+                videoEffects.add(TimedRedactionGlEffect(segBoxes))
+            }
+            if (!crop.isFullFrame) {
+                val ndc = toMedia3CropNdc(crop)
+                videoEffects.add(Crop(ndc[0], ndc[1], ndc[2], ndc[3]))
+            }
+            if (normRotation != 0) {
+                videoEffects.add(
+                    ScaleAndRotateTransformation.Builder()
+                        .setRotationDegrees(toMedia3CcwRotationDegrees(normRotation))
+                        .build()
                 )
+            }
+            if (videoEffects.isNotEmpty()) {
+                builder.setEffects(Effects(emptyList(), videoEffects))
             }
 
             builder.build()
@@ -279,7 +381,7 @@ object LocalVideoEditorEngine {
                         .setMaxDelayBetweenMuxerSamplesMs(30_000L)
                         .experimentalSetMaxFramesInEncoder(4)
                         .apply {
-                            if (isSingleClipTrimOnly) {
+                            if (enableTrimOptimization) {
                                 experimentalSetTrimOptimizationEnabled(true)
                             }
                         }

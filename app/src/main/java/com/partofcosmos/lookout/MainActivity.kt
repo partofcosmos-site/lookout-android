@@ -697,6 +697,8 @@ private fun LookoutAppRoot(
             panelToken = panelToken,
             fallbackWebUrl = fallbackUrl,
             configuredProject = HackatimeClient.getProject(context),
+            sessionToken = activeSessionTok,
+            lookoutApi = api,
             onPublished = { res ->
                 publishedInSheet = true
                 if (activeSessionTok.isNotBlank()) {

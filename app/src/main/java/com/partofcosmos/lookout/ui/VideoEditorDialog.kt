@@ -1,24 +1,25 @@
 package com.partofcosmos.lookout.ui
 
+import android.graphics.SurfaceTexture
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
-import android.widget.VideoView
+import android.view.Surface
+import android.view.TextureView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,12 +28,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,7 +39,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RangeSlider
-import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -67,6 +66,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -82,6 +82,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.partofcosmos.lookout.capture.LocalTimelapseEncoder
 import com.partofcosmos.lookout.editor.LocalRedactionBox
 import com.partofcosmos.lookout.editor.LocalVideoEditorEngine
+import com.partofcosmos.lookout.editor.NormalizedCropRect
 import com.partofcosmos.lookout.editor.RedactionStyle
 import com.partofcosmos.lookout.editor.TimeRangeMs
 import com.partofcosmos.lookout.protocol.CompileSessionResponse
@@ -100,6 +101,7 @@ import java.io.File
 import java.time.Instant
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 sealed interface VideoEditorTarget {
@@ -125,26 +127,38 @@ private data class EditorSnapshot(
     val trimEndMs: Long,
     val cuts: List<TimeRangeMs>,
     val masks: List<LocalRedactionBox>,
-    val speed: Float
+    val speed: Float,
+    val crop: NormalizedCropRect,
+    val rotationDegrees: Int
 )
 
 private enum class EditorToolTab(val label: String) {
     TRIM_CUT("Trim & Cut"),
     MASKS("Blur / Mask"),
+    CROP_ROTATE("Crop & Rotate"),
     SPEED("Speed")
 }
 
+private enum class TimelineDragMode {
+    NONE, SCRUB, TRIM_START, TRIM_END
+}
+
+private enum class BoxDragHandle {
+    NONE, MOVE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, DRAW_NEW
+}
+
 private object StudioTheme {
-    val Canvas = Color(0xFF0E1015)
-    val Surface = Color(0xFF171921)
-    val SurfaceHigh = Color(0xFF222531)
-    val Divider = Color(0xFF282B38)
+    val Canvas = Color(0xFF0B0D12)
+    val Surface = Color(0xFF141720)
+    val SurfaceHigh = Color(0xFF1F2330)
+    val Divider = Color(0xFF262A38)
     val InkPrimary = Color(0xFFF3F4F6)
-    val InkSecondary = Color(0xFF969CB0)
+    val InkSecondary = Color(0xFF9AA0B4)
     val InkMuted = Color(0xFF6B7085)
     val Crimson = Color(0xFFEC3750)
     val Mint = Color(0xFF22C55E)
     val Amber = Color(0xFFF59E0B)
+    val Sky = Color(0xFF38BDF8)
 }
 
 @Composable
@@ -178,20 +192,21 @@ fun VideoEditorDialog(
     var cloudUncutSec by remember(target) { mutableIntStateOf(0) }
     var cloudHoldActive by remember(target) { mutableStateOf(false) }
 
-    // Resolved playable video URI
     val videoUri: Uri? = when (target) {
         is VideoEditorTarget.LocalFile -> Uri.fromFile(target.file)
         is VideoEditorTarget.CloudSession -> cloudUnits?.originalVideoUrl?.let { Uri.parse(it) }
     }
 
-    // Player state
-    var videoViewRef by remember(videoUri) { mutableStateOf<VideoView?>(null) }
+    // TextureView + MediaPlayer state (zero SurfaceView z-fighting, SEEK_CLOSEST, live speed preview)
+    var mediaPlayerRef by remember(videoUri) { mutableStateOf<MediaPlayer?>(null) }
+    var playbackError by remember(videoUri) { mutableStateOf<String?>(null) }
     var isPrepared by remember(videoUri) { mutableStateOf(false) }
-    var isPlaying by remember(videoUri) { mutableStateOf(true) }
+    var isPlaying by remember(videoUri) { mutableStateOf(false) }
     var isScrubbing by remember(videoUri) { mutableStateOf(false) }
     var durationMs by remember(videoUri) { mutableLongStateOf(0L) }
     var positionMs by remember(videoUri) { mutableLongStateOf(0L) }
     var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
+    var lastLiveSeekWallMs by remember(videoUri) { mutableLongStateOf(0L) }
 
     // Non-destructive edit state + undo/redo stack
     var trimStartMs by remember(target) { mutableLongStateOf(0L) }
@@ -201,35 +216,129 @@ fun VideoEditorDialog(
     var masks by remember(target) { mutableStateOf<List<LocalRedactionBox>>(emptyList()) }
     var selectedMaskId by remember(target) { mutableStateOf<String?>(null) }
     var speedMultiplier by remember(target) { mutableFloatStateOf(1.0f) }
+    var cropRect by remember(target) { mutableStateOf(NormalizedCropRect.FULL) }
+    var rotationDegrees by remember(target) { mutableIntStateOf(0) }
     var activeTool by remember(target) { mutableStateOf(EditorToolTab.TRIM_CUT) }
 
     val undoStack = remember(target) { mutableStateListOf<EditorSnapshot>() }
     val redoStack = remember(target) { mutableStateListOf<EditorSnapshot>() }
 
     fun pushUndoSnapshot() {
-        undoStack.add(EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier))
-        if (undoStack.size > 40) undoStack.removeAt(0)
+        undoStack.add(
+            EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier, cropRect, rotationDegrees)
+        )
+        if (undoStack.size > 50) undoStack.removeAt(0)
         redoStack.clear()
     }
 
     fun performUndo() {
         val prev = undoStack.removeLastOrNull() ?: return
-        redoStack.add(EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier))
+        redoStack.add(
+            EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier, cropRect, rotationDegrees)
+        )
         trimStartMs = prev.trimStartMs
         trimEndMs = prev.trimEndMs
         cutRanges = prev.cuts
         masks = prev.masks
         speedMultiplier = prev.speed
+        cropRect = prev.crop
+        rotationDegrees = prev.rotationDegrees
     }
 
     fun performRedo() {
         val next = redoStack.removeLastOrNull() ?: return
-        undoStack.add(EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier))
+        undoStack.add(
+            EditorSnapshot(trimStartMs, trimEndMs, cutRanges, masks, speedMultiplier, cropRect, rotationDegrees)
+        )
         trimStartMs = next.trimStartMs
         trimEndMs = next.trimEndMs
         cutRanges = next.cuts
         masks = next.masks
         speedMultiplier = next.speed
+        cropRect = next.crop
+        rotationDegrees = next.rotationDegrees
+    }
+
+    fun hasAnyEdits(): Boolean =
+        trimStartMs > 0L ||
+            (durationMs > 0L && trimEndMs in 1L until durationMs) ||
+            cutRanges.isNotEmpty() ||
+            masks.isNotEmpty() ||
+            abs(speedMultiplier - 1.0f) > 0.01f ||
+            !cropRect.isFullFrame ||
+            rotationDegrees != 0
+
+    fun resetAllEdits() {
+        if (!hasAnyEdits()) return
+        pushUndoSnapshot()
+        trimStartMs = 0L
+        trimEndMs = durationMs
+        cutRanges = emptyList()
+        pendingCutStartMs = null
+        masks = emptyList()
+        selectedMaskId = null
+        speedMultiplier = 1.0f
+        cropRect = NormalizedCropRect.FULL
+        rotationDegrees = 0
+    }
+
+    fun seekExact(ms: Long, throttleLive: Boolean = false) {
+        val safeMs = ms.coerceIn(0L, durationMs.coerceAtLeast(1L))
+        positionMs = safeMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (throttleLive && (now - lastLiveSeekWallMs) < 55L) return
+        lastLiveSeekWallMs = now
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(safeMs, MediaPlayer.SEEK_CLOSEST)
+            } else {
+                mp.seekTo(safeMs.toInt())
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                isPlaying = false
+            } else {
+                if (positionMs < trimStartMs || positionMs >= (trimEndMs - 50L)) {
+                    seekExact(trimStartMs)
+                }
+                if (!isCloud) {
+                    runCatching {
+                        mp.playbackParams = mp.playbackParams.setSpeed(speedMultiplier.coerceIn(0.25f, 8f))
+                    }
+                }
+                mp.start()
+                isPlaying = true
+            }
+        }
+    }
+
+    fun nudgeBy(deltaMs: Long) {
+        val mp = mediaPlayerRef
+        if (mp != null && isPrepared && mp.isPlaying) {
+            runCatching { mp.pause() }
+            isPlaying = false
+        }
+        seekExact((positionMs + deltaMs).coerceIn(0L, durationMs.coerceAtLeast(1L)))
+    }
+
+    // Apply live playback speed whenever speedMultiplier changes
+    LaunchedEffect(speedMultiplier, isPrepared, isPlaying, isCloud) {
+        if (isCloud || !isPrepared) return@LaunchedEffect
+        val mp = mediaPlayerRef ?: return@LaunchedEffect
+        if (isPlaying) {
+            runCatching {
+                mp.playbackParams = mp.playbackParams.setSpeed(speedMultiplier.coerceIn(0.25f, 8f))
+            }
+        }
     }
 
     // Export / compile progress state
@@ -237,7 +346,7 @@ fun VideoEditorDialog(
     var exportProgress by remember(target) { mutableIntStateOf(0) }
     var exportStatusText by remember(target) { mutableStateOf("") }
 
-    // Filmstrip thumbnails (local MP4)
+    // Filmstrip thumbnails (10 frames for local MP4)
     val filmstripThumbs = remember(target) { mutableStateListOf<ImageBitmap>() }
 
     // Load Cloud Lookout /units & maintain 30s edit-hold lease heartbeat
@@ -261,7 +370,6 @@ fun VideoEditorDialog(
                 val totalUnits = unitsResp.units.size.coerceAtLeast(1)
                 cloudUncutSec = totalUnits * 60
                 cloudTrackedSec = cloudUncutSec
-                // Hydrate existing masks if any
                 if (unitsResp.masks.isNotEmpty() && masks.isEmpty()) {
                     masks = unitsResp.masks.map { m ->
                         LocalRedactionBox(
@@ -302,7 +410,7 @@ fun VideoEditorDialog(
         }
     }
 
-    // Extract filmstrip thumbnails for local MP4s on background thread
+    // Extract 10 filmstrip frames for local MP4s on background thread
     LaunchedEffect(target) {
         if (target !is VideoEditorTarget.LocalFile) return@LaunchedEffect
         withContext(Dispatchers.IO) {
@@ -311,11 +419,11 @@ fun VideoEditorDialog(
                 retriever.setDataSource(target.file.absolutePath)
                 val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 if (dur > 0L) {
-                    val count = 8
+                    val count = 10
                     for (i in 0 until count) {
                         val timeUs = ((dur * i) / count) * 1000L
                         val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 144)
+                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160)
                         } else {
                             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         }
@@ -331,47 +439,47 @@ fun VideoEditorDialog(
         }
     }
 
-    // Live playback tracking + real-time cut-range skipping!
-    LaunchedEffect(videoViewRef, isPrepared, isPlaying, trimStartMs, trimEndMs, cutRanges) {
-        while (isPrepared && videoViewRef != null) {
-            if (!isScrubbing) {
+    // Live playback tracking + real-time cut-range skipping
+    LaunchedEffect(mediaPlayerRef, isPrepared, isPlaying, trimStartMs, trimEndMs, cutRanges) {
+        while (isPrepared && mediaPlayerRef != null) {
+            if (!isScrubbing && isPlaying) {
                 runCatching {
-                    val vv = videoViewRef ?: return@runCatching
-                    val pos = vv.currentPosition.toLong()
-                    val dur = vv.duration.toLong().coerceAtLeast(1L)
+                    val mp = mediaPlayerRef ?: return@runCatching
+                    val pos = mp.currentPosition.toLong()
+                    val dur = mp.duration.toLong().coerceAtLeast(1L)
                     if (durationMs <= 0L) {
                         durationMs = dur
                         if (trimEndMs <= 0L) trimEndMs = dur
                     }
                     positionMs = pos
-                    if (isPlaying && trimEndMs > trimStartMs) {
-                        // Skip over trimmed ends and any middle-cut segments
+                    if (trimEndMs > trimStartMs) {
                         if (pos < trimStartMs) {
-                            vv.seekTo(trimStartMs.toInt())
+                            seekExact(trimStartMs)
                         } else if (pos >= trimEndMs) {
-                            vv.seekTo(trimStartMs.toInt())
+                            seekExact(trimStartMs)
                         } else {
                             val activeCut = cutRanges.firstOrNull { pos in it.startMs until it.endMs }
                             if (activeCut != null) {
                                 val nextPos = activeCut.endMs.coerceAtMost(trimEndMs)
-                                vv.seekTo(if (nextPos >= trimEndMs) trimStartMs.toInt() else nextPos.toInt())
+                                seekExact(if (nextPos >= trimEndMs) trimStartMs else nextPos)
                             }
                         }
                     }
                 }
             }
-            delay(80L)
+            delay(50L)
         }
     }
 
     DisposableEffect(videoUri) {
         onDispose {
-            videoViewRef?.let { vv ->
-                runCatching { vv.stopPlayback() }
-                vv.setOnPreparedListener(null)
-                vv.setOnErrorListener(null)
+            runCatching {
+                mediaPlayerRef?.stop()
+                mediaPlayerRef?.release()
             }
-            videoViewRef = null
+            mediaPlayerRef = null
+            isPrepared = false
+            isPlaying = false
         }
     }
 
@@ -435,33 +543,35 @@ fun VideoEditorDialog(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            // Top Studio Bar
+            // Compact Top Studio Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(StudioTheme.Surface)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isCloud) "Lookout Cloud Editor" else "Lookout Video Editor",
+                        text = if (isCloud) "Cloud Editor" else "Video Editor",
                         color = StudioTheme.InkPrimary,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
+                        fontSize = 15.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     val meta = if (durationMs > 0L) {
                         val orig = formatSecMs(durationMs)
                         val edited = formatSecMs(editedDurationMs)
-                        val extra = buildString {
+                        val tags = buildString {
                             if (cutRanges.isNotEmpty()) append(" · ${cutRanges.size} cut")
                             if (masks.isNotEmpty()) append(" · ${masks.size} mask")
-                            if (!isCloud && speedMultiplier != 1.0f) append(" · ${speedMultiplier}x")
+                            if (!isCloud && !cropRect.isFullFrame) append(" · crop")
+                            if (!isCloud && rotationDegrees != 0) append(" · ${rotationDegrees}°")
+                            if (!isCloud && abs(speedMultiplier - 1.0f) > 0.01f) append(" · ${speedMultiplier}x")
                         }
-                        "$orig → $edited$extra"
+                        "$orig → $edited$tags"
                     } else title
                     Text(
                         text = meta,
@@ -477,7 +587,7 @@ fun VideoEditorDialog(
                     TextButton(
                         onClick = { performUndo() },
                         enabled = undoStack.isNotEmpty() && !isExporting,
-                        contentPadding = PaddingValues(horizontal = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp)
                     ) {
                         Text(
                             "Undo",
@@ -488,7 +598,7 @@ fun VideoEditorDialog(
                     TextButton(
                         onClick = { performRedo() },
                         enabled = redoStack.isNotEmpty() && !isExporting,
-                        contentPadding = PaddingValues(horizontal = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp)
                     ) {
                         Text(
                             "Redo",
@@ -496,9 +606,18 @@ fun VideoEditorDialog(
                             fontSize = 12.sp
                         )
                     }
+                    if (hasAnyEdits()) {
+                        TextButton(
+                            onClick = { resetAllEdits() },
+                            enabled = !isExporting,
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text("Reset", color = StudioTheme.Amber, fontSize = 12.sp)
+                        }
+                    }
                     TextButton(
                         onClick = { if (!isExporting) onDismiss() },
-                        contentPadding = PaddingValues(horizontal = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 6.dp)
                     ) {
                         Text("Close", color = StudioTheme.InkSecondary, fontSize = 12.sp)
                     }
@@ -507,7 +626,7 @@ fun VideoEditorDialog(
 
             HorizontalDivider(thickness = 1.dp, color = StudioTheme.Divider)
 
-            // Video Viewport + Interactive Drag/Resize Redaction Mask Overlay
+            // Full-Bleed Preview Stage (TextureView + Interactive Masks + Interactive Crop + Tap-to-Play)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -529,14 +648,18 @@ fun VideoEditorDialog(
                             fontSize = 12.sp
                         )
                     }
-                } else if (cloudError != null) {
+                } else if (cloudError != null || playbackError != null) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(24.dp)
                     ) {
-                        Text("Cloud editor unavailable", color = StudioTheme.InkPrimary, fontWeight = FontWeight.Bold)
-                        Text(cloudError.orEmpty(), color = StudioTheme.InkSecondary, fontSize = 12.sp)
+                        Text(
+                            if (cloudError != null) "Cloud editor unavailable" else "Video playback error",
+                            color = StudioTheme.InkPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(cloudError ?: playbackError.orEmpty(), color = StudioTheme.InkSecondary, fontSize = 12.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (target is VideoEditorTarget.CloudSession &&
                                 (target.panelUrl != null || target.redirectUrl != null) &&
@@ -563,76 +686,160 @@ fun VideoEditorDialog(
                         ) { Text("Back", color = StudioTheme.InkPrimary) }
                     }
                 } else if (videoUri != null) {
+                    val isRotated90 = (rotationDegrees % 180) != 0
+                    val effectiveRatio = when {
+                        videoAspectRatio <= 0f -> 0f
+                        isRotated90 -> 1f / videoAspectRatio
+                        else -> videoAspectRatio
+                    }
                     val containerRatio = if (maxHeight > 0.dp) maxWidth.value / maxHeight.value else 1f
-                    val fittedW = if (videoAspectRatio > 0f) {
-                        if (videoAspectRatio > containerRatio) maxWidth else maxHeight * videoAspectRatio
+                    val fittedW = if (effectiveRatio > 0f) {
+                        if (effectiveRatio > containerRatio) maxWidth else maxHeight * effectiveRatio
                     } else maxWidth
-                    val fittedH = if (videoAspectRatio > 0f) {
-                        if (videoAspectRatio > containerRatio) maxWidth / videoAspectRatio else maxHeight
+                    val fittedH = if (effectiveRatio > 0f) {
+                        if (effectiveRatio > containerRatio) maxWidth / effectiveRatio else maxHeight
                     } else maxHeight
 
                     val fittedWPx = with(density) { fittedW.toPx().coerceAtLeast(1f) }
                     val fittedHPx = with(density) { fittedH.toPx().coerceAtLeast(1f) }
 
-                    Box(modifier = Modifier.size(width = fittedW, height = fittedH)) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = fittedW, height = fittedH)
+                            .pointerInput(activeTool, isPrepared) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (activeTool != EditorToolTab.MASKS && activeTool != EditorToolTab.CROP_ROTATE) {
+                                            togglePlayPause()
+                                        }
+                                    }
+                                )
+                            }
+                    ) {
+                        // Hardware TextureView + MediaPlayer (no SurfaceView z-order punching!)
                         AndroidView(
                             factory = { ctx ->
-                                VideoView(ctx).apply {
-                                    setVideoURI(videoUri)
-                                    setOnPreparedListener { mp ->
-                                        mp.isLooping = true
-                                        runCatching {
-                                            mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                                TextureView(ctx).apply {
+                                    isOpaque = false
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        private var boundSurface: Surface? = null
+
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                            val surface = Surface(st)
+                                            boundSurface = surface
+                                            val mp = MediaPlayer()
+                                            mediaPlayerRef = mp
+                                            runCatching {
+                                                mp.setDataSource(ctx, videoUri)
+                                                mp.setSurface(surface)
+                                                mp.isLooping = true
+                                                mp.setOnPreparedListener { prepared ->
+                                                    if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
+                                                        videoAspectRatio = prepared.videoWidth.toFloat() / prepared.videoHeight.toFloat()
+                                                    }
+                                                    val dur = prepared.duration.toLong().coerceAtLeast(1L)
+                                                    durationMs = dur
+                                                    if (trimEndMs <= 0L) trimEndMs = dur
+                                                    isPrepared = true
+                                                    playbackError = null
+                                                    prepared.start()
+                                                    isPlaying = true
+                                                }
+                                                mp.setOnErrorListener { _, what, extra ->
+                                                    playbackError = "MediaPlayer error ($what/$extra)"
+                                                    isPrepared = false
+                                                    isPlaying = false
+                                                    true
+                                                }
+                                                mp.prepareAsync()
+                                            }.onFailure { err ->
+                                                playbackError = err.message ?: "Failed to open video"
+                                            }
                                         }
-                                        if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                                            videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
+
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            runCatching {
+                                                mediaPlayerRef?.stop()
+                                                mediaPlayerRef?.release()
+                                            }
+                                            mediaPlayerRef = null
+                                            boundSurface?.release()
+                                            boundSurface = null
+                                            isPrepared = false
+                                            isPlaying = false
+                                            return true
                                         }
-                                        val dur = mp.duration.toLong().coerceAtLeast(1L)
-                                        durationMs = dur
-                                        if (trimEndMs <= 0L) trimEndMs = dur
-                                        isPrepared = true
-                                        start()
-                                        isPlaying = true
+
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                     }
-                                    videoViewRef = this
                                 }
                             },
-                            onRelease = {
-                                it.stopPlayback()
-                                it.setOnPreparedListener(null)
-                            },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    rotationZ = rotationDegrees.toFloat()
+                                }
                         )
 
-                        // Interactive Redaction/Blur Mask Overlay Canvas
+                        // Interactive Redaction/Blur Mask Overlay (4-corner resize + center move + draw-to-create)
                         val activeMasks = masks.filter {
-                            positionMs in it.startMs..it.endMs || it.id == selectedMaskId
+                            positionMs in it.startMs..it.endMs || (activeTool == EditorToolTab.MASKS && it.id == selectedMaskId)
                         }
                         if (activeMasks.isNotEmpty() || activeTool == EditorToolTab.MASKS) {
                             var dragTargetId by remember { mutableStateOf<String?>(null) }
-                            var draggingCorner by remember { mutableStateOf(false) }
+                            var dragHandle by remember { mutableStateOf(BoxDragHandle.NONE) }
+                            var drawOrigin by remember { mutableStateOf(Offset.Zero) }
 
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .pointerInput(masks, selectedMaskId, fittedWPx, fittedHPx) {
+                                    .pointerInput(masks, selectedMaskId, activeTool, fittedWPx, fittedHPx, durationMs, positionMs) {
                                         detectDragGestures(
                                             onDragStart = { startOffset ->
                                                 val nx = (startOffset.x / fittedWPx).coerceIn(0f, 1f)
                                                 val ny = (startOffset.y / fittedHPx).coerceIn(0f, 1f)
+                                                val hitRadius = 0.085f
                                                 val hit = masks.lastOrNull { m ->
-                                                    nx in (m.left - 0.04f)..(m.right + 0.06f) &&
-                                                        ny in (m.top - 0.04f)..(m.bottom + 0.06f)
+                                                    nx in (m.left - hitRadius)..(m.right + hitRadius) &&
+                                                        ny in (m.top - hitRadius)..(m.bottom + hitRadius)
                                                 }
                                                 if (hit != null) {
                                                     pushUndoSnapshot()
                                                     selectedMaskId = hit.id
                                                     dragTargetId = hit.id
-                                                    draggingCorner =
-                                                        abs(nx - hit.right) < 0.08f && abs(ny - hit.bottom) < 0.08f
+                                                    dragHandle = when {
+                                                        hypot(nx - hit.left, ny - hit.top) < hitRadius -> BoxDragHandle.TOP_LEFT
+                                                        hypot(nx - hit.right, ny - hit.top) < hitRadius -> BoxDragHandle.TOP_RIGHT
+                                                        hypot(nx - hit.left, ny - hit.bottom) < hitRadius -> BoxDragHandle.BOTTOM_LEFT
+                                                        hypot(nx - hit.right, ny - hit.bottom) < hitRadius -> BoxDragHandle.BOTTOM_RIGHT
+                                                        else -> BoxDragHandle.MOVE
+                                                    }
+                                                } else if (activeTool == EditorToolTab.MASKS && durationMs > 0L) {
+                                                    // Draw a brand-new blur mask directly where the user drags
+                                                    pushUndoSnapshot()
+                                                    val s = positionMs.coerceIn(0L, (durationMs - 500L).coerceAtLeast(0L))
+                                                    val e = (s + 3_000L).coerceAtMost(durationMs)
+                                                    val newId = "mask-${UUID.randomUUID().toString().take(6)}"
+                                                    val box = LocalRedactionBox(
+                                                        id = newId,
+                                                        startMs = s,
+                                                        endMs = e,
+                                                        left = nx,
+                                                        top = ny,
+                                                        right = (nx + 0.06f).coerceAtMost(1f),
+                                                        bottom = (ny + 0.06f).coerceAtMost(1f),
+                                                        style = RedactionStyle.PIXELATE
+                                                    )
+                                                    masks = masks + box
+                                                    selectedMaskId = newId
+                                                    dragTargetId = newId
+                                                    drawOrigin = Offset(nx, ny)
+                                                    dragHandle = BoxDragHandle.DRAW_NEW
                                                 } else {
                                                     dragTargetId = null
-                                                    draggingCorner = false
+                                                    dragHandle = BoxDragHandle.NONE
                                                 }
                                             },
                                             onDrag = { change, dragAmount ->
@@ -640,24 +847,48 @@ fun VideoEditorDialog(
                                                 change.consume()
                                                 val dx = dragAmount.x / fittedWPx
                                                 val dy = dragAmount.y / fittedHPx
+                                                val curX = (change.position.x / fittedWPx).coerceIn(0f, 1f)
+                                                val curY = (change.position.y / fittedHPx).coerceIn(0f, 1f)
                                                 masks = masks.map { m ->
                                                     if (m.id != id) m
-                                                    else if (draggingCorner) {
-                                                        val newR = (m.right + dx).coerceIn(m.left + 0.06f, 1f)
-                                                        val newB = (m.bottom + dy).coerceIn(m.top + 0.06f, 1f)
-                                                        m.copy(right = newR, bottom = newB)
-                                                    } else {
-                                                        val w = m.right - m.left
-                                                        val h = m.bottom - m.top
-                                                        val newL = (m.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
-                                                        val newT = (m.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
-                                                        m.copy(left = newL, top = newT, right = newL + w, bottom = newT + h)
+                                                    else when (dragHandle) {
+                                                        BoxDragHandle.DRAW_NEW -> {
+                                                            val l = minOf(drawOrigin.x, curX).coerceIn(0f, 0.94f)
+                                                            val t = minOf(drawOrigin.y, curY).coerceIn(0f, 0.94f)
+                                                            val r = maxOf(drawOrigin.x, curX).coerceIn(l + 0.06f, 1f)
+                                                            val b = maxOf(drawOrigin.y, curY).coerceIn(t + 0.06f, 1f)
+                                                            m.copy(left = l, top = t, right = r, bottom = b)
+                                                        }
+                                                        BoxDragHandle.TOP_LEFT -> m.copy(
+                                                            left = (m.left + dx).coerceIn(0f, m.right - 0.06f),
+                                                            top = (m.top + dy).coerceIn(0f, m.bottom - 0.06f)
+                                                        )
+                                                        BoxDragHandle.TOP_RIGHT -> m.copy(
+                                                            right = (m.right + dx).coerceIn(m.left + 0.06f, 1f),
+                                                            top = (m.top + dy).coerceIn(0f, m.bottom - 0.06f)
+                                                        )
+                                                        BoxDragHandle.BOTTOM_LEFT -> m.copy(
+                                                            left = (m.left + dx).coerceIn(0f, m.right - 0.06f),
+                                                            bottom = (m.bottom + dy).coerceIn(m.top + 0.06f, 1f)
+                                                        )
+                                                        BoxDragHandle.BOTTOM_RIGHT -> m.copy(
+                                                            right = (m.right + dx).coerceIn(m.left + 0.06f, 1f),
+                                                            bottom = (m.bottom + dy).coerceIn(m.top + 0.06f, 1f)
+                                                        )
+                                                        BoxDragHandle.MOVE -> {
+                                                            val w = m.right - m.left
+                                                            val h = m.bottom - m.top
+                                                            val newL = (m.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                                                            val newT = (m.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                                                            m.copy(left = newL, top = newT, right = newL + w, bottom = newT + h)
+                                                        }
+                                                        BoxDragHandle.NONE -> m
                                                     }
                                                 }
                                             },
                                             onDragEnd = {
                                                 dragTargetId = null
-                                                draggingCorner = false
+                                                dragHandle = BoxDragHandle.NONE
                                             }
                                         )
                                     }
@@ -672,14 +903,13 @@ fun VideoEditorDialog(
 
                                     if (m.style == RedactionStyle.SOLID_BLACK) {
                                         drawRect(
-                                            color = if (isCurrentlyActive) Color(0xEE000000) else Color(0x66000000),
+                                            color = if (isCurrentlyActive) Color(0xF0000000) else Color(0x66000000),
                                             topLeft = Offset(x, y),
                                             size = Size(w, h)
                                         )
                                     } else {
-                                        // Mosaic grid preview matching 16px pixelation
                                         drawRect(
-                                            color = if (isCurrentlyActive) Color(0xBB11131A) else Color(0x5511131A),
+                                            color = if (isCurrentlyActive) Color(0xBF11131A) else Color(0x5511131A),
                                             topLeft = Offset(x, y),
                                             size = Size(w, h)
                                         )
@@ -690,7 +920,7 @@ fun VideoEditorDialog(
                                             var gy = y
                                             var col = 0
                                             while (gy < y + h) {
-                                                val shade = if ((row + col) % 2 == 0) 0x55FFFFFF else 0x22000000
+                                                val shade = if ((row + col) % 2 == 0) 0x50FFFFFF else 0x20000000
                                                 drawRect(
                                                     color = Color(shade),
                                                     topLeft = Offset(gx, gy),
@@ -704,7 +934,6 @@ fun VideoEditorDialog(
                                         }
                                     }
 
-                                    // Selection border + bottom-right resize handle
                                     drawRect(
                                         color = if (isSelected) StudioTheme.Amber else StudioTheme.Crimson,
                                         topLeft = Offset(x, y),
@@ -715,18 +944,144 @@ fun VideoEditorDialog(
                                         )
                                     )
                                     if (isSelected) {
-                                        drawCircle(
-                                            color = StudioTheme.Amber,
-                                            radius = 12f,
-                                            center = Offset(x + w, y + h)
-                                        )
+                                        // 4 crisp corner handles
+                                        listOf(
+                                            Offset(x, y),
+                                            Offset(x + w, y),
+                                            Offset(x, y + h),
+                                            Offset(x + w, y + h)
+                                        ).forEach { pt ->
+                                            drawCircle(Color.Black, radius = 12f, center = pt)
+                                            drawCircle(StudioTheme.Amber, radius = 9f, center = pt)
+                                        }
                                     }
+                                }
+                            }
+                        }
+
+                        // Interactive Crop Frame Overlay (when in Crop & Rotate tab or non-full crop active)
+                        if (!isCloud && (activeTool == EditorToolTab.CROP_ROTATE || !cropRect.isFullFrame)) {
+                            var cropHandle by remember { mutableStateOf(BoxDragHandle.NONE) }
+                            val interactiveCrop = activeTool == EditorToolTab.CROP_ROTATE
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(
+                                        if (interactiveCrop) {
+                                            Modifier.pointerInput(cropRect, fittedWPx, fittedHPx) {
+                                                detectDragGestures(
+                                                    onDragStart = { start ->
+                                                        val nx = (start.x / fittedWPx).coerceIn(0f, 1f)
+                                                        val ny = (start.y / fittedHPx).coerceIn(0f, 1f)
+                                                        val r = 0.09f
+                                                        pushUndoSnapshot()
+                                                        cropHandle = when {
+                                                            hypot(nx - cropRect.left, ny - cropRect.top) < r -> BoxDragHandle.TOP_LEFT
+                                                            hypot(nx - cropRect.right, ny - cropRect.top) < r -> BoxDragHandle.TOP_RIGHT
+                                                            hypot(nx - cropRect.left, ny - cropRect.bottom) < r -> BoxDragHandle.BOTTOM_LEFT
+                                                            hypot(nx - cropRect.right, ny - cropRect.bottom) < r -> BoxDragHandle.BOTTOM_RIGHT
+                                                            nx in cropRect.left..cropRect.right && ny in cropRect.top..cropRect.bottom -> BoxDragHandle.MOVE
+                                                            else -> BoxDragHandle.NONE
+                                                        }
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        if (cropHandle == BoxDragHandle.NONE) return@detectDragGestures
+                                                        change.consume()
+                                                        val dx = dragAmount.x / fittedWPx
+                                                        val dy = dragAmount.y / fittedHPx
+                                                        cropRect = when (cropHandle) {
+                                                            BoxDragHandle.TOP_LEFT -> cropRect.copy(
+                                                                left = (cropRect.left + dx).coerceIn(0f, cropRect.right - 0.15f),
+                                                                top = (cropRect.top + dy).coerceIn(0f, cropRect.bottom - 0.15f)
+                                                            )
+                                                            BoxDragHandle.TOP_RIGHT -> cropRect.copy(
+                                                                right = (cropRect.right + dx).coerceIn(cropRect.left + 0.15f, 1f),
+                                                                top = (cropRect.top + dy).coerceIn(0f, cropRect.bottom - 0.15f)
+                                                            )
+                                                            BoxDragHandle.BOTTOM_LEFT -> cropRect.copy(
+                                                                left = (cropRect.left + dx).coerceIn(0f, cropRect.right - 0.15f),
+                                                                bottom = (cropRect.bottom + dy).coerceIn(cropRect.top + 0.15f, 1f)
+                                                            )
+                                                            BoxDragHandle.BOTTOM_RIGHT -> cropRect.copy(
+                                                                right = (cropRect.right + dx).coerceIn(cropRect.left + 0.15f, 1f),
+                                                                bottom = (cropRect.bottom + dy).coerceIn(cropRect.top + 0.15f, 1f)
+                                                            )
+                                                            BoxDragHandle.MOVE -> {
+                                                                val w = cropRect.right - cropRect.left
+                                                                val h = cropRect.bottom - cropRect.top
+                                                                val nl = (cropRect.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                                                                val nt = (cropRect.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                                                                cropRect.copy(left = nl, top = nt, right = nl + w, bottom = nt + h)
+                                                            }
+                                                            else -> cropRect
+                                                        }
+                                                    },
+                                                    onDragEnd = { cropHandle = BoxDragHandle.NONE }
+                                                )
+                                            }
+                                        } else Modifier
+                                    )
+                            ) {
+                                val cl = cropRect.left * size.width
+                                val ct = cropRect.top * size.height
+                                val cr = cropRect.right * size.width
+                                val cb = cropRect.bottom * size.height
+                                val cw = cr - cl
+                                val ch = cb - ct
+                                val scrim = Color(0xA6000000)
+
+                                // Dim outer cropped-away area
+                                if (ct > 0f) drawRect(scrim, Offset.Zero, Size(size.width, ct))
+                                if (cb < size.height) drawRect(scrim, Offset(0f, cb), Size(size.width, size.height - cb))
+                                if (cl > 0f) drawRect(scrim, Offset(0f, ct), Size(cl, ch))
+                                if (cr < size.width) drawRect(scrim, Offset(cr, ct), Size(size.width - cr, ch))
+
+                                // Rule-of-thirds gridlines + crisp crop border
+                                if (interactiveCrop) {
+                                    val gridColor = Color(0x55FFFFFF)
+                                    drawLine(gridColor, Offset(cl + cw / 3f, ct), Offset(cl + cw / 3f, cb), 1f)
+                                    drawLine(gridColor, Offset(cl + 2f * cw / 3f, ct), Offset(cl + 2f * cw / 3f, cb), 1f)
+                                    drawLine(gridColor, Offset(cl, ct + ch / 3f), Offset(cr, ct + ch / 3f), 1f)
+                                    drawLine(gridColor, Offset(cl, ct + 2f * ch / 3f), Offset(cr, ct + 2f * ch / 3f), 1f)
+                                }
+                                drawRect(
+                                    color = if (interactiveCrop) StudioTheme.Sky else Color(0x88FFFFFF),
+                                    topLeft = Offset(cl, ct),
+                                    size = Size(cw, ch),
+                                    style = Stroke(width = if (interactiveCrop) 2.5f else 1.5f)
+                                )
+                                if (interactiveCrop) {
+                                    listOf(Offset(cl, ct), Offset(cr, ct), Offset(cl, cb), Offset(cr, cb)).forEach { pt ->
+                                        drawCircle(Color.Black, radius = 12f, center = pt)
+                                        drawCircle(StudioTheme.Sky, radius = 9f, center = pt)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtle Play indicator when paused
+                        if (isPrepared && !isPlaying && activeTool != EditorToolTab.MASKS && activeTool != EditorToolTab.CROP_ROTATE) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0x88000000),
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(52.dp)
+                                    .clickable { togglePlayPause() }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = LookoutIcons.Play,
+                                        contentDescription = "Play",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
                                 }
                             }
                         }
                     }
 
-                    if (!isPrepared) {
+                    if (!isPrepared && playbackError == null) {
                         CircularProgressIndicator(color = StudioTheme.Crimson, strokeWidth = 2.5.dp)
                     }
                 }
@@ -734,7 +1089,7 @@ fun VideoEditorDialog(
 
             HorizontalDivider(thickness = 1.dp, color = StudioTheme.Divider)
 
-            // Bottom Studio Controls Panel
+            // Compact Bottom Studio Dock (Pinned — zero buried CTA!)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = StudioTheme.Surface
@@ -742,13 +1097,12 @@ fun VideoEditorDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Export progress bar
+                    // Export progress banner
                     if (isExporting) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -762,125 +1116,227 @@ fun VideoEditorDialog(
                                 trackColor = StudioTheme.SurfaceHigh,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(6.dp)
+                                    .height(5.dp)
                                     .clip(RoundedCornerShape(999.dp))
                             )
                         }
                     }
 
-                    // Playhead & Filmstrip Scrubber
                     if (isPrepared && durationMs > 0L) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            // Visual Filmstrip + Cut & Mask Overlay Track
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(40.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(StudioTheme.SurfaceHigh)
-                            ) {
-                                if (filmstripThumbs.isNotEmpty()) {
-                                    Row(modifier = Modifier.fillMaxSize()) {
-                                        filmstripThumbs.forEach { thumb ->
-                                            Image(
-                                                bitmap = thumb,
-                                                contentDescription = null,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .fillMaxHeight()
-                                            )
-                                        }
-                                    }
-                                }
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val dur = durationMs.toFloat().coerceAtLeast(1f)
-                                    // Dimmed trimmed ends
-                                    val trimL = (trimStartMs / dur) * size.width
-                                    val trimR = (trimEndMs / dur) * size.width
-                                    if (trimL > 0f) {
-                                        drawRect(Color(0xAA000000), Offset.Zero, Size(trimL, size.height))
-                                    }
-                                    if (trimR < size.width) {
-                                        drawRect(Color(0xAA000000), Offset(trimR, 0f), Size(size.width - trimR, size.height))
-                                    }
-                                    // Crimson cut-out segments
-                                    cutRanges.forEach { c ->
-                                        val cx = (c.startMs / dur) * size.width
-                                        val cw = ((c.endMs - c.startMs) / dur) * size.width
-                                        drawRect(Color(0x99EC3750), Offset(cx, 0f), Size(cw, size.height))
-                                    }
-                                    // Amber mask bars along bottom
-                                    masks.forEach { m ->
-                                        val mx = (m.startMs / dur) * size.width
-                                        val mw = ((m.endMs - m.startMs) / dur) * size.width
-                                        drawRect(StudioTheme.Amber, Offset(mx, size.height - 6f), Size(mw.coerceAtLeast(4f), 6f))
-                                    }
-                                    // Playhead line
-                                    val px = (positionMs / dur) * size.width
-                                    drawLine(Color.White, Offset(px, 0f), Offset(px, size.height), strokeWidth = 3f)
-                                }
-                            }
-
-                            // Play/Pause + Scrubber Slider
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                        // Transport + Precision Frame-Nudge Bar
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = StudioTheme.SurfaceHigh,
-                                    modifier = Modifier.clickable {
-                                        val vv = videoViewRef ?: return@clickable
-                                        if (vv.isPlaying) {
-                                            vv.pause()
-                                            isPlaying = false
-                                        } else {
-                                            vv.start()
-                                            isPlaying = true
-                                        }
-                                    }
+                                    modifier = Modifier.clickable { togglePlayPause() }
                                 ) {
                                     Icon(
                                         imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
                                         contentDescription = if (isPlaying) "Pause" else "Play",
                                         tint = StudioTheme.InkPrimary,
                                         modifier = Modifier
-                                            .padding(8.dp)
+                                            .padding(horizontal = 10.dp, vertical = 7.dp)
                                             .size(16.dp)
                                     )
                                 }
                                 Text(
-                                    text = formatSecMs(positionMs),
-                                    color = StudioTheme.InkSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
+                                    text = "${formatSecMs(positionMs)} / ${formatSecMs(durationMs)}",
+                                    color = StudioTheme.InkPrimary,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium
                                 )
-                                Slider(
-                                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                                    onValueChange = { v ->
-                                        isScrubbing = true
-                                        positionMs = v.toLong()
-                                    },
-                                    onValueChangeFinished = {
-                                        runCatching { videoViewRef?.seekTo(positionMs.toInt()) }
-                                        isScrubbing = false
-                                    },
-                                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Color.White,
-                                        activeTrackColor = StudioTheme.Crimson,
-                                        inactiveTrackColor = StudioTheme.SurfaceHigh
-                                    ),
-                                    modifier = Modifier.weight(1f)
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                listOf("-1s" to -1000L, "-0.1s" to -100L, "+0.1s" to 100L, "+1s" to 1000L).forEach { (lbl, delta) ->
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = StudioTheme.SurfaceHigh,
+                                        modifier = Modifier.clickable { nudgeBy(delta) }
+                                    ) {
+                                        Text(
+                                            text = lbl,
+                                            color = StudioTheme.InkSecondary,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Direct-Manipulation Filmstrip Timeline (drag Mint handles to trim, drag anywhere to live-scrub!)
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(StudioTheme.SurfaceHigh)
+                        ) {
+                            val trackWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+                            var dragMode by remember { mutableStateOf(TimelineDragMode.NONE) }
+                            var wasPlayingBeforeDrag by remember { mutableStateOf(false) }
+
+                            if (filmstripThumbs.isNotEmpty()) {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    filmstripThumbs.forEach { thumb ->
+                                        Image(
+                                            bitmap = thumb,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        )
+                                    }
+                                }
+                            }
+
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(durationMs, trimStartMs, trimEndMs, trackWidthPx) {
+                                        detectTapGestures { offset ->
+                                            val targetMs = ((offset.x / trackWidthPx).coerceIn(0f, 1f) * durationMs).toLong()
+                                            seekExact(targetMs)
+                                        }
+                                    }
+                                    .pointerInput(durationMs, trimStartMs, trimEndMs, trackWidthPx) {
+                                        detectDragGestures(
+                                            onDragStart = { start ->
+                                                wasPlayingBeforeDrag = isPlaying
+                                                if (isPlaying) {
+                                                    runCatching { mediaPlayerRef?.pause() }
+                                                    isPlaying = false
+                                                }
+                                                isScrubbing = true
+                                                val dur = durationMs.toFloat().coerceAtLeast(1f)
+                                                val trimLPx = (trimStartMs / dur) * trackWidthPx
+                                                val trimRPx = (trimEndMs / dur) * trackWidthPx
+                                                val handleHitPx = with(density) { 22.dp.toPx() }
+                                                dragMode = when {
+                                                    abs(start.x - trimLPx) <= handleHitPx -> {
+                                                        pushUndoSnapshot()
+                                                        TimelineDragMode.TRIM_START
+                                                    }
+                                                    abs(start.x - trimRPx) <= handleHitPx -> {
+                                                        pushUndoSnapshot()
+                                                        TimelineDragMode.TRIM_END
+                                                    }
+                                                    else -> TimelineDragMode.SCRUB
+                                                }
+                                                if (dragMode == TimelineDragMode.SCRUB) {
+                                                    val ms = ((start.x / trackWidthPx).coerceIn(0f, 1f) * durationMs).toLong()
+                                                    seekExact(ms, throttleLive = false)
+                                                }
+                                            },
+                                            onDrag = { change, _ ->
+                                                change.consume()
+                                                val frac = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
+                                                val ms = (frac * durationMs).toLong()
+                                                when (dragMode) {
+                                                    TimelineDragMode.TRIM_START -> {
+                                                        val ns = ms.coerceIn(0L, (trimEndMs - 300L).coerceAtLeast(0L))
+                                                        trimStartMs = ns
+                                                        seekExact(ns, throttleLive = true)
+                                                    }
+                                                    TimelineDragMode.TRIM_END -> {
+                                                        val ne = ms.coerceIn((trimStartMs + 300L).coerceAtMost(durationMs), durationMs)
+                                                        trimEndMs = ne
+                                                        seekExact(ne, throttleLive = true)
+                                                    }
+                                                    TimelineDragMode.SCRUB -> {
+                                                        seekExact(ms, throttleLive = true)
+                                                    }
+                                                    TimelineDragMode.NONE -> Unit
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                seekExact(positionMs, throttleLive = false)
+                                                dragMode = TimelineDragMode.NONE
+                                                isScrubbing = false
+                                                if (wasPlayingBeforeDrag) {
+                                                    runCatching { mediaPlayerRef?.start() }
+                                                    isPlaying = true
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                dragMode = TimelineDragMode.NONE
+                                                isScrubbing = false
+                                            }
+                                        )
+                                    }
+                            ) {
+                                val dur = durationMs.toFloat().coerceAtLeast(1f)
+                                val trimL = (trimStartMs / dur) * size.width
+                                val trimR = (trimEndMs / dur) * size.width
+
+                                // Subtle time ticks when no filmstrip thumbnails (cloud preview)
+                                if (filmstripThumbs.isEmpty()) {
+                                    val ticks = 20
+                                    for (i in 1 until ticks) {
+                                        val tx = (i / ticks.toFloat()) * size.width
+                                        val h = if (i % 5 == 0) 14f else 7f
+                                        drawLine(Color(0x44FFFFFF), Offset(tx, 0f), Offset(tx, h), 1.5f)
+                                    }
+                                }
+
+                                // Dim trimmed ends
+                                if (trimL > 0f) drawRect(Color(0xBB000000), Offset.Zero, Size(trimL, size.height))
+                                if (trimR < size.width) drawRect(Color(0xBB000000), Offset(trimR, 0f), Size(size.width - trimR, size.height))
+
+                                // Cut-out crimson regions
+                                cutRanges.forEach { c ->
+                                    val cx = (c.startMs / dur) * size.width
+                                    val cw = ((c.endMs - c.startMs) / dur) * size.width
+                                    drawRect(Color(0xA6EC3750), Offset(cx, 0f), Size(cw.coerceAtLeast(4f), size.height))
+                                }
+
+                                // Pending cut start marker
+                                pendingCutStartMs?.let { ps ->
+                                    val psx = (ps / dur) * size.width
+                                    drawLine(StudioTheme.Crimson, Offset(psx, 0f), Offset(psx, size.height), strokeWidth = 4f)
+                                }
+
+                                // Amber mask bars along bottom
+                                masks.forEach { m ->
+                                    val mx = (m.startMs / dur) * size.width
+                                    val mw = ((m.endMs - m.startMs) / dur) * size.width
+                                    drawRect(
+                                        color = if (m.id == selectedMaskId) Color.White else StudioTheme.Amber,
+                                        topLeft = Offset(mx, size.height - 8f),
+                                        size = Size(mw.coerceAtLeast(6f), 8f)
+                                    )
+                                }
+
+                                // Mint trim window top/bottom rails + draggable bracket handles
+                                drawLine(StudioTheme.Mint, Offset(trimL, 2f), Offset(trimR, 2f), strokeWidth = 3f)
+                                drawLine(StudioTheme.Mint, Offset(trimL, size.height - 2f), Offset(trimR, size.height - 2f), strokeWidth = 3f)
+                                val handleW = 12f
+                                drawRoundRect(
+                                    color = StudioTheme.Mint,
+                                    topLeft = Offset((trimL - handleW / 2f).coerceAtLeast(0f), 0f),
+                                    size = Size(handleW, size.height),
+                                    cornerRadius = CornerRadius(4f, 4f)
                                 )
-                                Text(
-                                    text = formatSecMs(durationMs),
-                                    color = StudioTheme.InkSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
+                                drawRoundRect(
+                                    color = StudioTheme.Mint,
+                                    topLeft = Offset((trimR - handleW / 2f).coerceAtMost(size.width - handleW), 0f),
+                                    size = Size(handleW, size.height),
+                                    cornerRadius = CornerRadius(4f, 4f)
                                 )
+
+                                // Crisp white playhead needle + top cap
+                                val px = (positionMs / dur) * size.width
+                                drawLine(Color.White, Offset(px, 0f), Offset(px, size.height), strokeWidth = 3f)
+                                drawCircle(Color.White, radius = 5f, center = Offset(px, 6f))
                             }
                         }
 
@@ -896,7 +1352,7 @@ fun VideoEditorDialog(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(StudioTheme.SurfaceHigh)
                                 .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             availableTabs.forEach { tab ->
                                 val selected = activeTool == tab
@@ -906,89 +1362,67 @@ fun VideoEditorDialog(
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (selected) StudioTheme.Surface else Color.Transparent)
                                         .clickable { activeTool = tab }
-                                        .padding(vertical = 8.dp),
+                                        .padding(vertical = 7.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = tab.label,
                                         color = if (selected) StudioTheme.InkPrimary else StudioTheme.InkSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
-                        // Active Tool Controls
+                        // Active Tool Controls (Compact — never pushes Export CTA off-screen!)
                         when (activeTool) {
                             EditorToolTab.TRIM_CUT -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            "Trim In: ${formatSecMs(trimStartMs)}",
-                                            color = StudioTheme.InkSecondary,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                        Text(
-                                            "Trim Out: ${formatSecMs(trimEndMs)}",
-                                            color = StudioTheme.InkSecondary,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    }
-                                    RangeSlider(
-                                        value = trimStartMs.toFloat().coerceIn(0f, durationMs.toFloat())..
-                                            trimEndMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                                        onValueChange = { range ->
-                                            val newS = range.start.toLong().coerceAtLeast(0L)
-                                            val newE = range.endInclusive.toLong().coerceAtLeast(newS + 300L).coerceAtMost(durationMs)
-                                            trimStartMs = newS
-                                            trimEndMs = newE
-                                        },
-                                        onValueChangeFinished = {
-                                            runCatching { videoViewRef?.seekTo(trimStartMs.toInt()) }
-                                        },
-                                        valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = StudioTheme.Mint,
-                                            activeTrackColor = StudioTheme.Mint,
-                                            inactiveTrackColor = StudioTheme.SurfaceHigh
-                                        )
-                                    )
+                                        // 1-tap Set Trim In
+                                        Surface(
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = StudioTheme.SurfaceHigh,
+                                            border = BorderStroke(1.dp, StudioTheme.Mint.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable {
+                                                    pushUndoSnapshot()
+                                                    trimStartMs = positionMs.coerceIn(0L, (trimEndMs - 300L).coerceAtLeast(0L))
+                                                }
+                                        ) {
+                                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                Text("[ Set In", color = StudioTheme.Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
 
-                                    // Middle-Cut Controls
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
+                                        // Middle Cut Start / End
                                         val pendingStart = pendingCutStartMs
                                         if (pendingStart == null) {
                                             Surface(
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = RoundedCornerShape(9.dp),
                                                 color = StudioTheme.SurfaceHigh,
                                                 border = BorderStroke(1.dp, StudioTheme.Crimson.copy(alpha = 0.5f)),
                                                 modifier = Modifier
-                                                    .weight(1f)
+                                                    .weight(1.3f)
                                                     .clickable { pendingCutStartMs = positionMs }
                                             ) {
-                                                Text(
-                                                    text = "Cut Start @ ${formatSecMs(positionMs)}",
-                                                    color = StudioTheme.InkPrimary,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                                                )
+                                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                    Text("Cut Here", color = StudioTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                }
                                             }
                                         } else {
                                             Surface(
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = RoundedCornerShape(9.dp),
                                                 color = StudioTheme.Crimson,
                                                 modifier = Modifier
-                                                    .weight(1f)
+                                                    .weight(1.3f)
                                                     .clickable {
                                                         val s = minOf(pendingStart, positionMs)
                                                         val e = maxOf(pendingStart, positionMs)
@@ -1001,22 +1435,49 @@ fun VideoEditorDialog(
                                                         pendingCutStartMs = null
                                                     }
                                             ) {
-                                                Text(
-                                                    text = "Cut End (${formatSecMs(pendingStart)}→${formatSecMs(positionMs)})",
-                                                    color = Color.White,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                                                )
+                                                Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                    Text("End Cut", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                }
                                             }
-                                            TextButton(onClick = { pendingCutStartMs = null }) {
-                                                Text("Cancel", color = StudioTheme.InkSecondary, fontSize = 12.sp)
+                                        }
+
+                                        // 1-tap Set Trim Out
+                                        Surface(
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = StudioTheme.SurfaceHigh,
+                                            border = BorderStroke(1.dp, StudioTheme.Mint.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable {
+                                                    pushUndoSnapshot()
+                                                    trimEndMs = positionMs.coerceIn((trimStartMs + 300L).coerceAtMost(durationMs), durationMs)
+                                                }
+                                        ) {
+                                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                Text("Set Out ]", color = StudioTheme.Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                             }
                                         }
                                     }
 
-                                    if (cutRanges.isNotEmpty()) {
+                                    if (cutRanges.isNotEmpty() || pendingCutStartMs != null) {
                                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            pendingCutStartMs?.let { ps ->
+                                                item {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = StudioTheme.Crimson.copy(alpha = 0.25f),
+                                                        modifier = Modifier.clickable { pendingCutStartMs = null }
+                                                    ) {
+                                                        Text(
+                                                            "Cut from ${formatSecMs(ps)}… (cancel ×)",
+                                                            color = Color.White,
+                                                            fontSize = 11.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             items(cutRanges) { cut ->
                                                 Surface(
                                                     shape = RoundedCornerShape(999.dp),
@@ -1028,11 +1489,11 @@ fun VideoEditorDialog(
                                                     }
                                                 ) {
                                                     Text(
-                                                        text = "Cut ${formatSecMs(cut.startMs)}–${formatSecMs(cut.endMs)}  ×",
+                                                        text = "Cut ${formatSecMs(cut.startMs)}–${formatSecMs(cut.endMs)} ×",
                                                         color = StudioTheme.InkPrimary,
                                                         fontSize = 11.sp,
                                                         fontFamily = FontFamily.Monospace,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                                     )
                                                 }
                                             }
@@ -1042,13 +1503,15 @@ fun VideoEditorDialog(
                             }
 
                             EditorToolTab.MASKS -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    val selected = masks.firstOrNull { it.id == selectedMaskId }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Surface(
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = RoundedCornerShape(9.dp),
                                             color = StudioTheme.Amber.copy(alpha = 0.2f),
                                             border = BorderStroke(1.dp, StudioTheme.Amber.copy(alpha = 0.6f)),
                                             modifier = Modifier
@@ -1071,76 +1534,90 @@ fun VideoEditorDialog(
                                                     selectedMaskId = box.id
                                                 }
                                         ) {
-                                            Text(
-                                                text = "+ Add Blur Mask @ ${formatSecMs(positionMs)}",
-                                                color = StudioTheme.InkPrimary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                                            )
+                                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                Text("+ Add Mask (or drag on video)", color = StudioTheme.InkPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+
+                                        if (selected != null) {
+                                            if (!isCloud) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(9.dp),
+                                                    color = StudioTheme.SurfaceHigh,
+                                                    modifier = Modifier.clickable {
+                                                        pushUndoSnapshot()
+                                                        val nextStyle = if (selected.style == RedactionStyle.PIXELATE) {
+                                                            RedactionStyle.SOLID_BLACK
+                                                        } else RedactionStyle.PIXELATE
+                                                        masks = masks.map { if (it.id == selected.id) it.copy(style = nextStyle) else it }
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        selected.style.label,
+                                                        color = StudioTheme.Amber,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                                    )
+                                                }
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(9.dp),
+                                                color = StudioTheme.Crimson.copy(alpha = 0.2f),
+                                                modifier = Modifier.clickable {
+                                                    pushUndoSnapshot()
+                                                    masks = masks.filterNot { it.id == selected.id }
+                                                    selectedMaskId = masks.lastOrNull()?.id
+                                                }
+                                            ) {
+                                                Text(
+                                                    "Del",
+                                                    color = StudioTheme.Crimson,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                                )
+                                            }
                                         }
                                     }
 
-                                    val selected = masks.firstOrNull { it.id == selectedMaskId }
                                     if (selected != null) {
-                                        Text(
-                                            "Drag box on video to move · Drag amber dot to resize",
-                                            color = StudioTheme.InkMuted,
-                                            fontSize = 11.sp
-                                        )
+                                        var maskSliderSnapshotPushed by remember(selected.id) { mutableStateOf(false) }
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Text(
-                                                "Mask: ${formatSecMs(selected.startMs)} → ${formatSecMs(selected.endMs)}",
-                                                color = StudioTheme.InkSecondary,
-                                                fontSize = 11.sp,
+                                                "${formatSecMs(selected.startMs)}–${formatSecMs(selected.endMs)}",
+                                                color = StudioTheme.Amber,
+                                                fontSize = 10.sp,
                                                 fontFamily = FontFamily.Monospace
                                             )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                if (!isCloud) {
-                                                    TextButton(
-                                                        onClick = {
-                                                            pushUndoSnapshot()
-                                                            val nextStyle = if (selected.style == RedactionStyle.PIXELATE) {
-                                                                RedactionStyle.SOLID_BLACK
-                                                            } else RedactionStyle.PIXELATE
-                                                            masks = masks.map { if (it.id == selected.id) it.copy(style = nextStyle) else it }
-                                                        },
-                                                        contentPadding = PaddingValues(horizontal = 8.dp)
-                                                    ) {
-                                                        Text(selected.style.label, color = StudioTheme.Amber, fontSize = 11.sp)
-                                                    }
-                                                }
-                                                TextButton(
-                                                    onClick = {
+                                            RangeSlider(
+                                                value = selected.startMs.toFloat().coerceIn(0f, durationMs.toFloat())..
+                                                    selected.endMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                                                onValueChange = { r ->
+                                                    if (!maskSliderSnapshotPushed) {
                                                         pushUndoSnapshot()
-                                                        masks = masks.filterNot { it.id == selected.id }
-                                                        selectedMaskId = masks.lastOrNull()?.id
-                                                    },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp)
-                                                ) {
-                                                    Text("Remove", color = StudioTheme.Crimson, fontSize = 11.sp)
-                                                }
-                                            }
-                                        }
-                                        RangeSlider(
-                                            value = selected.startMs.toFloat().coerceIn(0f, durationMs.toFloat())..
-                                                selected.endMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                                            onValueChange = { r ->
-                                                val ns = r.start.toLong().coerceAtLeast(0L)
-                                                val ne = r.endInclusive.toLong().coerceAtLeast(ns + 200L).coerceAtMost(durationMs)
-                                                masks = masks.map { if (it.id == selected.id) it.copy(startMs = ns, endMs = ne) else it }
-                                            },
-                                            valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = StudioTheme.Amber,
-                                                activeTrackColor = StudioTheme.Amber,
-                                                inactiveTrackColor = StudioTheme.SurfaceHigh
+                                                        maskSliderSnapshotPushed = true
+                                                    }
+                                                    val ns = r.start.toLong().coerceAtLeast(0L)
+                                                    val ne = r.endInclusive.toLong().coerceAtLeast(ns + 200L).coerceAtMost(durationMs)
+                                                    masks = masks.map { if (it.id == selected.id) it.copy(startMs = ns, endMs = ne) else it }
+                                                },
+                                                onValueChangeFinished = { maskSliderSnapshotPushed = false },
+                                                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = StudioTheme.Amber,
+                                                    activeTrackColor = StudioTheme.Amber,
+                                                    inactiveTrackColor = StudioTheme.SurfaceHigh
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(28.dp)
                                             )
-                                        )
+                                        }
                                     } else if (masks.isNotEmpty()) {
                                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             items(masks) { m ->
@@ -1149,17 +1626,82 @@ fun VideoEditorDialog(
                                                     color = StudioTheme.Amber.copy(alpha = 0.16f),
                                                     modifier = Modifier.clickable {
                                                         selectedMaskId = m.id
-                                                        runCatching { videoViewRef?.seekTo(m.startMs.toInt()) }
+                                                        seekExact(m.startMs)
                                                     }
                                                 ) {
                                                     Text(
                                                         "Mask ${formatSecMs(m.startMs)}–${formatSecMs(m.endMs)}",
                                                         color = StudioTheme.InkPrimary,
                                                         fontSize = 11.sp,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                                     )
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+
+                            EditorToolTab.CROP_ROTATE -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    fun applyAspectPreset(targetAspect: Float?) {
+                                        pushUndoSnapshot()
+                                        if (targetAspect == null || videoAspectRatio <= 0f) {
+                                            cropRect = NormalizedCropRect.FULL
+                                            return
+                                        }
+                                        val normRatio = targetAspect / videoAspectRatio
+                                        if (normRatio < 1f) {
+                                            val w = normRatio.coerceIn(0.2f, 1f)
+                                            val pad = (1f - w) / 2f
+                                            cropRect = NormalizedCropRect(pad, 0f, 1f - pad, 1f)
+                                        } else {
+                                            val h = (1f / normRatio).coerceIn(0.2f, 1f)
+                                            val pad = (1f - h) / 2f
+                                            cropRect = NormalizedCropRect(0f, pad, 1f, 1f - pad)
+                                        }
+                                    }
+
+                                    listOf(
+                                        "Full" to null,
+                                        "16:9" to (16f / 9f),
+                                        "9:16" to (9f / 16f),
+                                        "1:1" to 1f
+                                    ).forEach { (label, ratio) ->
+                                        Surface(
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = StudioTheme.SurfaceHigh,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { applyAspectPreset(ratio) }
+                                        ) {
+                                            Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                                Text(label, color = StudioTheme.InkPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = StudioTheme.Sky.copy(alpha = 0.2f),
+                                        border = BorderStroke(1.dp, StudioTheme.Sky.copy(alpha = 0.6f)),
+                                        modifier = Modifier
+                                            .weight(1.3f)
+                                            .clickable {
+                                                pushUndoSnapshot()
+                                                rotationDegrees = (rotationDegrees + 90) % 360
+                                            }
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                if (rotationDegrees == 0) "Rotate 90°" else "Rot ${rotationDegrees}°",
+                                                color = StudioTheme.Sky,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
                                         }
                                     }
                                 }
@@ -1173,7 +1715,7 @@ fun VideoEditorDialog(
                                     listOf(0.5f, 1.0f, 2.0f, 4.0f, 8.0f).forEach { spd ->
                                         val active = abs(speedMultiplier - spd) < 0.01f
                                         Surface(
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = RoundedCornerShape(9.dp),
                                             color = if (active) StudioTheme.Mint else StudioTheme.SurfaceHigh,
                                             modifier = Modifier
                                                 .weight(1f)
@@ -1183,7 +1725,7 @@ fun VideoEditorDialog(
                                                 }
                                         ) {
                                             Box(
-                                                modifier = Modifier.padding(vertical = 9.dp),
+                                                modifier = Modifier.padding(vertical = 8.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
@@ -1199,17 +1741,16 @@ fun VideoEditorDialog(
                             }
                         }
 
-                        // Cloud tracked-time status pill
                         if (isCloud && cloudUncutSec > 0) {
                             Text(
-                                text = "Lookout tracked time: ${SessionTimerRatchet.formatDuration(cloudTrackedSec)} (uncut ${SessionTimerRatchet.formatDuration(cloudUncutSec)}) · ${cloudUnits?.recompilesRemaining ?: 0} edits left",
+                                text = "Lookout tracked: ${SessionTimerRatchet.formatDuration(cloudTrackedSec)} (uncut ${SessionTimerRatchet.formatDuration(cloudUncutSec)}) · ${cloudUnits?.recompilesRemaining ?: 0} edits left",
                                 color = StudioTheme.InkMuted,
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
 
-                        // Primary Export / Publish CTA
+                        // Pinned Primary Export / Publish CTA Row
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1255,7 +1796,7 @@ fun VideoEditorDialog(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(46.dp)
+                                        .height(44.dp)
                                 ) {
                                     Text(
                                         text = if (isExporting) "Publishing..." else "Save & Publish to Lapse",
@@ -1272,7 +1813,7 @@ fun VideoEditorDialog(
                                             containerColor = StudioTheme.Crimson,
                                             contentColor = Color.White
                                         ),
-                                        modifier = Modifier.height(46.dp)
+                                        modifier = Modifier.height(44.dp)
                                     ) {
                                         Text("Publish", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     }
@@ -1280,7 +1821,7 @@ fun VideoEditorDialog(
                             } else if (target is VideoEditorTarget.LocalFile) {
                                 fun runLocalExport(shareAfter: Boolean) {
                                     scope.launch {
-                                        runCatching { videoViewRef?.pause() }
+                                        runCatching { mediaPlayerRef?.pause() }
                                         isPlaying = false
                                         isExporting = true
                                         exportProgress = 0
@@ -1300,6 +1841,8 @@ fun VideoEditorDialog(
                                                 cutRanges = cutRanges,
                                                 redactions = masks,
                                                 speedMultiplier = speedMultiplier,
+                                                crop = cropRect,
+                                                rotationDegrees = rotationDegrees,
                                                 onProgress = { pct -> exportProgress = pct }
                                             )
                                         }
@@ -1333,7 +1876,7 @@ fun VideoEditorDialog(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(46.dp)
+                                        .height(44.dp)
                                 ) {
                                     Text(
                                         text = if (isExporting) "Exporting $exportProgress%..." else "Export MP4",
@@ -1352,7 +1895,7 @@ fun VideoEditorDialog(
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(46.dp)
+                                            .height(44.dp)
                                     ) {
                                         Text("Publish to Lapse", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     }
@@ -1367,7 +1910,7 @@ fun VideoEditorDialog(
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(46.dp)
+                                            .height(44.dp)
                                     ) {
                                         Text("Export & Share", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     }
