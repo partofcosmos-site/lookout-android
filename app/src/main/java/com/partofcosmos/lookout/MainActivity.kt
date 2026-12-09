@@ -311,6 +311,8 @@ private fun LookoutAppRoot(
     var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
     var inspectedFrameIdx by remember { mutableStateOf<Int?>(null) }
     var toastMsg by remember { mutableStateOf<String?>(null) }
+    var editorTarget by remember { mutableStateOf<VideoEditorTarget?>(null) }
+    var pendingEditToken by remember { mutableStateOf<String?>(null) }
     var activeLegalDoc by remember { mutableStateOf<LegalDocument?>(null) }
     LaunchedEffect(toastMsg) {
         if (toastMsg != null) {
@@ -337,8 +339,6 @@ private fun LookoutAppRoot(
     var webSheet by remember { mutableStateOf<Pair<String, String>?>(null) }
     var nativePublishTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
-    var editorTarget by remember { mutableStateOf<VideoEditorTarget?>(null) }
-    var pendingEditToken by remember { mutableStateOf<String?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showHackatimeDialog by remember { mutableStateOf(false) }
     val hackatimeLive by HackatimeTracker.liveState.collectAsState()
@@ -796,7 +796,7 @@ private fun LookoutAppRoot(
             onCloudCompiled = { resp ->
                 editorTarget = null
                 showToast(
-                    if (resp.compiling) "Compiling edited timelapse on Lookout..."
+                    if (!resp.instant) "Compiling edited timelapse on Lookout..."
                     else "Published edited timelapse!"
                 )
             },

@@ -11,7 +11,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -88,7 +88,7 @@ class LookoutEditorTest {
                 .setResponseCode(200)
                 .setBody(
                     """{
-                      "units":[{"index":0,"duration":1.0,"timestamp":"2026-12-09T10:00:00Z","tracked":60}],
+                      "units":[{"id":"u0","kind":"screenshot","duration":1.0,"videoStart":0.0,"videoEnd":1.0,"tracked":60}],
                       "cuts":[],
                       "masks":[],
                       "editable":true,
@@ -109,21 +109,34 @@ class LookoutEditorTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"editHoldUntil":"2026-12-09T11:02:00Z"}""")
+                .setBody("""{"editHoldUntil":"2026-12-09T11:02:00Z","held":true}""")
         )
         val hb = api.renewEditHold("tok_edit_1")
         assertEquals("2026-12-09T11:02:00Z", hb.editHoldUntil)
+        assertTrue(hb.held)
 
         // 4. PUT /cuts
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"unitsTotal":10,"unitsCut":2,"trackedSeconds":480,"uncutTrackedSeconds":600}""")
+                .setBody("""{"cuts":[{"start":"u1","end":"u2"}],"masks":[],"unitsTotal":10,"unitsCut":2,"trackedSeconds":480,"uncutTrackedSeconds":600}""")
         )
         val putResp = api.putSessionEdits(
             token = "tok_edit_1",
-            cuts = listOf(CutInterval(1, 2)),
-            masks = listOf(MaskRegion(0.1f, 0.2f, 0.3f, 0.2f, 0, 5))
+            cuts = listOf(CutInterval("u1", "u2")),
+            masks = listOf(
+                MaskRegion(
+                    id = "m1",
+                    start = "u0",
+                    end = "u5",
+                    startSec = 0.0,
+                    endSec = 5.0,
+                    x = 0.1,
+                    y = 0.2,
+                    width = 0.3,
+                    height = 0.2
+                )
+            )
         )
         assertEquals(2, putResp.unitsCut)
         assertEquals(480, putResp.trackedSeconds)
@@ -135,10 +148,10 @@ class LookoutEditorTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"compiling":true,"status":"compiling","videoUrl":"https://cdn.example.com/final.mp4"}""")
+                .setBody("""{"status":"compiling","instant":false,"recompilesRemaining":4,"redirectUrl":"https://lapse.hackclub.com/s/1"}""")
         )
         val comp = api.compileSession("tok_edit_1")
-        assertTrue(comp.compiling)
-        assertNotNull(comp.videoUrl)
+        assertFalse(comp.instant)
+        assertEquals(4, comp.recompilesRemaining)
     }
 }
