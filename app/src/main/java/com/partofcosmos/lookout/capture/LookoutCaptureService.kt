@@ -568,18 +568,29 @@ class LookoutCaptureService : Service() {
                     mediaProjectionCallback = null
                     mediaProjection = null
                     if (_state.value.status == SessionLifecycleStatus.ACTIVE) {
+                        // v3.5.0: Concurrent recorder resilience — if Samsung/system screen recorder
+                        // preempts MediaProjection, seamlessly fail over to Shizuku UID 2000 mirror
+                        // without pausing or dropping the active Lookout session.
+                        if (tryFailoverToShizukuMirror()) {
+                            val secs = ratchet.getDisplaySeconds()
+                            updateNotification(
+                                "Shizuku Failover \u00B7 ${SessionTimerRatchet.formatDuration(secs)} \u00B7 concurrent recorder safe",
+                                isPaused = false
+                            )
+                            return@launch
+                        }
                         ratchet.onSourceLoss()
                         _state.update {
                             it.copy(
                                 captureHealth = CaptureHealth.SOURCE_LOSS,
-                                staleCaptureBanner = "Screen projection stopped by system"
+                                staleCaptureBanner = "Screen projection preempted by another recorder"
                             )
                         }
                         pauseActiveSession(fromSourceLoss = true)
                         _state.update {
                             it.copy(
                                 captureHealth = CaptureHealth.SOURCE_LOSS,
-                                lastError = "Screen projection stopped by system. Tap Record to re-grant."
+                                lastError = "Screen projection preempted by another recorder. Start Shizuku & tap Resume, or tap Record to re-grant."
                             )
                         }
                     }
@@ -627,6 +638,40 @@ class LookoutCaptureService : Service() {
         notifyQuickSettingsTile()
         startTicker()
         startCaptureLoop(token, initialWarmupMs = 450L)
+    }
+
+    /**
+     * v3.5.0: Seamless failover from MediaProjection to Shizuku UID 2000 mirror
+     * when Android revokes MediaProjection due to a concurrent native screen recorder.
+     */
+    private suspend fun tryFailoverToShizukuMirror(): Boolean {
+        if (!ShizukuCaptureManager.ensureBound()) return false
+        var waitedMs = 0L
+        while (!ShizukuCaptureManager.isConnected && waitedMs < 2000L) {
+            delay(100L)
+            waitedMs += 100L
+        }
+        if (!ShizukuCaptureManager.isConnected) return false
+        val (targetW, targetH) = computeFullScreenCaptureSize()
+        val reader = ShizukuCaptureManager.startMirror(targetW, targetH) ?: return false
+        usingShizukuMirror = true
+        isSingleAppMode = false
+        isCapturedContentVisible = true
+        synchronized(captureLock) {
+            currentCaptureW = targetW
+            currentCaptureH = targetH
+            currentCaptureDpi = resources.displayMetrics.densityDpi
+        }
+        _state.update {
+            it.copy(
+                orientationLabel = if (targetW > targetH) "LANDSCAPE" else "PORTRAIT",
+                isSingleAppMode = false,
+                captureHealth = CaptureHealth.CAPTURING,
+                staleCaptureBanner = "Shizuku failover active \u00B7 concurrent recorder safe",
+                lastError = null
+            )
+        }
+        return true
     }
 
     private suspend fun startShizukuScreenSession(token: String, intervalSec: Int) {
@@ -1405,8 +1450,13 @@ class LookoutCaptureService : Service() {
     private suspend fun resumeActiveSession() = lifecycleMutex.withLock {
         val token = activeToken ?: return
         if (activeMode == CaptureMode.SCREEN && !usingShizukuMirror && mediaProjection == null) {
-            _state.update { it.copy(lastError = "Screen projection expired. Start a new recording to re-grant.") }
-            return
+            // v3.5.0: Auto-recover revoked MediaProjection via Shizuku UID 2000 mirror if available
+            if (!tryFailoverToShizukuMirror()) {
+                _state.update {
+                    it.copy(lastError = "Screen projection expired. Enable Shizuku and tap Resume, or tap Record to re-grant.")
+                }
+                return
+            }
         }
         val isLocal = LookoutApiClient.isLocalToken(token)
         try {
