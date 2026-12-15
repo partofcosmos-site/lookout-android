@@ -101,7 +101,20 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import android.media.MediaMetadataRetriever
 import android.util.LruCache
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.partofcosmos.lookout.capture.SessionStorage
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.material3.Typography
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -366,8 +379,10 @@ private fun LookoutAppRoot(
     var singleAppCapture by remember { mutableStateOf(uiPrefs.getBoolean("single_app_capture", true)) }
     var localIntervalSec by remember { mutableIntStateOf(5) }
     var programs by remember { mutableStateOf(listOf(FALLBACK_LAPSE)) }
-    var linkedPrograms by remember { mutableStateOf(pairingManager.getLinkedPrograms()) }
-    var savedSessions by remember { mutableStateOf(historyStore.list()) }
+    val haptics = LocalHapticFeedback.current
+    var linkedPrograms by remember { mutableStateOf<List<LinkedProgram>>(emptyList()) }
+    var savedSessions by remember { mutableStateOf<List<SavedSession>>(emptyList()) }
+    var shizukuReady by remember { mutableStateOf(false) }
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var appSearch by remember { mutableStateOf("") }
     var manualInput by remember { mutableStateOf("") }
@@ -628,6 +643,16 @@ private fun LookoutAppRoot(
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        launch(Dispatchers.IO) {
+            val loadedLinks = runCatching { pairingManager.getLinkedPrograms() }.getOrDefault(emptyList())
+            val loadedSessions = runCatching { historyStore.list() }.getOrDefault(emptyList())
+            val shizukuOk = runCatching { ShizukuCaptureManager.isAvailableAndGranted() }.getOrDefault(false)
+            withContext(Dispatchers.Main) {
+                if (linkedPrograms.isEmpty() && loadedLinks.isNotEmpty()) linkedPrograms = loadedLinks
+                if (savedSessions.isEmpty() && loadedSessions.isNotEmpty()) savedSessions = loadedSessions
+                shizukuReady = shizukuOk
+            }
         }
         launch {
             runCatching { pairingManager.fetchPrograms() }.onSuccess { if (it.isNotEmpty()) programs = it }
@@ -984,7 +1009,7 @@ private fun LookoutAppRoot(
                     selected = activeTab,
                     state = state,
                     isLinked = isLinked,
-                    onSelect = { activeTab = it }
+                    onSelect = { tab -> if (tab != activeTab) { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); activeTab = tab } }
                 )
             }
             Scaffold(
@@ -1001,7 +1026,7 @@ private fun LookoutAppRoot(
                     if (!isTablet) {
                         DockedBottomBar(
                             selected = activeTab,
-                            onSelect = { activeTab = it }
+                            onSelect = { tab -> if (tab != activeTab) { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); activeTab = tab } }
                         )
                     }
                 }
@@ -1019,20 +1044,42 @@ private fun LookoutAppRoot(
                     ) {
 
 
-            when (activeTab) {
+            Crossfade(
+                targetState = activeTab,
+                animationSpec = tween(150),
+                label = "MainTabCrossfade"
+            ) { currentTab ->
+            when (currentTab) {
                 MainTab.RECORD -> RecordScreen(
                     isTablet = isTablet,
                     state = state,
                     source = source,
-                    onSourceChange = { source = it },
+                    onSourceChange = {
+                        if (it != source) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            source = it
+                        }
+                    },
                     recordToCloud = recordToCloud,
-                    onToggleDestination = { recordToCloud = it },
+                    onToggleDestination = {
+                        if (it != recordToCloud) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            recordToCloud = it
+                        }
+                    },
                     isLinked = isLinked,
+                    hackatimeConnected = hackatimeConnected,
+                    shizukuReady = shizukuReady,
+                    onOpenSettings = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        activeTab = MainTab.SETTINGS
+                    },
                     isBusy = isBusy,
                     isLiveOrPaused = isLiveOrPaused,
                     inspectedFrameIdx = inspectedFrameIdx,
                     onInspectFrame = { idx -> inspectedFrameIdx = if (inspectedFrameIdx == idx) null else idx },
                     onStart = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (recordToCloud) startCloudSession() else startLocalSession()
                     },
                     onPauseResume = {
@@ -1043,7 +1090,10 @@ private fun LookoutAppRoot(
                         }
                         LookoutCaptureService.sendCommand(context, action)
                     },
-                    onStop = { LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP) },
+                    onStop = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                    },
                     onStopAndEdit = {
                         pendingEditToken = state.token
                         LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP_AND_EDIT)
@@ -1258,6 +1308,7 @@ private fun LookoutAppRoot(
                     onShowOnboarding = { onboardingDone = false },
                     onOpenLegal = { activeLegalDoc = it }
                 )
+            }
             }
                     }
                     androidx.compose.animation.AnimatedVisibility(
@@ -1490,6 +1541,40 @@ private fun DockedBottomBar(
 }
 
 @Composable
+private fun ReadinessChip(
+    label: String,
+    dotColor: Color,
+    onClick: (() -> Unit)? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = CalmTheme.Surface,
+        border = BorderStroke(1.dp, CalmTheme.Border),
+        modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = label,
+                color = CalmTheme.InkSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun RecordScreen(
     isTablet: Boolean = false,
     state: RecorderUiState,
@@ -1498,6 +1583,9 @@ private fun RecordScreen(
     recordToCloud: Boolean,
     onToggleDestination: (Boolean) -> Unit,
     isLinked: Boolean,
+    hackatimeConnected: Boolean = false,
+    shizukuReady: Boolean = false,
+    onOpenSettings: () -> Unit = {},
     isBusy: Boolean,
     isLiveOrPaused: Boolean,
     inspectedFrameIdx: Int?,
@@ -1575,6 +1663,31 @@ private fun RecordScreen(
             }
         }
 
+        if (!isLiveOrPaused) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ReadinessChip(
+                    label = if (isLinked) "Lapse \u00B7 Linked" else "Lapse \u00B7 Sign in",
+                    dotColor = if (isLinked) CalmTheme.Mint else CalmTheme.Amber,
+                    onClick = if (isLinked) null else onOpenSettings
+                )
+                ReadinessChip(
+                    label = if (hackatimeConnected) "Hackatime \u00B7 Linked" else "Hackatime \u00B7 Off",
+                    dotColor = if (hackatimeConnected) CalmTheme.Mint else CalmTheme.InkMuted,
+                    onClick = if (hackatimeConnected) null else onOpenSettings
+                )
+                if (shizukuReady) {
+                    ReadinessChip(
+                        label = "Shizuku",
+                        dotColor = CalmTheme.Mint
+                    )
+                }
+            }
+        }
+
         val heroCard: @Composable () -> Unit = {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1594,7 +1707,7 @@ private fun RecordScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = if (isLiveOrPaused) {
-                                    "${state.screenshotCount} frames \u00B7 ${state.trackedSeconds}s credited"
+                                    if (state.status == SessionLifecycleStatus.PAUSED) "Recording Paused" else "Recording Live"
                                 } else if (hasCompletedResult) {
                                     "Finished \u00B7 ${state.screenshotCount} frames"
                                 } else {
@@ -1603,16 +1716,108 @@ private fun RecordScreen(
                                 color = CalmTheme.InkSecondary,
                                 style = MaterialTheme.typography.labelMedium
                             )
-                            Text(
-                                text = SessionTimerRatchet.formatDuration(state.displaySeconds),
-                                color = CalmTheme.InkPrimary,
-                                style = MaterialTheme.typography.displayMedium
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (state.status == SessionLifecycleStatus.ACTIVE) {
+                                    val pulseTransition = rememberInfiniteTransition(label = "liveDotPulse")
+                                    val dotAlpha by pulseTransition.animateFloat(
+                                        initialValue = 1f,
+                                        targetValue = 0.3f,
+                                        animationSpec = infiniteRepeatable(
+                                            animation = tween(900),
+                                            repeatMode = RepeatMode.Reverse
+                                        ),
+                                        label = "liveDotAlpha"
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .alpha(dotAlpha)
+                                            .clip(CircleShape)
+                                            .background(CalmTheme.Crimson)
+                                    )
+                                } else if (state.status == SessionLifecycleStatus.PAUSED) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(CalmTheme.Amber)
+                                    )
+                                }
+                                Text(
+                                    text = SessionTimerRatchet.formatDuration(state.displaySeconds),
+                                    color = CalmTheme.InkPrimary,
+                                    style = MaterialTheme.typography.displayMedium
+                                )
+                            }
                         }
 
                         if (hasCompletedResult) {
                             TextButton(onClick = onDiscard) {
                                 Text("Discard", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    if (isLiveOrPaused) {
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "${state.screenshotCount}",
+                                    color = CalmTheme.InkPrimary,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum")
+                                )
+                                Text(
+                                    text = "Frames",
+                                    color = CalmTheme.InkMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Box(Modifier.width(0.5.dp).height(28.dp).background(CalmTheme.Divider))
+                            Column(
+                                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = SessionTimerRatchet.formatDuration(state.trackedSeconds),
+                                    color = CalmTheme.InkPrimary,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum")
+                                )
+                                Text(
+                                    text = "Credited",
+                                    color = CalmTheme.InkMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Box(Modifier.width(0.5.dp).height(28.dp).background(CalmTheme.Divider))
+                            Column(
+                                modifier = Modifier.weight(1f).padding(start = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = if (state.isLocalMode) "Local MP4" else "Lapse Cloud",
+                                    color = CalmTheme.InkPrimary,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Mode",
+                                    color = CalmTheme.InkMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
                         }
                     }
@@ -1763,7 +1968,16 @@ private fun RecordScreen(
                                             ),
                                             contentPadding = PaddingValues(vertical = 13.dp),
                                             modifier = Modifier.weight(1f)
-                                        ) { Text("Watch MP4", fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                                        ) {
+                                            Icon(
+                                                imageVector = LookoutIcons.Play,
+                                                contentDescription = null,
+                                                tint = CalmTheme.ActionPrimaryInk,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(7.dp))
+                                            Text("Watch MP4", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        }
                                     }
                                     if (canEdit) {
                                         Button(
@@ -1900,6 +2114,13 @@ private fun RecordScreen(
                             contentPadding = PaddingValues(vertical = 15.dp),
                             modifier = Modifier.weight(1f)
                         ) {
+                            Icon(
+                                imageVector = if (state.status == SessionLifecycleStatus.PAUSED) LookoutIcons.Play else LookoutIcons.Pause,
+                                contentDescription = null,
+                                tint = CalmTheme.InkPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(7.dp))
                             Text(
                                 text = if (state.status == SessionLifecycleStatus.PAUSED) "Resume" else "Pause",
                                 fontSize = 15.sp,
@@ -1916,6 +2137,13 @@ private fun RecordScreen(
                             contentPadding = PaddingValues(vertical = 15.dp),
                             modifier = Modifier.weight(1f)
                         ) {
+                            Icon(
+                                imageVector = LookoutIcons.StopSquare,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(7.dp))
                             Text("Stop", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
@@ -1957,6 +2185,13 @@ private fun RecordScreen(
                             Spacer(Modifier.width(10.dp))
                             Text("Starting...", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         } else {
+                            Icon(
+                                imageVector = if (recordToCloud && !isLinked) LookoutIcons.PlugConnect else LookoutIcons.RecordLens,
+                                contentDescription = null,
+                                tint = CalmTheme.ActionPrimaryInk,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = when {
                                     recordToCloud && !isLinked -> "Sign in with Lapse"
@@ -1997,12 +2232,18 @@ private fun AppsScreen(
     onSearchChange: (String) -> Unit,
     onRecordApp: (String) -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     var onlyCoding by remember { mutableStateOf(false) }
-    val filtered = remember(apps, search, onlyCoding) {
+
+    // Pre-enrich CodingAppRegistry lookup ONCE per installed apps snapshot so rows never re-query
+    val enrichedApps = remember(apps) {
+        apps.map { app -> app to CodingAppRegistry.findKnownApp(app.packageName) }
+    }
+    val filtered = remember(enrichedApps, search, onlyCoding) {
         val q = search.trim().lowercase()
-        apps.filter { app ->
+        enrichedApps.filter { (app, knownCodingApp) ->
             val matchesQuery = q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q)
-            val matchesCoding = !onlyCoding || CodingAppRegistry.findKnownApp(app.packageName) != null
+            val matchesCoding = !onlyCoding || knownCodingApp != null
             matchesQuery && matchesCoding
         }
     }
@@ -2073,7 +2314,10 @@ private fun AppsScreen(
                 shape = RoundedCornerShape(10.dp),
                 color = if (onlyCoding) CalmTheme.SurfaceSubtle else CalmTheme.Surface,
                 border = BorderStroke(1.dp, if (onlyCoding) CalmTheme.BorderFocus else CalmTheme.Border),
-                modifier = Modifier.clickable { onlyCoding = !onlyCoding }
+                modifier = Modifier.clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onlyCoding = !onlyCoding
+                }
             ) {
                 Text(
                     text = if (onlyCoding) "Coding" else "All",
@@ -2133,8 +2377,7 @@ private fun AppsScreen(
             return
         }
 
-        val renderAppItem: @Composable (InstalledAppEntry, Boolean) -> Unit = { app, asCard ->
-            val knownCodingApp = remember(app.packageName) { CodingAppRegistry.findKnownApp(app.packageName) }
+        val renderAppItem: @Composable (InstalledAppEntry, Boolean?, Boolean) -> Unit = { app, isOpenSourceCoding, asCard ->
             val rowContent: @Composable () -> Unit = {
                 Row(
                     modifier = Modifier
@@ -2174,14 +2417,14 @@ private fun AppsScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (knownCodingApp != null) {
+                            if (isOpenSourceCoding != null) {
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
                                     color = CalmTheme.SurfaceRaised,
                                     border = BorderStroke(0.5.dp, CalmTheme.Border)
                                 ) {
                                     Text(
-                                        text = if (knownCodingApp.isOpenSource) "FOSS" else "Code",
+                                        text = if (isOpenSourceCoding) "FOSS" else "Code",
                                         color = CalmTheme.InkSecondary,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
@@ -2228,18 +2471,24 @@ private fun AppsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                gridItems(filtered, key = { it.packageName }) { app ->
-                    renderAppItem(app, true)
+                gridItems(filtered, key = { it.first.packageName }) { (app, known) ->
+                    renderAppItem(app, known?.isOpenSource, true)
                 }
             }
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(filtered, key = { it.packageName }) { app ->
-                    renderAppItem(app, false)
+                items(filtered, key = { it.first.packageName }) { (app, known) ->
+                    renderAppItem(app, known?.isOpenSource, false)
                 }
             }
         }
     }
+}
+
+private enum class LibraryFilter(val label: String) {
+    ALL("All"),
+    CLOUD("Cloud"),
+    LOCAL("Local")
 }
 
 private fun sessionStatusMeta(status: SessionLifecycleStatus): Pair<String, Color> = when (status) {
@@ -2253,6 +2502,121 @@ private fun sessionStatusMeta(status: SessionLifecycleStatus): Pair<String, Colo
     SessionLifecycleStatus.IDLE -> "Saved" to CalmTheme.InkMuted
 }
 
+private fun formatRelativeSessionTime(updatedAtMs: Long): String {
+    if (updatedAtMs <= 0L) return ""
+    val diffMs = (System.currentTimeMillis() - updatedAtMs).coerceAtLeast(0L)
+    val mins = diffMs / 60_000L
+    val hrs = mins / 60L
+    return when {
+        mins < 1L -> "Just now"
+        mins < 60L -> "${mins}m ago"
+        hrs < 24L -> "${hrs}h ago"
+        else -> SimpleDateFormat("MMM d \u00B7 HH:mm", Locale.getDefault()).format(Date(updatedAtMs))
+    }
+}
+
+@Composable
+private fun SessionThumbnail(
+    session: SavedSession,
+    cache: LruCache<String, ImageBitmap>,
+    playable: Boolean
+) {
+    val context = LocalContext.current
+    val cacheKey = "${session.token}:${session.videoUrl.orEmpty()}:${session.screenshotCount}"
+    val cached = cache.get(cacheKey)
+    val thumb by produceState<ImageBitmap?>(initialValue = cached, key1 = cacheKey) {
+        if (value == null) {
+            val decoded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val v = session.videoUrl
+                    val localMp4 = if (!v.isNullOrBlank() && !v.startsWith("http")) File(v).takeIf { it.exists() && it.length() > 0L } else null
+                    var bmp: Bitmap? = null
+                    if (localMp4 != null) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(localMp4.absolutePath)
+                            bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 200, 140)
+                            } else {
+                                retriever.getFrameAtTime(0L)?.let { raw ->
+                                    val scaled = Bitmap.createScaledBitmap(raw, 200, 140, true)
+                                    if (scaled !== raw) raw.recycle()
+                                    scaled
+                                }
+                            }
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    }
+                    if (bmp == null) {
+                        val frameFile = SessionStorage.listFramesSorted(SessionStorage.sessionDirFor(context, session.token)).firstOrNull()
+                        if (frameFile != null && frameFile.exists()) {
+                            val opts = BitmapFactory.Options().apply {
+                                inSampleSize = 4
+                                inPreferredConfig = Bitmap.Config.RGB_565
+                            }
+                            bmp = BitmapFactory.decodeFile(frameFile.absolutePath, opts)
+                        }
+                    }
+                    bmp?.let { raw ->
+                        val compact = if (raw.config != Bitmap.Config.RGB_565) {
+                            raw.copy(Bitmap.Config.RGB_565, false)?.also { raw.recycle() } ?: raw
+                        } else raw
+                        compact.asImageBitmap()
+                    }
+                }.getOrNull()
+            }
+            if (decoded != null) {
+                cache.put(cacheKey, decoded)
+                value = decoded
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(width = 68.dp, height = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(CalmTheme.SurfaceRaised)
+            .border(1.dp, CalmTheme.Border, RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = session.programName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = LookoutIcons.Filmstrip,
+                contentDescription = null,
+                tint = CalmTheme.InkMuted,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        if (playable) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA0B0B0D))
+                    .border(0.75.dp, Color(0x33FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = LookoutIcons.Play,
+                    contentDescription = "Play",
+                    tint = Color.White,
+                    modifier = Modifier.size(10.dp)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun LibraryScreen(
     isTablet: Boolean = false,
@@ -2264,7 +2628,18 @@ private fun LibraryScreen(
     onCopy: (SavedSession) -> Unit,
     onDelete: (SavedSession) -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     var pendingDelete by remember { mutableStateOf<SavedSession?>(null) }
+    var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+    val thumbCache = remember { LruCache<String, ImageBitmap>(32) }
+
+    val filteredSessions = remember(sessions, activeFilter) {
+        when (activeFilter) {
+            LibraryFilter.ALL -> sessions
+            LibraryFilter.CLOUD -> sessions.filter { !LookoutApiClient.isLocalToken(it.token) }
+            LibraryFilter.LOCAL -> sessions.filter { LookoutApiClient.isLocalToken(it.token) }
+        }
+    }
 
     pendingDelete?.let { target ->
         AlertDialog(
@@ -2336,12 +2711,15 @@ private fun LibraryScreen(
         val canEdit = s.videoUrl != null || !LookoutApiClient.isLocalToken(s.token)
         val canPublish = s.panelUrl != null || s.redirectUrl != null
         val canCopy = s.redirectUrl != null || s.videoUrl != null
+        val relTime = remember(s.updatedAtMs) { formatRelativeSessionTime(s.updatedAtMs) }
 
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = CalmTheme.Surface,
             border = BorderStroke(1.dp, CalmTheme.Border),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (canWatch) Modifier.clickable { onWatch(s) } else Modifier)
         ) {
             Column(
                 modifier = Modifier
@@ -2351,34 +2729,55 @@ private fun LibraryScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    SessionThumbnail(
+                        session = s,
+                        cache = thumbCache,
+                        playable = canWatch
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = s.programName,
+                                color = CalmTheme.InkPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+                                Text(
+                                    text = statusLabel,
+                                    color = CalmTheme.InkSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                        val metaLine = buildString {
+                            append("${s.screenshotCount} frames \u00B7 ${SessionTimerRatchet.formatDuration(s.trackedSeconds)}")
+                            if (relTime.isNotEmpty()) append(" \u00B7 $relTime")
+                        }
                         Text(
-                            text = s.programName,
-                            color = CalmTheme.InkPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            text = metaLine,
+                            color = CalmTheme.InkSecondary,
+                            style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${s.screenshotCount} frames \u00B7 ${SessionTimerRatchet.formatDuration(s.trackedSeconds)}",
-                            color = CalmTheme.InkSecondary,
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
-                        Text(
-                            text = statusLabel,
-                            color = CalmTheme.InkSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
@@ -2455,23 +2854,74 @@ private fun LibraryScreen(
         }
     }
 
-    if (isTablet) {
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 330.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            gridItems(sessions, key = { it.token }) { s -> sessionCard(s) }
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (sessions.size >= 2) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LibraryFilter.entries.forEach { f ->
+                    val active = activeFilter == f
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) CalmTheme.SurfaceSubtle else CalmTheme.Surface,
+                        border = BorderStroke(1.dp, if (active) CalmTheme.BorderFocus else CalmTheme.Border),
+                        modifier = Modifier.clickable {
+                            if (activeFilter != f) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                activeFilter = f
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = f.label,
+                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
         }
-    } else {
-        LazyColumn(
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(sessions, key = { it.token }) { s -> sessionCard(s) }
+
+        if (filteredSessions.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "No ${activeFilter.label.lowercase()} timelapses",
+                        color = CalmTheme.InkPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    TextButton(onClick = { activeFilter = LibraryFilter.ALL }) {
+                        Text("Show all", color = CalmTheme.InkSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+        } else if (isTablet) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 330.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                gridItems(filteredSessions, key = { it.token }) { s -> sessionCard(s) }
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(filteredSessions, key = { it.token }) { s -> sessionCard(s) }
+            }
         }
     }
 }

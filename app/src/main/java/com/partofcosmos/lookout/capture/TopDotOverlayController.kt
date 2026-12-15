@@ -123,7 +123,7 @@ class OverlayIconView(
 
         when (iconType) {
             OverlayIconType.RECORD -> {
-                val crimson = Color.parseColor("#EC3750")
+                val crimson = Color.parseColor("#E5484D")
                 strokePaint.color = crimson
                 strokePaint.strokeWidth = u * 0.068f
                 canvas.drawCircle(cx, cy, u * 0.27f, strokePaint)
@@ -270,8 +270,17 @@ class TopDotOverlayController private constructor(private val context: Context) 
     private var isExpanded = false
     private var userManuallyCollapsed = false
     private var lastLifecycle: SessionLifecycleStatus = SessionLifecycleStatus.IDLE
+    @Volatile
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
     private var currentConfig: OverlayConfig = loadConfig(context)
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
 
     init {
         _overlayVisibleState.value = isEnabled(context)
@@ -286,18 +295,18 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
     fun showOrUpdate(state: RecorderUiState) {
         lastState = state
-        mainHandler.post {
+        runOnMain {
             currentConfig = loadConfig(context)
             if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
                 hideInternal()
-                return@post
+                return@runOnMain
             }
             val nowRecording = state.status == SessionLifecycleStatus.ACTIVE ||
                 state.status == SessionLifecycleStatus.PAUSED
             if (currentConfig.onlyWhileRecording && !nowRecording) {
                 lastLifecycle = state.status
                 hideInternal()
-                return@post
+                return@runOnMain
             }
             if (rootView == null) {
                 attachView()
@@ -318,17 +327,17 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
     fun applyConfig(context: Context, config: OverlayConfig) {
         saveConfig(context, config)
-        mainHandler.post {
+        runOnMain {
             currentConfig = config
             if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
                 hideInternal()
-                return@post
+                return@runOnMain
             }
             val nowRecording = lastState.status == SessionLifecycleStatus.ACTIVE ||
                 lastState.status == SessionLifecycleStatus.PAUSED
             if (config.onlyWhileRecording && !nowRecording) {
                 hideInternal()
-                return@post
+                return@runOnMain
             }
             val wasExpanded = isExpanded
             if (rootView != null) {
@@ -347,9 +356,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
             .putInt(KEY_OFFSET_X, 0)
             .putInt(KEY_OFFSET_Y, defaultY)
             .apply()
-        mainHandler.post {
-            val outer = rootView ?: return@post
-            val lp = layoutParams ?: return@post
+        runOnMain {
+            val outer = rootView ?: return@runOnMain
+            val lp = layoutParams ?: return@runOnMain
             lp.x = 0
             lp.y = defaultY
             runCatching { wm.updateViewLayout(outer, lp) }
@@ -358,9 +367,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     fun reclampForDisplayChange() {
-        mainHandler.post {
-            val outer = rootView ?: return@post
-            val lp = layoutParams ?: return@post
+        runOnMain {
+            val outer = rootView ?: return@runOnMain
+            val lp = layoutParams ?: return@runOnMain
             val maxHalfX = maxHalfOffsetX(outer.width)
             val maxY = maxOffsetY(outer.height)
             val clampedX = lp.x.coerceIn(-maxHalfX, maxHalfX)
@@ -374,7 +383,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     fun hide() {
-        mainHandler.post { hideInternal() }
+        runOnMain { hideInternal() }
     }
 
     private fun hideInternal(preserveLifecycle: Boolean = false) {
@@ -382,8 +391,16 @@ class TopDotOverlayController private constructor(private val context: Context) 
         hideDismissTarget()
         pulseAnim?.cancel()
         pulseAnim = null
+        dotView?.animate()?.cancel()
+        pillContainer?.animate()?.cancel()
         rootView?.let { v ->
-            runCatching { wm.removeView(v) }
+            v.animate().cancel()
+            if (v.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(v) }
+                    .onFailure { runCatching { wm.removeView(v) } }
+            } else {
+                runCatching { wm.removeView(v) }
+            }
         }
         rootView = null
         pillContainer = null
@@ -455,7 +472,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         val containerSize = dp(84f)
         val circle = DismissCircleView(context).apply {
             background = circleBg(DISMISS_FILL_IDLE, DISMISS_BORDER)
-            elevation = dp(8f).toFloat()
+            elevation = 0f
             layoutParams = FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER)
         }
         val container = FrameLayout(context).apply {
@@ -630,51 +647,51 @@ class TopDotOverlayController private constructor(private val context: Context) 
             runCatching { wm.isCrossWindowBlurEnabled }.getOrDefault(false)
         return when (theme) {
             OverlayTheme.OBSIDIAN -> OverlayThemeStyle(
-                pillFill = Color.parseColor("#F507080C"),
-                pillBorder = Color.parseColor("#2EFFFFFF"),
-                textPrimary = Color.parseColor("#F3F4F6"),
-                textSecondary = Color.parseColor("#9CA3AF"),
-                btnFill = Color.parseColor("#1D202B"),
+                pillFill = Color.parseColor("#EB0B0B0D"),
+                pillBorder = Color.parseColor("#26FFFFFF"),
+                textPrimary = Color.parseColor("#F4F4F5"),
+                textSecondary = Color.parseColor("#A1A1AA"),
+                btnFill = Color.parseColor("#18181B"),
                 btnBorder = Color.parseColor("#26FFFFFF"),
-                iconPrimary = Color.parseColor("#F3F4F6"),
-                iconApp = Color.parseColor("#93C5FD"),
-                iconCollapse = Color.parseColor("#9CA3AF"),
+                iconPrimary = Color.parseColor("#F4F4F5"),
+                iconApp = Color.parseColor("#F4F4F5"),
+                iconCollapse = Color.parseColor("#A1A1AA"),
                 useBlurBehind = false
             )
             OverlayTheme.FROSTED -> OverlayThemeStyle(
-                pillFill = Color.parseColor(if (blurSupported) "#CC141720" else "#DE141720"),
-                pillBorder = Color.parseColor("#3DFFFFFF"),
-                textPrimary = Color.parseColor("#F8FAFC"),
-                textSecondary = Color.parseColor("#CBD5E1"),
-                btnFill = Color.parseColor("#28FFFFFF"),
-                btnBorder = Color.parseColor("#30FFFFFF"),
-                iconPrimary = Color.parseColor("#F8FAFC"),
-                iconApp = Color.parseColor("#7DD3FC"),
-                iconCollapse = Color.parseColor("#CBD5E1"),
+                pillFill = Color.parseColor(if (blurSupported) "#CC0B0B0D" else "#EB0B0B0D"),
+                pillBorder = Color.parseColor("#26FFFFFF"),
+                textPrimary = Color.parseColor("#F4F4F5"),
+                textSecondary = Color.parseColor("#A1A1AA"),
+                btnFill = Color.parseColor("#22FFFFFF"),
+                btnBorder = Color.parseColor("#26FFFFFF"),
+                iconPrimary = Color.parseColor("#F4F4F5"),
+                iconApp = Color.parseColor("#F4F4F5"),
+                iconCollapse = Color.parseColor("#A1A1AA"),
                 useBlurBehind = blurSupported
             )
             OverlayTheme.LIGHT_GLASS -> OverlayThemeStyle(
-                pillFill = Color.parseColor("#DCEEF1F6"),
-                pillBorder = Color.parseColor("#2E11131A"),
-                textPrimary = Color.parseColor("#11131A"),
-                textSecondary = Color.parseColor("#4B5563"),
-                btnFill = Color.parseColor("#1611131A"),
-                btnBorder = Color.parseColor("#1E11131A"),
-                iconPrimary = Color.parseColor("#11131A"),
-                iconApp = Color.parseColor("#2563EB"),
-                iconCollapse = Color.parseColor("#4B5563"),
+                pillFill = Color.parseColor("#EBF4F4F5"),
+                pillBorder = Color.parseColor("#260B0B0D"),
+                textPrimary = Color.parseColor("#0B0B0D"),
+                textSecondary = Color.parseColor("#52525B"),
+                btnFill = Color.parseColor("#140B0B0D"),
+                btnBorder = Color.parseColor("#200B0B0D"),
+                iconPrimary = Color.parseColor("#0B0B0D"),
+                iconApp = Color.parseColor("#0B0B0D"),
+                iconCollapse = Color.parseColor("#52525B"),
                 useBlurBehind = blurSupported
             )
             OverlayTheme.CRIMSON_DARK -> OverlayThemeStyle(
-                pillFill = Color.parseColor("#E61B0E14"),
-                pillBorder = Color.parseColor("#55EC3750"),
-                textPrimary = Color.parseColor("#FFF1F2"),
-                textSecondary = Color.parseColor("#FDA4AF"),
-                btnFill = Color.parseColor("#2C1620"),
-                btnBorder = Color.parseColor("#44EC3750"),
-                iconPrimary = Color.parseColor("#FFF1F2"),
-                iconApp = Color.parseColor("#FDA4AF"),
-                iconCollapse = Color.parseColor("#FCA5A5"),
+                pillFill = Color.parseColor("#EB120A0C"),
+                pillBorder = Color.parseColor("#4DE5484D"),
+                textPrimary = Color.parseColor("#F4F4F5"),
+                textSecondary = Color.parseColor("#A1A1AA"),
+                btnFill = Color.parseColor("#221215"),
+                btnBorder = Color.parseColor("#3DE5484D"),
+                iconPrimary = Color.parseColor("#F4F4F5"),
+                iconApp = Color.parseColor("#F4F4F5"),
+                iconCollapse = Color.parseColor("#A1A1AA"),
                 useBlurBehind = false
             )
         }
@@ -717,7 +734,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg(style.pillFill, style.pillBorder)
             setPadding(sdp(11f), sdp(6f), sdp(11f), sdp(6f))
-            elevation = dp(10f).toFloat()
+            elevation = 0f
             alpha = (currentConfig.opacityPct.coerceIn(50, 100) / 100f)
             isClickable = false
             isFocusable = false
@@ -740,7 +757,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
             layoutParams = LinearLayout.LayoutParams(dotSize, dotSize)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EC3750"))
+                setColor(Color.parseColor("#E5484D"))
             }
         }
         dotView = dot
@@ -750,7 +767,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setTextColor(style.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f * scale)
             typeface = Typeface.MONOSPACE
-            fontFeatureSettings = "tnum"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                fontFeatureSettings = "tnum"
+            }
+            includeFontPadding = false
+            maxLines = 1
+            isSingleLine = true
             setPadding(sdp(7f), 0, sdp(2f), 0)
             visibility = View.GONE
         }
@@ -761,7 +783,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setTextColor(style.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scale)
             typeface = Typeface.MONOSPACE
-            fontFeatureSettings = "tnum"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                fontFeatureSettings = "tnum"
+            }
+            includeFontPadding = false
+            maxLines = 1
+            isSingleLine = true
             setPadding(sdp(7f), 0, sdp(4f), 0)
             visibility = View.GONE
         }
@@ -833,8 +860,8 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
         val stopButton = makeIconButton(
             iconType = OverlayIconType.STOP,
-            fillColor = Color.parseColor("#EC3750"),
-            borderColor = Color.parseColor("#44FFFFFF"),
+            fillColor = Color.parseColor("#E5484D"),
+            borderColor = Color.parseColor("#26FFFFFF"),
             iconColor = Color.WHITE,
             desc = "Stop"
         ) {
@@ -963,9 +990,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
         val active = state.status == SessionLifecycleStatus.ACTIVE
         val paused = state.status == SessionLifecycleStatus.PAUSED
         val dotColor = when {
-            active -> Color.parseColor("#EC3750")
-            paused -> Color.parseColor("#F59E0B")
-            else -> Color.parseColor("#22C55E")
+            active -> Color.parseColor("#E5484D")
+            paused -> Color.parseColor("#E59400")
+            else -> Color.parseColor("#30A46C")
         }
 
         (dotView?.background as? GradientDrawable)?.setColor(dotColor)
@@ -989,6 +1016,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         if (!isExpanded) {
             expandedTimerView?.visibility = View.GONE
             if (active || paused) {
+                compactTimerView?.setTextColor(if (active) style.textPrimary else style.textSecondary)
                 compactTimerView?.text = timeStr
                 compactTimerView?.visibility = View.VISIBLE
             } else {
@@ -997,6 +1025,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         } else {
             compactTimerView?.visibility = View.GONE
             expandedTimerView?.visibility = View.VISIBLE
+            expandedTimerView?.setTextColor(if (active) style.textPrimary else style.textSecondary)
             expandedTimerView?.text = when {
                 active -> timeStr
                 paused -> "PAUSED"
@@ -1077,9 +1106,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
         const val OVERLAY_ACTION_START_RECORD = "start_record"
         const val OVERLAY_ACTION_OPEN_APP = "open_app"
 
-        private val DISMISS_FILL_IDLE = Color.parseColor("#E6181A22")
-        private val DISMISS_FILL_ACTIVE = Color.parseColor("#EC3750")
-        private val DISMISS_BORDER = Color.parseColor("#44FFFFFF")
+        private val DISMISS_FILL_IDLE = Color.parseColor("#EB0B0B0D")
+        private val DISMISS_FILL_ACTIVE = Color.parseColor("#E5484D")
+        private val DISMISS_BORDER = Color.parseColor("#26FFFFFF")
 
         private val _overlayVisibleState = MutableStateFlow(false)
         val overlayVisibleState: StateFlow<Boolean> = _overlayVisibleState.asStateFlow()
