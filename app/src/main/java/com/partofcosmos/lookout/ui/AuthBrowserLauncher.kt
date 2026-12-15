@@ -1,7 +1,9 @@
 package com.partofcosmos.lookout.ui
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
@@ -24,6 +26,7 @@ object AuthBrowserLauncher {
     fun launch(context: Context, uri: Uri): LaunchResult {
         val pkg = runCatching {
             CustomTabsClient.getPackageName(context, PREFERRED_PACKAGES, false)
+                ?: CustomTabsClient.getPackageName(context, null)
         }.getOrNull() ?: return LaunchResult.FallbackToWebView
 
         return try {
@@ -39,6 +42,9 @@ object AuthBrowserLauncher {
                 .setShowTitle(true)
                 .build()
             intent.intent.setPackage(pkg)
+            if (context !is Activity) {
+                intent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
             intent.launchUrl(context, uri)
             LaunchResult.LaunchedCustomTab
         } catch (_: ActivityNotFoundException) {

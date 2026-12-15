@@ -34,6 +34,7 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -95,7 +96,7 @@ data class LocalVideoExportResult(
 /**
  * Pure Kotlin + Jetpack Media3 1.11.1 hardware-accelerated video editor engine:
  * - Multi-segment trimming & middle-cut deletion via [EditedMediaItemSequence]
- * - Time-bounded regional 18px mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
+ * - Time-bounded regional mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
  * - Normalized [Crop] and clockwise [ScaleAndRotateTransformation] (applied after redaction so masks stay pixel-locked)
  * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [EditedMediaItem.Builder.setFrameRate]
  * - Faststart (moov-at-front) H.264 MP4 output via [InAppMp4Muxer]
@@ -245,7 +246,12 @@ object LocalVideoEditorEngine {
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
 
+        var cumulativeOutMs = 0L
         val editedItems = keptSegments.map { seg ->
+            val segOutStartMs = cumulativeOutMs
+            val segOutDurationMs = (seg.durationMs / safeSpeed).toLong().coerceAtLeast(1L)
+            cumulativeOutMs += segOutDurationMs
+
             val clippedMediaItem = MediaItem.Builder()
                 .setUri(inputUri)
                 .setClippingConfiguration(
@@ -256,15 +262,19 @@ object LocalVideoEditorEngine {
                 )
                 .build()
 
-            // Shift redaction timestamps into this clipped segment's local timeline [0..seg.durationMs]
+            // Offset redaction timestamps into the composition-relative output timeline for this segment
             val segBoxes = redactions.mapNotNull { box ->
                 val overlapStart = maxOf(box.startMs, seg.startMs)
                 val overlapEnd = minOf(box.endMs, seg.endMs)
                 if (overlapEnd <= overlapStart) null
-                else box.copy(
-                    startMs = ((overlapStart - seg.startMs) / safeSpeed).toLong(),
-                    endMs = ((overlapEnd - seg.startMs) / safeSpeed).toLong()
-                )
+                else {
+                    val outStartMs = segOutStartMs + ((overlapStart - seg.startMs) / safeSpeed).toLong()
+                    val outEndMs = maxOf(
+                        outStartMs + 33L,
+                        segOutStartMs + ((overlapEnd - seg.startMs) / safeSpeed).toLong()
+                    )
+                    box.copy(startMs = outStartMs, endMs = outEndMs)
+                }
             }
 
             val builder = EditedMediaItem.Builder(clippedMediaItem)
@@ -310,11 +320,11 @@ object LocalVideoEditorEngine {
             val mainHandler = Handler(Looper.getMainLooper())
             val progressHolder = ProgressHolder()
             var transformerRef: Transformer? = null
-            var finished = false
+            val finished = AtomicBoolean(false)
 
             val pollRunnable = object : Runnable {
                 override fun run() {
-                    if (finished) return
+                    if (finished.get()) return
                     val t = transformerRef ?: return
                     when (t.getProgress(progressHolder)) {
                         Transformer.PROGRESS_STATE_AVAILABLE -> {
@@ -331,9 +341,10 @@ object LocalVideoEditorEngine {
 
             val listener = object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                    if (finished) return
-                    finished = true
+                    if (!finished.compareAndSet(false, true)) return
                     mainHandler.removeCallbacks(pollRunnable)
+                    runCatching { transformerRef?.removeAllListeners() }
+                    transformerRef = null
                     onProgress(100)
                     cont.resume(
                         LocalVideoExportResult(
@@ -349,15 +360,17 @@ object LocalVideoEditorEngine {
                     exportResult: ExportResult,
                     exportException: ExportException
                 ) {
-                    if (finished) return
-                    finished = true
+                    if (!finished.compareAndSet(false, true)) return
                     mainHandler.removeCallbacks(pollRunnable)
+                    runCatching { transformerRef?.removeAllListeners() }
+                    transformerRef = null
                     if (outputFile.exists()) outputFile.delete()
                     cont.resumeWithException(exportException)
                 }
             }
 
             mainHandler.post {
+                if (finished.get()) return@post
                 try {
                     val encoderSettings = VideoEncoderSettings.Builder()
                         .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
@@ -392,18 +405,24 @@ object LocalVideoEditorEngine {
                     transformer.start(composition, outputFile.absolutePath)
                     mainHandler.postDelayed(pollRunnable, 200L)
                 } catch (t: Throwable) {
-                    if (!finished) {
-                        finished = true
+                    if (finished.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(pollRunnable)
+                        runCatching { transformerRef?.removeAllListeners() }
+                        transformerRef = null
+                        if (outputFile.exists()) outputFile.delete()
                         cont.resumeWithException(t)
                     }
                 }
             }
 
             cont.invokeOnCancellation {
-                finished = true
+                finished.set(true)
                 mainHandler.post {
                     mainHandler.removeCallbacks(pollRunnable)
-                    runCatching { transformerRef?.cancel() }
+                    runCatching {
+                        transformerRef?.removeAllListeners()
+                        transformerRef?.cancel()
+                    }
                     transformerRef = null
                     if (outputFile.exists()) outputFile.delete()
                 }
@@ -429,6 +448,16 @@ private class TimedRedactionShaderProgram(
     private var frameWidth = 1
     private var frameHeight = 1
 
+    // Reusable per-frame buffers (zero heap allocation inside drawFrame)
+    private val rectData = FloatArray(MAX_BOXES * 4)
+    private val styleData = FloatArray(MAX_BOXES)
+    private val resolutionBuf = FloatArray(2)
+    private val currentProgramBuf = IntArray(1)
+
+    private var uBoxesLoc = -1
+    private var uStylesLoc = -1
+    private var uniformsResolved = false
+
     private val glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).apply {
         setBufferAttribute(
             "aFramePosition",
@@ -443,33 +472,55 @@ private class TimedRedactionShaderProgram(
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         frameWidth = inputWidth.coerceAtLeast(1)
         frameHeight = inputHeight.coerceAtLeast(1)
+        resolutionBuf[0] = frameWidth.toFloat()
+        resolutionBuf[1] = frameHeight.toFloat()
         return Size(frameWidth, frameHeight)
     }
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
         val timeMs = presentationTimeUs / 1000L
-        val active = boxes.filter { timeMs in it.startMs..it.endMs }.take(MAX_BOXES)
-
-        val rectData = FloatArray(MAX_BOXES * 4)
-        val styleData = FloatArray(MAX_BOXES)
-        active.forEachIndexed { idx, box ->
-            val base = idx * 4
-            // Flip Y from Compose top-left [0..1] to OpenGL UV bottom-left [0..1]
-            rectData[base] = box.left.coerceIn(0f, 1f)
-            rectData[base + 1] = (1f - box.bottom).coerceIn(0f, 1f)
-            rectData[base + 2] = box.right.coerceIn(0f, 1f)
-            rectData[base + 3] = (1f - box.top).coerceIn(0f, 1f)
-            styleData[idx] = if (box.style == RedactionStyle.SOLID_BLACK) 1f else 0f
+        var activeCount = 0
+        for (i in boxes.indices) {
+            val box = boxes[i]
+            if (timeMs in box.startMs..box.endMs) {
+                val base = activeCount * 4
+                // Flip Y from Compose top-left [0..1] to OpenGL UV bottom-left [0..1]
+                rectData[base] = box.left.coerceIn(0f, 1f)
+                rectData[base + 1] = (1f - box.bottom).coerceIn(0f, 1f)
+                rectData[base + 2] = box.right.coerceIn(0f, 1f)
+                rectData[base + 3] = (1f - box.top).coerceIn(0f, 1f)
+                styleData[activeCount] = if (box.style == RedactionStyle.SOLID_BLACK) 1f else 0f
+                activeCount++
+                if (activeCount >= MAX_BOXES) break
+            }
         }
+
+        val pixelSize = (minOf(frameWidth, frameHeight) / 40f).coerceIn(10f, 48f)
 
         glProgram.use()
         glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-        glProgram.setIntUniform("uBoxCount", active.size)
-        glProgram.setFloatsUniform("uBoxes", rectData)
-        glProgram.setFloatsUniform("uStyles", styleData)
-        glProgram.setFloatsUniform("uResolution", floatArrayOf(frameWidth.toFloat(), frameHeight.toFloat()))
-        glProgram.setFloatUniform("uPixelSize", 18f)
+        glProgram.setIntUniform("uBoxCount", activeCount)
+        glProgram.setFloatsUniform("uResolution", resolutionBuf)
+        glProgram.setFloatUniform("uPixelSize", pixelSize)
         glProgram.bindAttributesAndUniforms()
+
+        // Upload vec4[16] and float[16] directly via GLES20 (Media3 GlProgram caps float uniforms at 16 floats / count=1)
+        if (!uniformsResolved) {
+            GLES20.glGetIntegerv(GLES20.GL_CURRENT_PROGRAM, currentProgramBuf, 0)
+            val progId = currentProgramBuf[0]
+            if (progId != 0) {
+                uBoxesLoc = GLES20.glGetUniformLocation(progId, "uBoxes[0]")
+                if (uBoxesLoc < 0) uBoxesLoc = GLES20.glGetUniformLocation(progId, "uBoxes")
+                uStylesLoc = GLES20.glGetUniformLocation(progId, "uStyles[0]")
+                if (uStylesLoc < 0) uStylesLoc = GLES20.glGetUniformLocation(progId, "uStyles")
+                uniformsResolved = true
+            }
+        }
+        if (activeCount > 0) {
+            if (uBoxesLoc >= 0) GLES20.glUniform4fv(uBoxesLoc, activeCount, rectData, 0)
+            if (uStylesLoc >= 0) GLES20.glUniform1fv(uStylesLoc, activeCount, styleData, 0)
+        }
+
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 

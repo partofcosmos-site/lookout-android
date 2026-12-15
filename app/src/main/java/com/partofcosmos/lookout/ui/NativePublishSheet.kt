@@ -2,6 +2,7 @@ package com.partofcosmos.lookout.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.partofcosmos.lookout.protocol.HttpStatusException
 import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LapsePublishResult
 import com.partofcosmos.lookout.protocol.LookoutApiClient
@@ -54,14 +56,21 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val GraphiteCanvas = Color(0xFF0B0B0D)
+private val GraphiteSurface = Color(0xFF121215)
+private val GraphiteElevated = Color(0xFF1C1C21)
+private val GraphiteHairline = Color(0x14FFFFFF)
+private val GraphiteInkPrimary = Color(0xFFF4F4F5)
+private val GraphiteInkSecondary = Color(0xFF9A9AA3)
+private val GraphiteInkMuted = Color(0xFF63636D)
+
 /**
  * 100% Native Publish-to-Lapse Dialog with:
- * - Self-healing 404 "no draft for that panel" recovery: if the Lookout session is still in
- *   edit-hold or hasn't finished compiling into a Lapse draft yet, automatically triggers
- *   Lookout /compile and polls until Lapse creates the draft.
- * - Parallel panelInfo + Hackatime projects fetch with retry.
- * - Unmistakable visual badge showing whether time will be added to an EXISTING Hackatime project
- *   or will CREATE A BRAND-NEW Hackatime project.
+ * - Self-healing 404 "no draft for that panel" recovery: stops ACTIVE/PAUSED sessions before
+ *   triggering Lookout /compile, re-polls Lookout session metadata for newly resolved panel tokens,
+ *   and waits until Lapse creates the draft.
+ * - Parallel panelInfo + Hackatime projects fetch with explicit failure tracking.
+ * - Accurate existing-vs-new Hackatime project indicator with Neutral Graphite visual polish.
  * - Dismiss lock during submission so in-flight publishes are never aborted mid-request.
  */
 @Composable
@@ -80,44 +89,52 @@ fun NativePublishDialog(
     val client = remember { LapsePanelClient() }
 
     var activePanelToken by remember(panelToken) { mutableStateOf(panelToken) }
-    var isLoading by remember { mutableStateOf(true) }
-    var loadingMessage by remember { mutableStateOf("Loading Hackatime projects...") }
-    var isSubmitting by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-    var draftMissingPermanently by remember { mutableStateOf(false) }
-    var reloadNonce by remember { mutableIntStateOf(0) }
+    var isLoading by remember(panelToken) { mutableStateOf(true) }
+    var loadingMessage by remember(panelToken) { mutableStateOf("Loading Hackatime projects...") }
+    var isSubmitting by remember(panelToken) { mutableStateOf(false) }
+    var loadError by remember(panelToken) { mutableStateOf<String?>(null) }
+    var submitError by remember(panelToken) { mutableStateOf<String?>(null) }
+    var draftMissingPermanently by remember(panelToken) { mutableStateOf(false) }
+    var reloadNonce by remember(panelToken) { mutableIntStateOf(0) }
 
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var visibility by remember { mutableStateOf("UNLISTED") }
-    var projects by remember { mutableStateOf<List<String>>(emptyList()) }
-    var selectedProject by remember { mutableStateOf("") }
-    var handle by remember { mutableStateOf("") }
-    var hackatimeLinked by remember { mutableStateOf(true) }
-    var alreadySubmitted by remember { mutableStateOf(false) }
-    var publishResult by remember { mutableStateOf<LapsePublishResult?>(null) }
+    var title by remember(panelToken) { mutableStateOf("") }
+    var description by remember(panelToken) { mutableStateOf("") }
+    var visibility by remember(panelToken) { mutableStateOf("UNLISTED") }
+    var projects by remember(panelToken) { mutableStateOf<List<String>>(emptyList()) }
+    var projectsLoadFailed by remember(panelToken) { mutableStateOf(false) }
+    var isRetryingProjects by remember(panelToken) { mutableStateOf(false) }
+    var selectedProject by remember(panelToken) { mutableStateOf("") }
+    var handle by remember(panelToken) { mutableStateOf("") }
+    var hackatimeLinked by remember(panelToken) { mutableStateOf(false) }
+    var alreadySubmitted by remember(panelToken) { mutableStateOf(false) }
+    var publishResult by remember(panelToken) { mutableStateOf<LapsePublishResult?>(null) }
+
+    fun isMissingDraftError(err: Throwable?): Boolean {
+        if (err == null) return false
+        if ((err as? HttpStatusException)?.code == 404) return true
+        val msg = err.message.orEmpty()
+        return msg.contains("404") || msg.contains("no draft", ignoreCase = true)
+    }
 
     LaunchedEffect(panelToken, reloadNonce) {
         isLoading = true
         loadingMessage = "Loading Hackatime projects..."
-        errorMsg = null
+        loadError = null
+        submitError = null
         draftMissingPermanently = false
         var currentToken = activePanelToken
 
         suspend fun loadPanel(tok: String) = coroutineScope {
             val infoDeferred = async { client.fetchPanelInfo(tok) }
-            val projsDeferred = async {
-                runCatching { client.fetchHackatimeProjects(tok) }.getOrDefault(emptyList())
-            }
+            val projsDeferred = async { client.fetchHackatimeProjectsResult(tok) }
             infoDeferred.await() to projsDeferred.await()
         }
 
         var loaded = runCatching { loadPanel(currentToken) }
 
         // Auto-recover when Lapse returns 404 "no draft for that panel" (e.g. session stuck in Lookout edit-hold)
-        val initialErr = loaded.exceptionOrNull()?.message.orEmpty()
         if (loaded.isFailure &&
-            (initialErr.contains("404") || initialErr.contains("no draft", ignoreCase = true)) &&
+            isMissingDraftError(loaded.exceptionOrNull()) &&
             !sessionToken.isNullOrBlank() &&
             lookoutApi != null
         ) {
@@ -130,10 +147,24 @@ fun NativePublishDialog(
                     currentToken = refreshedTok
                     activePanelToken = refreshedTok
                 }
-                if (sessionInfo.status == SessionLifecycleStatus.STOPPED ||
-                    sessionInfo.status == SessionLifecycleStatus.ACTIVE ||
+                if (sessionInfo.status == SessionLifecycleStatus.ACTIVE ||
                     sessionInfo.status == SessionLifecycleStatus.PAUSED
                 ) {
+                    val stopped = runCatching { lookoutApi.stopSession(sessionToken, edit = false) }.getOrNull()
+                    val stopTok = LapsePanelClient.extractPanelToken(stopped?.panelUrl)
+                        ?: LapsePanelClient.extractPanelToken(stopped?.redirectUrl)
+                    if (!stopTok.isNullOrBlank()) {
+                        currentToken = stopTok
+                        activePanelToken = stopTok
+                    }
+                    val comp = runCatching { lookoutApi.compileSession(sessionToken) }.getOrNull()
+                    val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
+                        ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
+                    if (!compTok.isNullOrBlank()) {
+                        currentToken = compTok
+                        activePanelToken = compTok
+                    }
+                } else if (sessionInfo.status == SessionLifecycleStatus.STOPPED) {
                     val comp = runCatching { lookoutApi.compileSession(sessionToken) }.getOrNull()
                     val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
                         ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
@@ -142,39 +173,48 @@ fun NativePublishDialog(
                         activePanelToken = compTok
                     }
                 }
-                // Poll Lapse panel up to 8 times (16s) while Lookout finishes pushing the draft
-                for (attempt in 1..8) {
+                // Poll Lookout session metadata + Lapse panel up to 10 times (20s) while draft is created
+                for (attempt in 1..10) {
                     delay(2_000L)
-                    loadingMessage = "Waiting for Lapse draft ($attempt/8)..."
-                    val retryRes = runCatching { loadPanel(currentToken) }
-                    if (retryRes.isSuccess) {
-                        loaded = retryRes
-                        break
+                    loadingMessage = "Waiting for Lapse draft ($attempt/10)..."
+                    if (attempt % 2 == 1) {
+                        val polled = runCatching { lookoutApi.getSession(sessionToken) }.getOrNull()
+                        val polledTok = LapsePanelClient.extractPanelToken(polled?.panelUrl)
+                            ?: LapsePanelClient.extractPanelToken(polled?.redirectUrl)
+                        if (!polledTok.isNullOrBlank()) {
+                            currentToken = polledTok
+                            activePanelToken = polledTok
+                        }
                     }
+                    val retryRes = runCatching { loadPanel(currentToken) }
+                    loaded = retryRes
+                    if (retryRes.isSuccess) break
                 }
             }
         }
 
-        loaded.onSuccess { (info, projs) ->
+        loaded.onSuccess { (info, projsRes) ->
             handle = info.handle
             hackatimeLinked = info.hackatimeLinked
             alreadySubmitted = info.alreadySubmitted
             if (title.isBlank() && !info.suggestedName.isNullOrBlank()) {
                 title = info.suggestedName
             }
+            val projs = projsRes.getOrElse { emptyList() }
             projects = projs
-            if (selectedProject.isBlank()) {
+            projectsLoadFailed = projsRes.isFailure
+            if (selectedProject.isBlank() && info.hackatimeLinked) {
                 val configured = configuredProject.trim()
                 val matched = projs.firstOrNull { it.equals(configured, ignoreCase = true) }
                 selectedProject = matched ?: configured.ifBlank { projs.firstOrNull().orEmpty() }
             }
         }.onFailure { err ->
             val msg = err.message ?: "Failed to load Lapse publish panel"
-            if (msg.contains("404") || msg.contains("no draft", ignoreCase = true)) {
+            if (isMissingDraftError(err)) {
                 draftMissingPermanently = true
-                errorMsg = "Lapse has no active draft for this session (it may already be published, expired, or still compiling on Lookout)."
+                loadError = "Lapse has no active draft for this session (it may already be published, expired, or still compiling on Lookout)."
             } else {
-                errorMsg = msg
+                loadError = msg
             }
         }
         isLoading = false
@@ -191,7 +231,8 @@ fun NativePublishDialog(
     ) {
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF161820),
+            color = GraphiteSurface,
+            border = BorderStroke(1.dp, GraphiteHairline),
             modifier = Modifier
                 .widthIn(max = 580.dp)
                 .fillMaxWidth()
@@ -212,13 +253,13 @@ fun NativePublishDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("Publish to Lapse", color = Color(0xFFF3F4F6), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("Publish to Lapse", color = GraphiteInkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         if (handle.isNotBlank()) {
-                            Text("@$handle", color = Color(0xFF9398AA), fontSize = 12.sp)
+                            Text("@$handle", color = GraphiteInkSecondary, fontSize = 12.sp)
                         }
                     }
                     TextButton(enabled = !isSubmitting, onClick = onDismiss) {
-                        Text("Close", color = Color(0xFF9398AA))
+                        Text("Close", color = GraphiteInkSecondary)
                     }
                 }
 
@@ -230,8 +271,8 @@ fun NativePublishDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            CircularProgressIndicator(color = Color(0xFFEC3750), strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-                            Text(loadingMessage, color = Color(0xFF9398AA), fontSize = 13.sp)
+                            CircularProgressIndicator(color = GraphiteInkPrimary, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                            Text(loadingMessage, color = GraphiteInkSecondary, fontSize = 13.sp)
                         }
                     }
                 } else if (publishResult != null) {
@@ -244,21 +285,22 @@ fun NativePublishDialog(
                     )
                     Text(
                         text = "Your finished frames have been archived to Library so the Record screen stays clean.",
-                        color = Color(0xFF9398AA),
+                        color = GraphiteInkSecondary,
                         fontSize = 12.sp
                     )
                     res.url?.let { liveUrl ->
                         Button(
                             onClick = { onCopyUrl(liveUrl) },
                             shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E), contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Copy Published Lapse Link", fontWeight = FontWeight.Bold) }
                     }
                     Button(
                         onClick = onDismiss,
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222530), contentColor = Color(0xFFF3F4F6)),
+                        colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
+                        border = BorderStroke(1.dp, GraphiteHairline),
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Done") }
                 } else if (alreadySubmitted) {
@@ -270,33 +312,43 @@ fun NativePublishDialog(
                     )
                     Text(
                         text = "This timelapse has already been submitted to Lapse.",
-                        color = Color(0xFF9398AA),
+                        color = GraphiteInkSecondary,
                         fontSize = 13.sp
                     )
                     if (!fallbackWebUrl.isNullOrBlank()) {
                         Button(
                             onClick = { onOpenWebFallback(fallbackWebUrl) },
                             shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF222530), contentColor = Color(0xFFF3F4F6)),
+                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
+                            border = BorderStroke(1.dp, GraphiteHairline),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Open in Browser") }
                     }
                     Button(
                         onClick = onDismiss,
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEC3750), contentColor = Color.White),
+                        colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Done", fontWeight = FontWeight.Bold) }
                 } else {
-                    errorMsg?.let { err ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    loadError?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0x24E53935),
+                            border = BorderStroke(1.dp, Color(0x4DE53935)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { reloadNonce++ }) {
-                                Text("Retry", color = Color(0xFFEC3750), fontSize = 12.sp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { reloadNonce++ }) {
+                                    Text("Retry", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
@@ -304,17 +356,17 @@ fun NativePublishDialog(
                     OutlinedTextField(
                         value = title,
                         onValueChange = { if (it.length <= 60) title = it },
-                        label = { Text("Timelapse Title (${title.length}/60)", color = Color(0xFF9398AA), fontSize = 12.sp) },
-                        placeholder = { Text("Building Lookout Android", color = Color(0xFF5F6476)) },
+                        label = { Text("Timelapse Title (${title.length}/60)", color = GraphiteInkSecondary, fontSize = 12.sp) },
+                        placeholder = { Text("Building Lookout Android", color = GraphiteInkMuted) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = Color(0xFF101116),
-                            unfocusedContainerColor = Color(0xFF101116),
-                            focusedBorderColor = Color(0xFFEC3750),
-                            unfocusedBorderColor = Color.Transparent,
-                            focusedTextColor = Color(0xFFF3F4F6),
-                            unfocusedTextColor = Color(0xFFF3F4F6)
+                            focusedContainerColor = GraphiteCanvas,
+                            unfocusedContainerColor = GraphiteCanvas,
+                            focusedBorderColor = GraphiteInkPrimary,
+                            unfocusedBorderColor = GraphiteHairline,
+                            focusedTextColor = GraphiteInkPrimary,
+                            unfocusedTextColor = GraphiteInkPrimary
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -322,41 +374,52 @@ fun NativePublishDialog(
                     OutlinedTextField(
                         value = description,
                         onValueChange = { if (it.length <= 280) description = it },
-                        label = { Text("Description (optional · ${description.length}/280)", color = Color(0xFF9398AA), fontSize = 12.sp) },
+                        label = { Text("Description (optional · ${description.length}/280)", color = GraphiteInkSecondary, fontSize = 12.sp) },
                         maxLines = 3,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = Color(0xFF101116),
-                            unfocusedContainerColor = Color(0xFF101116),
-                            focusedBorderColor = Color(0xFFEC3750),
-                            unfocusedBorderColor = Color.Transparent,
-                            focusedTextColor = Color(0xFFF3F4F6),
-                            unfocusedTextColor = Color(0xFFF3F4F6)
+                            focusedContainerColor = GraphiteCanvas,
+                            unfocusedContainerColor = GraphiteCanvas,
+                            focusedBorderColor = GraphiteInkPrimary,
+                            unfocusedBorderColor = GraphiteHairline,
+                            focusedTextColor = GraphiteInkPrimary,
+                            unfocusedTextColor = GraphiteInkPrimary
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    val trimmedProject = selectedProject.trim()
-                    val matchedExisting = remember(projects, trimmedProject) {
-                        projects.firstOrNull { it.equals(trimmedProject, ignoreCase = true) }
+                    val normalizedProject = remember(selectedProject) {
+                        selectedProject
+                            .replace(Regex("[\\p{Cntrl}]+"), "")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                    }
+                    val matchedExisting = remember(projects, normalizedProject) {
+                        if (normalizedProject.isBlank()) null
+                        else projects.firstOrNull { it.equals(normalizedProject, ignoreCase = true) }
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Hackatime Project", color = Color(0xFFF3F4F6), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        if (projects.isNotEmpty()) {
+                        Text("Hackatime Project", color = GraphiteInkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        if (hackatimeLinked && projects.isNotEmpty()) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(projects) { proj ->
                                     val selected = matchedExisting.equals(proj, ignoreCase = true)
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
-                                            .background(if (selected) Color(0xFFEC3750) else Color(0xFF222530))
+                                            .background(if (selected) GraphiteInkPrimary else GraphiteElevated)
+                                            .border(
+                                                width = 1.dp,
+                                                color = if (selected) GraphiteInkPrimary else GraphiteHairline,
+                                                shape = RoundedCornerShape(999.dp)
+                                            )
                                             .clickable { selectedProject = proj }
                                             .padding(horizontal = 13.dp, vertical = 7.dp)
                                     ) {
                                         Text(
                                             text = proj,
-                                            color = Color.White,
+                                            color = if (selected) GraphiteCanvas else GraphiteInkPrimary,
                                             fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                         )
@@ -364,47 +427,55 @@ fun NativePublishDialog(
                                 }
                             }
                         }
-                        OutlinedTextField(
-                            value = selectedProject,
-                            onValueChange = { if (it.length <= 128) selectedProject = it },
-                            placeholder = { Text("Tap existing project above or type a new name", color = Color(0xFF5F6476), fontSize = 12.sp) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = Color(0xFF101116),
-                                unfocusedContainerColor = Color(0xFF101116),
-                                focusedBorderColor = Color(0xFFEC3750),
-                                unfocusedBorderColor = Color.Transparent,
-                                focusedTextColor = Color(0xFFF3F4F6),
-                                unfocusedTextColor = Color(0xFFF3F4F6)
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (hackatimeLinked) {
+                            OutlinedTextField(
+                                value = selectedProject,
+                                onValueChange = { if (it.length <= 128) selectedProject = it },
+                                placeholder = { Text("Tap existing project above or type a new name", color = GraphiteInkMuted, fontSize = 12.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = GraphiteCanvas,
+                                    unfocusedContainerColor = GraphiteCanvas,
+                                    focusedBorderColor = GraphiteInkPrimary,
+                                    unfocusedBorderColor = GraphiteHairline,
+                                    focusedTextColor = GraphiteInkPrimary,
+                                    unfocusedTextColor = GraphiteInkPrimary
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
 
                         // Explicit existing vs. new project indicator
                         val (badgeBg, badgeBorder, badgeTextColor, badgeCopy) = when {
+                            !hackatimeLinked -> Quad(
+                                Color(0x14FFFFFF),
+                                GraphiteHairline,
+                                GraphiteInkSecondary,
+                                "Link Hackatime on lapse.hackclub.com to track time"
+                            )
+                            projectsLoadFailed -> Quad(
+                                Color(0x14FFFFFF),
+                                GraphiteHairline,
+                                GraphiteInkSecondary,
+                                "Couldn't load existing Hackatime projects"
+                            )
                             matchedExisting != null -> Quad(
                                 Color(0x1F22C55E),
                                 Color(0x4D22C55E),
                                 Color(0xFF4ADE80),
                                 "Adding time to existing Hackatime project \u00B7 $matchedExisting"
                             )
-                            trimmedProject.isNotEmpty() -> Quad(
+                            normalizedProject.isNotEmpty() -> Quad(
                                 Color(0x1FF59E0B),
                                 Color(0x4DF59E0B),
                                 Color(0xFFFBBF24),
-                                "Will create a NEW Hackatime project \u00B7 $trimmedProject"
-                            )
-                            !hackatimeLinked -> Quad(
-                                Color(0x1F9398AA),
-                                Color(0x339398AA),
-                                Color(0xFF9398AA),
-                                "Hackatime account not linked on Lapse"
+                                "Will create a NEW Hackatime project \u00B7 $normalizedProject"
                             )
                             else -> Quad(
-                                Color(0x1F9398AA),
-                                Color(0x339398AA),
-                                Color(0xFF9398AA),
+                                Color(0x14FFFFFF),
+                                GraphiteHairline,
+                                GraphiteInkSecondary,
                                 "No Hackatime project selected (optional)"
                             )
                         }
@@ -414,13 +485,46 @@ fun NativePublishDialog(
                             border = BorderStroke(1.dp, badgeBorder),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = badgeCopy,
-                                color = badgeTextColor,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = badgeCopy,
+                                    color = badgeTextColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (hackatimeLinked && projectsLoadFailed) {
+                                    TextButton(
+                                        enabled = !isRetryingProjects && !isSubmitting,
+                                        onClick = {
+                                            scope.launch {
+                                                isRetryingProjects = true
+                                                val res = client.fetchHackatimeProjectsResult(activePanelToken)
+                                                res.onSuccess { list ->
+                                                    projects = list
+                                                    projectsLoadFailed = false
+                                                }.onFailure {
+                                                    projectsLoadFailed = true
+                                                }
+                                                isRetryingProjects = false
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (isRetryingProjects) "..." else "Retry",
+                                            color = GraphiteInkPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -429,8 +533,8 @@ fun NativePublishDialog(
                             val active = visibility == key
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = if (active) Color(0xFF282C3A) else Color(0xFF101116),
-                                border = BorderStroke(1.dp, if (active) Color(0xFFEC3750) else Color.Transparent),
+                                color = if (active) GraphiteElevated else GraphiteCanvas,
+                                border = BorderStroke(1.dp, if (active) GraphiteInkPrimary else GraphiteHairline),
                                 modifier = Modifier
                                     .weight(1f)
                                     .clickable { visibility = key }
@@ -441,7 +545,7 @@ fun NativePublishDialog(
                                 ) {
                                     Text(
                                         text = label,
-                                        color = if (active) Color(0xFFF3F4F6) else Color(0xFF9398AA),
+                                        color = if (active) GraphiteInkPrimary else GraphiteInkSecondary,
                                         fontSize = 13.sp,
                                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
                                     )
@@ -450,18 +554,16 @@ fun NativePublishDialog(
                         }
                     }
 
-                    val sanitizedNewProject = trimmedProject
-                        .replace(Regex("[\\p{Cntrl}]+"), "")
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
                     val finalProject = if (hackatimeLinked) {
-                        (matchedExisting ?: sanitizedNewProject).takeIf { it.isNotBlank() }
+                        (matchedExisting ?: normalizedProject).takeIf { it.isNotBlank() }
                     } else null
+                    val canSubmit = !isSubmitting && !draftMissingPermanently && title.trim().length >= 2
 
-                    errorMsg?.let { err ->
+                    submitError?.let { err ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Color(0x2AE53935),
+                            border = BorderStroke(1.dp, Color(0x4DE53935)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -469,12 +571,13 @@ fun NativePublishDialog(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(err, color = Color(0xFFFF8A80), fontSize = 12.sp)
-                                if (finalProject != null && matchedExisting == null && !isSubmitting) {
+                                if (finalProject != null && matchedExisting == null) {
                                     TextButton(
+                                        enabled = canSubmit,
                                         onClick = {
                                             scope.launch {
                                                 isSubmitting = true
-                                                errorMsg = null
+                                                submitError = null
                                                 runCatching {
                                                     client.publishTimelapse(
                                                         panelToken = activePanelToken,
@@ -487,7 +590,7 @@ fun NativePublishDialog(
                                                     publishResult = res
                                                     onPublished(res)
                                                 }.onFailure { e2 ->
-                                                    errorMsg = e2.message ?: "Publish failed"
+                                                    submitError = e2.message ?: "Publish failed"
                                                 }
                                                 isSubmitting = false
                                             }
@@ -495,7 +598,7 @@ fun NativePublishDialog(
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("Publish Now Without New Project", color = Color(0xFFF3F4F6), fontSize = 12.sp)
+                                        Text("Publish Now Without New Project", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -503,11 +606,11 @@ fun NativePublishDialog(
                     }
 
                     Button(
-                        enabled = !isSubmitting && !draftMissingPermanently && title.trim().length >= 2,
+                        enabled = canSubmit,
                         onClick = {
                             scope.launch {
                                 isSubmitting = true
-                                errorMsg = null
+                                submitError = null
                                 runCatching {
                                     client.publishTimelapse(
                                         panelToken = activePanelToken,
@@ -520,17 +623,22 @@ fun NativePublishDialog(
                                     publishResult = res
                                     onPublished(res)
                                 }.onFailure { err ->
-                                    errorMsg = err.message ?: "Publish failed"
+                                    submitError = err.message ?: "Publish failed"
                                 }
                                 isSubmitting = false
                             }
                         },
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEC3750), contentColor = Color.White),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = GraphiteInkPrimary,
+                            contentColor = GraphiteCanvas,
+                            disabledContainerColor = GraphiteElevated,
+                            disabledContentColor = GraphiteInkMuted
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (isSubmitting) {
-                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            CircularProgressIndicator(color = GraphiteCanvas, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         } else {
                             Text("Publish Timelapse", fontWeight = FontWeight.Bold)
                         }
@@ -542,7 +650,7 @@ fun NativePublishDialog(
                             onClick = { onOpenWebFallback(fallbackWebUrl) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Open Web Publish Page Instead", color = Color(0xFF9398AA), fontSize = 12.sp)
+                            Text("Open Web Publish Page Instead", color = GraphiteInkSecondary, fontSize = 12.sp)
                         }
                     }
                 }

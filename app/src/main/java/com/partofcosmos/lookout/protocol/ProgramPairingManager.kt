@@ -1,4 +1,4 @@
-﻿package com.partofcosmos.lookout.protocol
+package com.partofcosmos.lookout.protocol
 
 import android.content.Context
 import android.net.Uri
@@ -60,15 +60,14 @@ sealed class InstantStartResult {
 }
 
 class ProgramPairingManager(
-    private val context: Context? = null,
+    context: Context? = null,
     private val baseUrl: String = LookoutApiClient.DEFAULT_BASE_URL,
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val http: OkHttpClient = sharedHttp
 ) {
+    private val appContext: Context? = context?.applicationContext
+
     private val prefs by lazy {
-        requireNotNull(context) { "Context required for persistent pairing store" }
+        requireNotNull(appContext) { "Context required for persistent pairing store" }
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -116,7 +115,7 @@ class ProgramPairingManager(
     }
 
     fun getDeviceToken(programName: String): String? {
-        val ctx = context ?: return null
+        val ctx = appContext ?: return null
         val key = "$KEY_TOKEN_PREFIX$programName"
         return SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, key, key)?.takeIf { it.isNotBlank() }
     }
@@ -176,6 +175,9 @@ class ProgramPairingManager(
             http.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    if (resp.code in 400..499) {
+                        clearPendingPairing()
+                    }
                     throw IOException("Pairing exchange failed (HTTP ${resp.code}): $body")
                 }
                 val json = JSONObject(body)
@@ -206,7 +208,8 @@ class ProgramPairingManager(
         val link = getLinkedPrograms().firstOrNull { it.program == program.name }
             ?: return@withContext InstantStartResult.NeedsRePair("Not linked yet")
         val startUrl = program.startUrl.orEmpty()
-        if (!isAcceptableEndpoint(startUrl) || originOf(startUrl) != link.origin) {
+        val expectedStartOrigin = originOf(link.startUrl) ?: link.origin
+        if (!isAcceptableEndpoint(startUrl) || originOf(startUrl) != expectedStartOrigin) {
             unlinkLocal(program.name)
             return@withContext InstantStartResult.NeedsRePair("Program endpoint changed")
         }
@@ -265,16 +268,16 @@ class ProgramPairingManager(
         val updated = getLinkedPrograms().filterNot { it.program == programName }
         persistLinkedList(updated)
         val key = "$KEY_TOKEN_PREFIX$programName"
-        context?.let { SecureTokenStore.remove(it, key) }
+        appContext?.let { SecureTokenStore.remove(it, key) }
         prefs.edit().remove(key).apply()
     }
 
     private fun saveLinkedProgram(link: LinkedProgram, deviceToken: String) {
+        val key = "$KEY_TOKEN_PREFIX${link.program}"
+        val ctx = requireNotNull(appContext) { "Context required for persistent pairing store" }
+        SecureTokenStore.putString(ctx, key, deviceToken)
         val updated = getLinkedPrograms().filterNot { it.program == link.program } + link
         persistLinkedList(updated)
-        val key = "$KEY_TOKEN_PREFIX${link.program}"
-        val ctx = requireNotNull(context) { "Context required for persistent pairing store" }
-        SecureTokenStore.putString(ctx, key, deviceToken)
         prefs.edit().remove(key).apply()
     }
 
@@ -308,13 +311,13 @@ class ProgramPairingManager(
             if (p.iconUrl != null) put("iconUrl", p.iconUrl)
             put("createdAtMs", p.createdAtMs)
         }
-        val ctx = requireNotNull(context) { "Context required for persistent pairing store" }
+        val ctx = requireNotNull(appContext) { "Context required for persistent pairing store" }
         SecureTokenStore.putString(ctx, KEY_PENDING_PAIRING, obj.toString())
         prefs.edit().remove(KEY_PENDING_PAIRING).apply()
     }
 
     private fun loadPendingPairing(): PendingPairing? {
-        val ctx = context ?: return null
+        val ctx = appContext ?: return null
         val raw = SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, KEY_PENDING_PAIRING, KEY_PENDING_PAIRING)
             ?: return null
         return runCatching {
@@ -334,7 +337,7 @@ class ProgramPairingManager(
     }
 
     private fun clearPendingPairing() {
-        context?.let { SecureTokenStore.remove(it, KEY_PENDING_PAIRING) }
+        appContext?.let { SecureTokenStore.remove(it, KEY_PENDING_PAIRING) }
         prefs.edit().remove(KEY_PENDING_PAIRING).apply()
     }
 
@@ -344,6 +347,14 @@ class ProgramPairingManager(
         private const val KEY_PENDING_PAIRING = "pending_pairing_v1"
         private const val KEY_TOKEN_PREFIX = "device_token_"
         private const val PENDING_TTL_MS = 10 * 60_000L
+
+        private val sharedHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .build()
+        }
 
         fun parseProgramsJson(rawJson: String): List<LookoutProgram> {
             val root = JSONObject(rawJson)
@@ -421,7 +432,11 @@ class ProgramPairingManager(
 
         fun parsePairCallback(raw: String): Pair<String, String>? {
             val trimmed = raw.trim()
-            if (!trimmed.startsWith("lookout://pair", ignoreCase = true)) return null
+            val basePart = trimmed.substringBefore('?').substringBefore('#')
+            val uri = runCatching { java.net.URI(basePart) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("lookout", ignoreCase = true) || !uri.host.equals("pair", ignoreCase = true)) {
+                return null
+            }
             val query = trimmed.substringAfter('?', "").substringBefore('#')
             if (query.isBlank()) return null
             val params = query.split('&').mapNotNull { part ->

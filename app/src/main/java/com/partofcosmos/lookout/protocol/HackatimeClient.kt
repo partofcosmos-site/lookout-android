@@ -35,10 +35,7 @@ data class BulkHeartbeatResult(
 
 class HackatimeClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val http: OkHttpClient = sharedHttp
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -127,8 +124,9 @@ class HackatimeClient(
         if (key.isEmpty() || heartbeats.isEmpty()) {
             return@withContext BulkHeartbeatResult(emptySet(), emptySet(), key.isEmpty(), 0, "Missing API key or empty batch")
         }
+        val batch = heartbeats.take(100)
         val arr = JSONArray()
-        heartbeats.take(100).forEach { arr.put(it.toApiJson()) }
+        batch.forEach { arr.put(it.toApiJson()) }
 
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/users/current/heartbeats.bulk")
@@ -160,25 +158,39 @@ class HackatimeClient(
             if (resp.code in 200..299) {
                 val accepted = mutableSetOf<Int>()
                 val rejected = mutableSetOf<Int>()
+                var itemAuthFailed = false
                 val parsed = runCatching { JSONObject(body).optJSONArray("responses") }.getOrNull()
-                if (parsed != null && parsed.length() == heartbeats.size) {
+                if (parsed != null && parsed.length() == batch.size) {
                     for (i in 0 until parsed.length()) {
                         val tuple = parsed.optJSONArray(i)
-                        val itemCode = tuple?.optInt(1, 201) ?: 201
+                        val itemCode = tuple?.optInt(1, 500) ?: 500
                         when {
                             itemCode in 200..299 -> accepted.add(i)
+                            itemCode == 401 || itemCode == 403 -> itemAuthFailed = true
                             itemCode == 400 || itemCode == 422 -> rejected.add(i)
                         }
                     }
                 } else {
-                    for (i in heartbeats.indices) accepted.add(i)
+                    val trimmed = body.trim()
+                    val isValidJsonOrEmpty = trimmed.isEmpty() ||
+                        runCatching { JSONObject(trimmed); true }.getOrDefault(false) ||
+                        runCatching { JSONArray(trimmed); true }.getOrDefault(false)
+                    if (isValidJsonOrEmpty) {
+                        for (i in batch.indices) accepted.add(i)
+                    }
                 }
-                return@withContext BulkHeartbeatResult(accepted, rejected, false, resp.code, "OK")
+                return@withContext BulkHeartbeatResult(
+                    acceptedIndices = accepted,
+                    rejectedPermanentIndices = rejected,
+                    authFailed = itemAuthFailed,
+                    httpCode = resp.code,
+                    message = if (itemAuthFailed) "Invalid Hackatime API key" else "OK"
+                )
             }
             // Permanent 4xx batch error
             BulkHeartbeatResult(
                 acceptedIndices = emptySet(),
-                rejectedPermanentIndices = heartbeats.indices.toSet(),
+                rejectedPermanentIndices = batch.indices.toSet(),
                 authFailed = false,
                 httpCode = resp.code,
                 message = extractMessage(body, resp.code)
@@ -203,6 +215,17 @@ class HackatimeClient(
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PROXY_ENABLED = "loopback_proxy_enabled"
 
+        private val sharedHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .build()
+        }
+
+        @Volatile
+        private var cachedApiKey: String? = null
+
         private val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         private val CFG_KEY_REGEX = Regex("(?m)^\\s*api_key\\s*=\\s*['\"]?([^'\"\\s\\r\\n]+)['\"]?")
 
@@ -222,12 +245,15 @@ class HackatimeClient(
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         fun getApiKey(context: Context): String {
-            return SecureTokenStore.migrateFromPlaintext(
+            cachedApiKey?.let { return it }
+            val resolved = SecureTokenStore.migrateFromPlaintext(
                 context = context,
                 legacyPrefsName = PREFS_NAME,
                 legacyKey = KEY_API_KEY,
                 secureKey = SECURE_KEY_API_KEY
             )?.trim().orEmpty()
+            cachedApiKey = resolved
+            return resolved
         }
 
         fun setApiKey(context: Context, key: String) {
@@ -237,6 +263,7 @@ class HackatimeClient(
             } else {
                 SecureTokenStore.putString(context, SECURE_KEY_API_KEY, clean)
             }
+            cachedApiKey = clean
             prefs(context).edit().remove(KEY_API_KEY).apply()
         }
 

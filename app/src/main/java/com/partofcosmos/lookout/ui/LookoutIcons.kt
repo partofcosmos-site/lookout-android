@@ -10,30 +10,33 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 object LookoutPalette {
-    val BgCanvas = Color(0xFF06090B)
-    val BgElevated = Color(0xFF0E1418)
-    val BgSurface = Color(0xFF141C22)
-    val BgSurfaceHover = Color(0xFF1C2730)
-    val GlassCard = Color(0xCC12191F)
-    val GlassDock = Color(0xEB0E151B)
-    val BorderHairline = Color(0xFF22303A)
-    val BorderStrong = Color(0xFF314452)
+    val BgCanvas = Color(0xFF0B0B0D)
+    val BgElevated = Color(0xFF121215)
+    val BgSurface = Color(0xFF19191D)
+    val BgSurfaceHover = Color(0xFF222227)
+    val GlassCard = Color(0xEB121215)
+    val GlassDock = Color(0xF5121215)
+    val BorderHairline = Color(0x14FFFFFF)
+    val BorderStrong = Color(0x29FFFFFF)
 
-    val Crimson = Color(0xFFEC3750)
-    val CrimsonDim = Color(0xFF3A131C)
-    val Cyan = Color(0xFF22D3EE)
-    val CyanDim = Color(0xFF0D2E36)
-    val Mint = Color(0xFF34D399)
-    val MintDim = Color(0xFF0F2D23)
-    val Amber = Color(0xFFFF8C37)
-    val AmberDim = Color(0xFF332012)
-    val Emerald = Color(0xFF22C55E)
-    val EmeraldDim = Color(0xFF112A1C)
+    val ActionPrimaryBg = Color(0xFFF4F4F5)
+    val ActionPrimaryInk = Color(0xFF0B0B0D)
+
+    val Crimson = Color(0xFFE5484D)
+    val CrimsonDim = Color(0x24E5484D)
+    val Cyan = Color(0xFF38BDF8)
+    val CyanDim = Color(0x1F38BDF8)
+    val Mint = Color(0xFF30A46C)
+    val MintDim = Color(0x2030A46C)
+    val Amber = Color(0xFFE59400)
+    val AmberDim = Color(0x20E59400)
+    val Emerald = Color(0xFF30A46C)
+    val EmeraldDim = Color(0x2030A46C)
     val Sky = Color(0xFF38BDF8)
 
-    val InkPrimary = Color(0xFFF3F7F9)
-    val InkSecondary = Color(0xFF9FB0BC)
-    val InkMuted = Color(0xFF667885)
+    val InkPrimary = Color(0xFFF4F4F5)
+    val InkSecondary = Color(0xFFA1A1AA)
+    val InkMuted = Color(0xFF7A7A85)
 }
 
 object LookoutIcons {
@@ -41,17 +44,19 @@ object LookoutIcons {
         ImageVector.Builder("RecordLens", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
                 moveTo(12f, 3f)
-                arcTo(9f, 9f, 0f, true, true, 11.99f, 3f)
+                arcTo(9f, 9f, 0f, false, true, 12f, 21f)
+                arcTo(9f, 9f, 0f, false, true, 12f, 3f)
                 close()
             }
             path(fill = SolidColor(Color.White), pathFillType = PathFillType.NonZero) {
                 moveTo(12f, 8.2f)
-                arcTo(3.8f, 3.8f, 0f, true, true, 11.99f, 8.2f)
+                arcTo(3.8f, 3.8f, 0f, false, true, 12f, 15.8f)
+                arcTo(3.8f, 3.8f, 0f, false, true, 12f, 8.2f)
                 close()
             }
         }.build()
@@ -61,7 +66,7 @@ object LookoutIcons {
         ImageVector.Builder("CodeTerminal", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -83,7 +88,7 @@ object LookoutIcons {
         ImageVector.Builder("Filmstrip", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -112,7 +117,7 @@ object LookoutIcons {
         ImageVector.Builder("PlugConnect", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -131,11 +136,50 @@ object LookoutIcons {
         }.build()
     }
 
+    val SettingsGear: ImageVector by lazy {
+        ImageVector.Builder("SettingsGear", 24.dp, 24.dp, 24f, 24f).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.5f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Center ring
+                moveTo(12f, 9f)
+                arcTo(3f, 3f, 0f, false, true, 12f, 15f)
+                arcTo(3f, 3f, 0f, false, true, 12f, 9f)
+                close()
+                // Outer gear body
+                moveTo(12f, 5.5f)
+                arcTo(6.5f, 6.5f, 0f, false, true, 12f, 18.5f)
+                arcTo(6.5f, 6.5f, 0f, false, true, 12f, 5.5f)
+                close()
+                // 8 radial teeth
+                moveTo(12f, 2.5f)
+                verticalLineTo(5.2f)
+                moveTo(12f, 18.8f)
+                verticalLineTo(21.5f)
+                moveTo(2.5f, 12f)
+                horizontalLineTo(5.2f)
+                moveTo(18.8f, 12f)
+                horizontalLineTo(21.5f)
+                moveTo(5.3f, 5.3f)
+                lineTo(7.2f, 7.2f)
+                moveTo(16.8f, 16.8f)
+                lineTo(18.7f, 18.7f)
+                moveTo(18.7f, 5.3f)
+                lineTo(16.8f, 7.2f)
+                moveTo(7.2f, 16.8f)
+                lineTo(5.3f, 18.7f)
+            }
+        }.build()
+    }
+
     val ScreenDisplay: ImageVector by lazy {
         ImageVector.Builder("ScreenDisplay", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -156,7 +200,7 @@ object LookoutIcons {
         ImageVector.Builder("CameraLens", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -170,7 +214,8 @@ object LookoutIcons {
                 horizontalLineTo(4f)
                 close()
                 moveTo(12f, 10f)
-                arcTo(3f, 3f, 0f, true, true, 11.99f, 10f)
+                arcTo(3f, 3f, 0f, false, true, 12f, 16f)
+                arcTo(3f, 3f, 0f, false, true, 12f, 10f)
                 close()
             }
         }.build()
@@ -234,7 +279,7 @@ object LookoutIcons {
         ImageVector.Builder("Copy", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -256,7 +301,7 @@ object LookoutIcons {
         ImageVector.Builder("Refresh", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -273,7 +318,7 @@ object LookoutIcons {
         ImageVector.Builder("ExternalLink", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
@@ -295,12 +340,13 @@ object LookoutIcons {
         ImageVector.Builder("CheckCircle", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
                 moveTo(12f, 3f)
-                arcTo(9f, 9f, 0f, true, true, 11.99f, 3f)
+                arcTo(9f, 9f, 0f, false, true, 12f, 21f)
+                arcTo(9f, 9f, 0f, false, true, 12f, 3f)
                 close()
                 moveTo(8.5f, 12.2f)
                 lineTo(10.8f, 14.5f)
@@ -313,18 +359,21 @@ object LookoutIcons {
         ImageVector.Builder("Share", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {
-                moveTo(18f, 5f)
-                arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 5f)
+                moveTo(18f, 2.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 18f, 7.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 18f, 2.5f)
                 close()
-                moveTo(6f, 12f)
-                arcTo(2.5f, 2.5f, 0f, true, true, 5.99f, 12f)
+                moveTo(6f, 9.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 6f, 14.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 6f, 9.5f)
                 close()
-                moveTo(18f, 19f)
-                arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 19f)
+                moveTo(18f, 16.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 18f, 21.5f)
+                arcTo(2.5f, 2.5f, 0f, false, true, 18f, 16.5f)
                 close()
                 moveTo(8.2f, 10.8f)
                 lineTo(15.8f, 6.2f)
@@ -338,7 +387,7 @@ object LookoutIcons {
         ImageVector.Builder("ExpandFull", 24.dp, 24.dp, 24f, 24f).apply {
             path(
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.5f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round
             ) {

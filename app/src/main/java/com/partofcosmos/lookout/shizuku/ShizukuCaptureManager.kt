@@ -4,11 +4,11 @@ import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.ImageReader
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.IBinder
 import android.view.Display
 import com.partofcosmos.lookout.BuildConfig
@@ -22,9 +22,10 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object ShizukuCaptureManager {
     private val serviceRef = AtomicReference<IShizukuCaptureService?>(null)
+    private val mirrorLock = Any()
     private var imageReader: ImageReader? = null
-    private var readerThread: HandlerThread? = null
-    private var readerHandler: Handler? = null
+    private var reusableBitmap: Bitmap? = null
+    private var reusableCroppedBitmap: Bitmap? = null
 
     @Volatile
     var isConnected: Boolean = false
@@ -66,6 +67,16 @@ object ShizukuCaptureManager {
         Shizuku.pingBinder() && !Shizuku.isPreV11()
     }.getOrDefault(false)
 
+    fun isAlive(): Boolean {
+        val svc = serviceRef.get() ?: return false
+        val alive = runCatching { svc.asBinder().pingBinder() }.getOrDefault(false)
+        if (!alive) {
+            isConnected = false
+            serviceRef.compareAndSet(svc, null)
+        }
+        return alive
+    }
+
     fun requestPermission(requestCode: Int = 4001) {
         runCatching {
             if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
@@ -76,7 +87,7 @@ object ShizukuCaptureManager {
 
     fun ensureBound(): Boolean {
         if (!isAvailableAndGranted()) return false
-        if (serviceRef.get()?.asBinder()?.pingBinder() == true) return true
+        if (isAlive()) return true
         return runCatching {
             Shizuku.bindUserService(userServiceArgs, connection)
             true
@@ -84,65 +95,169 @@ object ShizukuCaptureManager {
     }
 
     fun startMirror(width: Int, height: Int, displayId: Int = Display.DEFAULT_DISPLAY): ImageReader? {
+        if (width <= 0 || height <= 0) return null
         val svc = serviceRef.get() ?: return null
-        if (readerThread == null) {
-            readerThread = HandlerThread("LookoutShizukuReader").apply { start() }
-            readerHandler = Handler(readerThread!!.looper)
+        if (!runCatching { svc.asBinder().pingBinder() }.getOrDefault(false)) {
+            isConnected = false
+            serviceRef.compareAndSet(svc, null)
+            return null
         }
-        val old = imageReader
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
-        val ok = runCatching { svc.startMirroring(width, height, displayId, reader.surface) }.getOrDefault(false)
-        old?.close()
-        return if (ok) reader else {
-            reader.close()
-            imageReader = null
-            null
+        synchronized(mirrorLock) {
+            val old = imageReader
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            imageReader = reader
+            val ok = runCatching { svc.startMirroring(width, height, displayId, reader.surface) }.getOrDefault(false)
+            runCatching { old?.close() }
+            return if (ok) {
+                reader
+            } else {
+                runCatching { reader.close() }
+                imageReader = null
+                null
+            }
         }
     }
 
     fun resizeMirror(width: Int, height: Int, densityDpi: Int): ImageReader? {
+        if (width <= 0 || height <= 0) return null
         val svc = serviceRef.get() ?: return null
-        val old = imageReader
-        val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = next
-        runCatching {
-            svc.setSurface(null)
-            svc.resizeMirroring(width, height, densityDpi)
-            svc.setSurface(next.surface)
+        if (!runCatching { svc.asBinder().pingBinder() }.getOrDefault(false)) {
+            isConnected = false
+            serviceRef.compareAndSet(svc, null)
+            return null
         }
-        old?.close()
-        return next
+        synchronized(mirrorLock) {
+            val old = imageReader
+            val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val ok = runCatching {
+                svc.setSurface(null)
+                svc.resizeMirroring(width, height, densityDpi.coerceAtLeast(160))
+                svc.setSurface(next.surface)
+                true
+            }.getOrDefault(false)
+            if (!ok) {
+                runCatching { next.close() }
+                return null
+            }
+            imageReader = next
+            runCatching { old?.close() }
+            return next
+        }
+    }
+
+    /**
+     * Zero-churn capture helper: reuses internal native Bitmap buffers under [mirrorLock]
+     * so callers (like LookoutCaptureService) don't allocate/recycle multi-MB Bitmaps every frame.
+     * Callers MUST NOT recycle the Bitmap passed to [block].
+     */
+    fun <T> withLatestBitmap(block: (Bitmap) -> T): T? {
+        synchronized(mirrorLock) {
+            val ir = imageReader ?: return null
+            val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return null
+            return try {
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * image.width
+                val paddedW = image.width + rowPadding / pixelStride
+                val full = obtainReusableFullBitmapLocked(paddedW, image.height)
+                full.copyPixelsFromBuffer(buffer)
+                val target = if (rowPadding == 0) {
+                    full
+                } else {
+                    val cropped = obtainReusableCroppedBitmapLocked(image.width, image.height)
+                    Canvas(cropped).drawBitmap(
+                        full,
+                        Rect(0, 0, image.width, image.height),
+                        Rect(0, 0, image.width, image.height),
+                        null
+                    )
+                    cropped
+                }
+                block(target)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { image.close() }
+            }
+        }
     }
 
     fun grabLatestBitmap(): Bitmap? {
-        val ir = imageReader ?: return null
-        val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return null
-        return try {
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val paddedW = image.width + rowPadding / pixelStride
-            val full = Bitmap.createBitmap(paddedW, image.height, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(buffer)
-            if (rowPadding == 0) full else {
-                Bitmap.createBitmap(full, 0, 0, image.width, image.height).also { full.recycle() }
+        synchronized(mirrorLock) {
+            val ir = imageReader ?: return null
+            val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return null
+            var full: Bitmap? = null
+            var returned: Bitmap? = null
+            return try {
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * image.width
+                val paddedW = image.width + rowPadding / pixelStride
+                full = Bitmap.createBitmap(paddedW, image.height, Bitmap.Config.ARGB_8888)
+                full.copyPixelsFromBuffer(buffer)
+                returned = if (rowPadding == 0) {
+                    full
+                } else {
+                    Bitmap.createBitmap(full, 0, 0, image.width, image.height)
+                }
+                returned
+            } catch (_: Throwable) {
+                null
+            } finally {
+                if (full != null && full !== returned && !full.isRecycled) {
+                    runCatching { full.recycle() }
+                }
+                runCatching { image.close() }
             }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            image.close()
         }
     }
 
     fun stopMirror() {
-        runCatching { serviceRef.get()?.stopMirroring() }
-        runCatching { imageReader?.close() }
-        imageReader = null
-        runCatching { readerThread?.quitSafely() }
-        readerThread = null
-        readerHandler = null
+        synchronized(mirrorLock) {
+            runCatching { serviceRef.get()?.stopMirroring() }
+            runCatching { imageReader?.close() }
+            imageReader = null
+            recycleReusableBitmapsLocked()
+            runCatching { Shizuku.unbindUserService(userServiceArgs, connection, true) }
+            serviceRef.set(null)
+            isConnected = false
+        }
+    }
+
+    private fun obtainReusableFullBitmapLocked(width: Int, height: Int): Bitmap {
+        val existing = reusableBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        if (existing != null && !existing.isRecycled) {
+            runCatching { existing.recycle() }
+        }
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            reusableBitmap = it
+        }
+    }
+
+    private fun obtainReusableCroppedBitmapLocked(width: Int, height: Int): Bitmap {
+        val existing = reusableCroppedBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        if (existing != null && !existing.isRecycled) {
+            runCatching { existing.recycle() }
+        }
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            reusableCroppedBitmap = it
+        }
+    }
+
+    private fun recycleReusableBitmapsLocked() {
+        reusableCroppedBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+        reusableCroppedBitmap = null
+        reusableBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+        reusableBitmap = null
     }
 }

@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout.protocol
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -8,6 +9,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 data class HeartbeatPayload(
     val id: String = UUID.randomUUID().toString(),
@@ -51,12 +53,13 @@ data class HeartbeatPayload(
 
     companion object {
         fun fromJson(obj: JSONObject, fallbackProject: String = "lookout-android"): HeartbeatPayload {
+            val safeFallback = fallbackProject.ifBlank { "lookout-android" }
             return HeartbeatPayload(
                 id = obj.optString("_id").ifBlank { UUID.randomUUID().toString() },
                 entity = obj.optString("entity", "unknown"),
                 type = obj.optString("type", "app"),
                 time = obj.optDouble("time", System.currentTimeMillis() / 1000.0),
-                project = obj.optString("project").ifBlank { fallbackProject },
+                project = obj.optString("project").ifBlank { safeFallback },
                 language = obj.optString("language", "Other"),
                 category = obj.optString("category", "coding"),
                 editor = obj.optString("editor", "Lookout"),
@@ -82,7 +85,7 @@ data class QueueDrainResult(
 )
 
 /**
- * Crash-safe append-only JSONL offline heartbeat queue backed by `filesDir/hackatime_heartbeats.jsonl`.
+ * Crash-safe JSONL offline heartbeat queue backed by `filesDir/hackatime_heartbeats.jsonl`.
  * Flushes in batches of up to 25 items via Hackatime's `/users/current/heartbeats.bulk` endpoint.
  */
 object HackatimeHeartbeatQueue {
@@ -92,6 +95,11 @@ object HackatimeHeartbeatQueue {
     private const val BATCH_SIZE = 25
 
     private val mutex = Mutex()
+    private val drainMutex = Mutex()
+    private val countCache = AtomicInteger(-1)
+
+    val cachedCount: Int
+        get() = countCache.get()
 
     @Volatile
     private var nextAllowedDrainMs: Long = 0L
@@ -111,12 +119,21 @@ object HackatimeHeartbeatQueue {
                 val cutoff = (System.currentTimeMillis() / 1000.0) - MAX_AGE_SEC
                 val pruned = all.filter { it.time >= cutoff }.takeLast(MAX_QUEUE_SIZE)
                 writeAllLocked(context, pruned)
+                countCache.set(pruned.size)
                 pruned.size
             }
         }
 
     suspend fun count(context: Context): Int = withContext(Dispatchers.IO) {
-        mutex.withLock { readAllLocked(context).size }
+        val cached = countCache.get()
+        if (cached >= 0) return@withContext cached
+        mutex.withLock {
+            val again = countCache.get()
+            if (again >= 0) return@withLock again
+            val size = readAllLocked(context).size
+            countCache.set(size)
+            size
+        }
     }
 
     suspend fun drain(
@@ -133,19 +150,36 @@ object HackatimeHeartbeatQueue {
                 remainingCount = count(context)
             )
         }
-        mutex.withLock {
-            val all = readAllLocked(context).toMutableList()
-            if (all.isEmpty()) {
-                return@withLock QueueDrainResult(0, 0, 0)
+        drainMutex.withLock {
+            val checkNow = System.currentTimeMillis()
+            if (!force && checkNow < nextAllowedDrainMs) {
+                return@withLock QueueDrainResult(
+                    syncedCount = 0,
+                    droppedPermanentCount = 0,
+                    remainingCount = count(context)
+                )
             }
+
             var synced = 0
             var dropped = 0
             var authFailed = false
             var lastError: String? = null
+            var remainingCount = 0
 
-            while (all.isNotEmpty()) {
-                val batch = all.take(BATCH_SIZE)
-                val res = runCatching { client.pushHeartbeatsBulk(apiKey, batch) }.getOrElse { err ->
+            while (true) {
+                val batch = mutex.withLock {
+                    val all = readAllLocked(context)
+                    countCache.set(all.size)
+                    remainingCount = all.size
+                    all.take(BATCH_SIZE)
+                }
+                if (batch.isEmpty()) break
+
+                val res = try {
+                    client.pushHeartbeatsBulk(apiKey, batch)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     lastError = err.message ?: "Network error"
                     nextAllowedDrainMs = System.currentTimeMillis() + backoffMs
                     backoffMs = (backoffMs * 2L).coerceAtMost(300_000L)
@@ -173,20 +207,25 @@ object HackatimeHeartbeatQueue {
                 backoffMs = 30_000L
                 nextAllowedDrainMs = 0L
 
-                val remainingBatch = batch.filterIndexed { idx, _ -> idx !in removeIndices }
-                repeat(batch.size) { all.removeAt(0) }
-                if (remainingBatch.isNotEmpty()) {
-                    all.addAll(0, remainingBatch)
+                val removedIds = removeIndices.mapNotNull { idx -> batch.getOrNull(idx)?.id }.toHashSet()
+                remainingCount = mutex.withLock {
+                    val current = readAllLocked(context)
+                    val updated = current.filterNot { it.id in removedIds }
+                    writeAllLocked(context, updated)
+                    countCache.set(updated.size)
+                    updated.size
+                }
+
+                if (removeIndices.size < batch.size) {
                     lastError = res.message
                     break
                 }
             }
 
-            writeAllLocked(context, all)
             QueueDrainResult(
                 syncedCount = synced,
                 droppedPermanentCount = dropped,
-                remainingCount = all.size,
+                remainingCount = remainingCount,
                 authFailed = authFailed,
                 lastError = lastError
             )

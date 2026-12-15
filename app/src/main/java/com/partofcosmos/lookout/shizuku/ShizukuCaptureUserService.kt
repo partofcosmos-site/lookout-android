@@ -87,14 +87,21 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
     }
 
     override fun resizeMirroring(width: Int, height: Int, densityDpi: Int) {
+        if (width <= 0 || height <= 0) return
+        val safeDpi = densityDpi.coerceAtLeast(160)
         synchronized(lock) {
-            runCatching { virtualDisplay?.resize(width, height, densityDpi) }
+            val vd = virtualDisplay ?: return
+            runCatching { vd.resize(width, height, safeDpi) }
+                .onFailure { Log.w(TAG, "resizeMirroring(${width}x${height}@$safeDpi) failed: ${it.message}") }
         }
     }
 
     override fun setSurface(surface: Surface?) {
+        if (surface != null && !surface.isValid) return
         synchronized(lock) {
-            runCatching { virtualDisplay?.surface = surface }
+            val vd = virtualDisplay ?: return
+            runCatching { vd.surface = surface }
+                .onFailure { Log.w(TAG, "setSurface failed: ${it.message}") }
         }
     }
 

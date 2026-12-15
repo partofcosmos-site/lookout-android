@@ -101,7 +101,12 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import android.util.LruCache
+import androidx.compose.material3.Typography
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import com.partofcosmos.lookout.ui.AuthBrowserLauncher
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -151,30 +156,94 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-// Calm Slack / Yuma matte graphite tokens — zero neon borders, zero box-in-a-box clutter
+// Neutral Graphite + High-Contrast Editorial tokens (Linear / Braun / iOS-Pro)
 private object CalmTheme {
-    val Canvas = Color(0xFF101116)
-    val Surface = Color(0xFF181A22)
-    val SurfaceHigh = Color(0xFF222530)
-    val Divider = Color(0xFF242733)
-    val InkPrimary = Color(0xFFF3F4F6)
-    val InkSecondary = Color(0xFF9398AA)
-    val InkMuted = Color(0xFF5F6476)
-    val Crimson = Color(0xFFEC3750)
-    val CrimsonSoft = Color(0xFF2E151B)
-    val Mint = Color(0xFF22C55E)
-    val MintSoft = Color(0xFF13261C)
-    val Amber = Color(0xFFF59E0B)
-    val AmberSoft = Color(0xFF292011)
+    val Canvas = Color(0xFF0B0B0D)
+    val Surface = Color(0xFF121215)
+    val SurfaceRaised = Color(0xFF19191D)
+    val SurfaceHigh = Color(0xFF19191D)
+    val SurfaceSubtle = Color(0xFF222227)
+    val Divider = Color(0x14FFFFFF)
+    val Border = Color(0x14FFFFFF)
+    val BorderFocus = Color(0x29FFFFFF)
+    val InkPrimary = Color(0xFFF4F4F5)
+    val InkSecondary = Color(0xFFA1A1AA)
+    val InkMuted = Color(0xFF7A7A85)
+    val ActionPrimaryBg = Color(0xFFF4F4F5)
+    val ActionPrimaryInk = Color(0xFF0B0B0D)
+    val Crimson = Color(0xFFE5484D)
+    val CrimsonSoft = Color(0x24E5484D)
+    val Mint = Color(0xFF30A46C)
+    val MintSoft = Color(0x2030A46C)
+    val Amber = Color(0xFFE59400)
+    val AmberSoft = Color(0x20E59400)
 }
+
+private val LookoutTypography = Typography(
+    displayMedium = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 44.sp,
+        lineHeight = 48.sp,
+        letterSpacing = (-1.2).sp,
+        fontFeatureSettings = "tnum"
+    ),
+    titleLarge = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.3).sp
+    ),
+    titleMedium = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
+        letterSpacing = (-0.1).sp
+    ),
+    titleSmall = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        lineHeight = 18.sp
+    ),
+    bodyLarge = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp
+    ),
+    bodyMedium = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.sp,
+        lineHeight = 20.sp
+    ),
+    bodySmall = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 17.sp
+    ),
+    labelLarge = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp
+    ),
+    labelMedium = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontFeatureSettings = "tnum"
+    ),
+    labelSmall = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        fontFeatureSettings = "tnum"
+    )
+)
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     RECORD("Record", LookoutIcons.RecordLens),
     APPS("Apps", LookoutIcons.ScreenDisplay),
     LIBRARY("Library", LookoutIcons.Filmstrip),
-    SETTINGS("Settings", LookoutIcons.PlugConnect)
+    SETTINGS("Settings", LookoutIcons.SettingsGear)
 }
-
 private enum class SourceKind(val label: String) {
     SCREEN("Screen"),
     REAR("Rear"),
@@ -211,18 +280,20 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            val colors = darkColorScheme(
-                primary = CalmTheme.Crimson,
-                onPrimary = Color.White,
-                background = CalmTheme.Canvas,
-                surface = CalmTheme.Surface,
-                surfaceVariant = CalmTheme.SurfaceHigh,
-                onBackground = CalmTheme.InkPrimary,
-                onSurface = CalmTheme.InkPrimary,
-                onSurfaceVariant = CalmTheme.InkSecondary,
-                outline = CalmTheme.Divider
-            )
-            MaterialTheme(colorScheme = colors) {
+            val colors = remember {
+                darkColorScheme(
+                    primary = CalmTheme.ActionPrimaryBg,
+                    onPrimary = CalmTheme.ActionPrimaryInk,
+                    background = CalmTheme.Canvas,
+                    surface = CalmTheme.Surface,
+                    surfaceVariant = CalmTheme.SurfaceRaised,
+                    onBackground = CalmTheme.InkPrimary,
+                    onSurface = CalmTheme.InkPrimary,
+                    onSurfaceVariant = CalmTheme.InkSecondary,
+                    outline = CalmTheme.Border
+                )
+            }
+            MaterialTheme(colorScheme = colors, typography = LookoutTypography) {
                 LookoutAppRoot(
                     incomingTokenFlow = incomingTokenFlow,
                     incomingPairCallbackFlow = incomingPairCallbackFlow,
@@ -300,12 +371,14 @@ private fun LookoutAppRoot(
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var appSearch by remember { mutableStateOf("") }
     var manualInput by remember { mutableStateOf("") }
+    var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var topDotEnabled by remember {
-        mutableStateOf(TopDotOverlayController.isEnabled(context) && Settings.canDrawOverlays(context))
+        mutableStateOf(TopDotOverlayController.isEnabled(context) && hasOverlayPerm)
     }
     val overlayEnabledFlow by TopDotOverlayController.overlayVisibleState.collectAsState()
     LaunchedEffect(overlayEnabledFlow) {
-        topDotEnabled = overlayEnabledFlow && Settings.canDrawOverlays(context)
+        hasOverlayPerm = Settings.canDrawOverlays(context)
+        topDotEnabled = overlayEnabledFlow && hasOverlayPerm
     }
     var overlayConfig by remember {
         mutableStateOf(TopDotOverlayController.loadConfig(context))
@@ -373,14 +446,27 @@ private fun LookoutAppRoot(
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
     }
 
+    fun launchAuthOrWeb(title: String, url: String) {
+        val uri = Uri.parse(url)
+        val res = AuthBrowserLauncher.launch(context, uri)
+        if (res is AuthBrowserLauncher.LaunchResult.LaunchedCustomTab) return
+        val openedExternal = runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+            true
+        }.getOrDefault(false)
+        if (!openedExternal) {
+            webSheet = title to url
+        }
+    }
+
     fun openPublish(panelUrl: String?, redirectUrl: String?, sessionToken: String? = null) {
         nativePublishSessionToken = sessionToken ?: state.token.takeIf { it.isNotBlank() }
         val token = LapsePanelClient.extractPanelToken(panelUrl)
             ?: LapsePanelClient.extractPanelToken(redirectUrl)
         when {
             token != null -> nativePublishTarget = token to (redirectUrl ?: panelUrl)
-            !redirectUrl.isNullOrBlank() -> webSheet = "Publish to Lapse" to redirectUrl
-            !panelUrl.isNullOrBlank() -> webSheet = "Publish to Lapse" to panelUrl
+            !redirectUrl.isNullOrBlank() -> launchAuthOrWeb("Publish to Lapse", redirectUrl)
+            !panelUrl.isNullOrBlank() -> launchAuthOrWeb("Publish to Lapse", panelUrl)
             else -> showToast("No Lapse publish link available yet")
         }
     }
@@ -485,7 +571,7 @@ private fun LookoutAppRoot(
     fun beginPairing(program: LookoutProgram) {
         runCatching {
             val uri = pairingManager.beginPairing(program)
-            webSheet = "Sign in to ${program.displayName}" to uri.toString()
+            launchAuthOrWeb("Sign in to ${program.displayName}", uri.toString())
         }.onFailure { showToast("Sign in failed: ${it.message}") }
     }
 
@@ -567,30 +653,33 @@ private fun LookoutAppRoot(
         }
     }
 
-    // Sync Top Dot overlay
-    LaunchedEffect(topDotEnabled, state.status, state.displaySeconds, state.screenshotCount) {
-        if (topDotEnabled && Settings.canDrawOverlays(context)) {
+    // Sync Top Dot overlay (uses cached overlay permission to avoid 1 Hz Binder IPC)
+    LaunchedEffect(topDotEnabled, hasOverlayPerm, state.status, state.displaySeconds, state.screenshotCount) {
+        if (topDotEnabled && hasOverlayPerm) {
             topDotController.showOrUpdate(state)
         } else {
             topDotController.hide()
         }
     }
 
-    // Save history updates
+    // Save history updates off the Main thread
     LaunchedEffect(state.token, state.status, state.screenshotCount, state.compiledVideoUrl, state.localMp4Path, state.panelUrl, state.redirectUrl) {
         if (state.token.isNotBlank() && state.status != SessionLifecycleStatus.IDLE) {
-            savedSessions = historyStore.upsert(
-                token = state.token,
-                programName = if (state.isLocalMode) "Local MP4" else "Lapse",
-                info = SessionInfo(
-                    status = state.status,
-                    trackedSeconds = state.trackedSeconds,
-                    screenshotCount = state.screenshotCount,
-                    videoUrl = state.compiledVideoUrl ?: state.localMp4Path,
-                    redirectUrl = state.redirectUrl,
-                    panelUrl = state.panelUrl
+            val updated = withContext(Dispatchers.IO) {
+                historyStore.upsert(
+                    token = state.token,
+                    programName = if (state.isLocalMode) "Local MP4" else "Lapse",
+                    info = SessionInfo(
+                        status = state.status,
+                        trackedSeconds = state.trackedSeconds,
+                        screenshotCount = state.screenshotCount,
+                        videoUrl = state.compiledVideoUrl ?: state.localMp4Path,
+                        redirectUrl = state.redirectUrl,
+                        panelUrl = state.panelUrl
+                    )
                 )
-            )
+            }
+            savedSessions = updated
         }
     }
 
@@ -659,14 +748,14 @@ private fun LookoutAppRoot(
         AlertDialog(
             onDismissRequest = { showDiscardDialog = false },
             containerColor = CalmTheme.Surface,
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(16.dp),
             title = { Text("Discard session?", color = CalmTheme.InkPrimary, fontWeight = FontWeight.SemiBold) },
             text = { Text("This clears the current preview and removes it from your library.", color = CalmTheme.InkSecondary) },
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardDialog = false
                     discardCurrentSession()
-                }) { Text("Discard", color = CalmTheme.Crimson, fontWeight = FontWeight.Bold) }
+                }) { Text("Discard", color = CalmTheme.Crimson, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
                 TextButton(onClick = { showDiscardDialog = false }) { Text("Cancel", color = CalmTheme.InkSecondary) }
@@ -714,7 +803,7 @@ private fun LookoutAppRoot(
             },
             onOpenWebFallback = { url ->
                 nativePublishTarget = null
-                webSheet = "Publish to Lapse" to url
+                launchAuthOrWeb("Publish to Lapse", url)
             },
             onCopyUrl = { url -> copyText("Lapse URL", url) },
             onDismiss = {
@@ -887,8 +976,8 @@ private fun LookoutAppRoot(
         )
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(CalmTheme.Canvas)) {
-        val isTablet = maxWidth >= 600.dp
+    val isTablet = LocalConfiguration.current.screenWidthDp >= 600
+    Box(modifier = Modifier.fillMaxSize().background(CalmTheme.Canvas)) {
         Row(modifier = Modifier.fillMaxSize()) {
             if (isTablet) {
                 TabletNavigationRail(
@@ -928,22 +1017,7 @@ private fun LookoutAppRoot(
                             .widthIn(max = if (isTablet) 1220.dp else 680.dp)
                             .fillMaxSize()
                     ) {
-            AnimatedVisibility(visible = toastMsg != null) {
-                toastMsg?.let { msg ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(CalmTheme.SurfaceHigh)
-                            .clickable { toastMsg = null }
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(msg, color = CalmTheme.InkPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        Text("Dismiss", color = CalmTheme.InkMuted, fontSize = 12.sp)
-                    }
-                }
-            }
+
 
             when (activeTab) {
                 MainTab.RECORD -> RecordScreen(
@@ -1051,6 +1125,7 @@ private fun LookoutAppRoot(
                 MainTab.LIBRARY -> LibraryScreen(
                     isTablet = isTablet,
                     sessions = savedSessions,
+                    onStartRecording = { activeTab = MainTab.RECORD },
                     onWatch = { s ->
                         val v = s.videoUrl ?: return@LibraryScreen
                         if (v.startsWith("http")) {
@@ -1110,6 +1185,7 @@ private fun LookoutAppRoot(
                             context.startActivity(intent)
                             showToast("Enable 'Appear on top' then toggle again")
                         } else {
+                            hasOverlayPerm = Settings.canDrawOverlays(context)
                             TopDotOverlayController.setEnabled(context, desired)
                             topDotEnabled = desired
                             if (desired) topDotController.showOrUpdate(state) else topDotController.hide()
@@ -1184,6 +1260,43 @@ private fun LookoutAppRoot(
                 )
             }
                     }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = toastMsg != null,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        toastMsg?.let { msg ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = CalmTheme.SurfaceSubtle,
+                                border = BorderStroke(1.dp, CalmTheme.BorderFocus),
+                                modifier = Modifier
+                                    .widthIn(max = 520.dp)
+                                    .fillMaxWidth()
+                                    .clickable { toastMsg = null }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = msg,
+                                        color = CalmTheme.InkPrimary,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.weight(1f).padding(end = 12.dp)
+                                    )
+                                    Text(
+                                        text = "Dismiss",
+                                        color = CalmTheme.InkSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1196,45 +1309,52 @@ private fun MinimalTopBar(
     state: RecorderUiState,
     isLinked: Boolean
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(CalmTheme.Canvas)
             .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            text = if (tab == MainTab.RECORD) "Lookout" else tab.label,
-            color = CalmTheme.InkPrimary,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (tab == MainTab.RECORD) "Lookout" else tab.label,
+                color = CalmTheme.InkPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.3).sp
+            )
 
-        val (label, dotColor, bgColor) = when (state.status) {
-            SessionLifecycleStatus.ACTIVE -> Triple("Live \u00B7 ${SessionTimerRatchet.formatDuration(state.displaySeconds)}", CalmTheme.Crimson, CalmTheme.CrimsonSoft)
-            SessionLifecycleStatus.PAUSED -> Triple("Paused", CalmTheme.Amber, CalmTheme.AmberSoft)
-            SessionLifecycleStatus.COMPILING -> Triple("Compiling", CalmTheme.InkSecondary, CalmTheme.SurfaceHigh)
-            else -> if (isLinked) Triple("Lapse", CalmTheme.Mint, CalmTheme.MintSoft) else Triple("Local", CalmTheme.InkSecondary, CalmTheme.Surface)
-        }
+            val (label, dotColor) = when (state.status) {
+                SessionLifecycleStatus.ACTIVE -> "Live \u00B7 ${SessionTimerRatchet.formatDuration(state.displaySeconds)}" to CalmTheme.Crimson
+                SessionLifecycleStatus.PAUSED -> "Paused \u00B7 ${SessionTimerRatchet.formatDuration(state.displaySeconds)}" to CalmTheme.Amber
+                SessionLifecycleStatus.COMPILING -> "Compiling" to CalmTheme.InkSecondary
+                else -> if (isLinked) "Lapse" to CalmTheme.Mint else "Local" to CalmTheme.InkMuted
+            }
 
-        Surface(shape = RoundedCornerShape(999.dp), color = bgColor) {
             Row(
-                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
                         .background(dotColor)
                 )
-                Text(text = label, color = dotColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = label,
+                    color = if (state.status == SessionLifecycleStatus.ACTIVE) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                    style = MaterialTheme.typography.labelMedium
+                )
             }
         }
+        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
     }
 }
 
@@ -1248,56 +1368,51 @@ private fun TabletNavigationRail(
     Row(modifier = Modifier.fillMaxHeight().background(CalmTheme.Surface)) {
         Column(
             modifier = Modifier
-                .width(88.dp)
+                .width(80.dp)
                 .fillMaxHeight()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(vertical = 18.dp, horizontal = 8.dp),
+                .padding(vertical = 16.dp, horizontal = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(CalmTheme.CrimsonSoft)
-                        .border(1.dp, CalmTheme.Crimson.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CalmTheme.SurfaceRaised)
+                        .border(1.dp, CalmTheme.Border, RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(CalmTheme.Crimson)
+                    Icon(
+                        imageVector = LookoutIcons.RecordLens,
+                        contentDescription = "Lookout",
+                        tint = CalmTheme.Crimson,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
                 MainTab.entries.forEach { tab ->
                     val active = tab == selected
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (active) CalmTheme.SurfaceHigh else Color.Transparent)
-                            .border(
-                                width = if (active) 1.dp else 0.dp,
-                                color = if (active) Color(0x1EFFFFFF) else Color.Transparent,
-                                shape = RoundedCornerShape(14.dp)
-                            )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) CalmTheme.SurfaceSubtle else Color.Transparent)
                             .clickable { onSelect(tab) }
                             .padding(vertical = 10.dp, horizontal = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
-                            tint = if (active) CalmTheme.Crimson else CalmTheme.InkMuted,
-                            modifier = Modifier.size(21.dp)
+                            tint = if (active) CalmTheme.InkPrimary else CalmTheme.InkMuted,
+                            modifier = Modifier.size(20.dp)
                         )
                         Text(
                             text = tab.label,
@@ -1316,12 +1431,12 @@ private fun TabletNavigationRail(
             }
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(dotColor)
             )
         }
-        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(CalmTheme.Divider))
+        Box(modifier = Modifier.width(0.5.dp).fillMaxHeight().background(CalmTheme.Divider))
     }
 }
 
@@ -1336,36 +1451,32 @@ private fun DockedBottomBar(
             .background(CalmTheme.Canvas)
             .navigationBarsPadding()
     ) {
-        HorizontalDivider(color = CalmTheme.Divider, thickness = 1.dp)
+        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceAround
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             MainTab.entries.forEach { tab ->
                 val active = tab == selected
                 Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .weight(1f)
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) CalmTheme.SurfaceSubtle else Color.Transparent)
                         .clickable { onSelect(tab) }
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                        .padding(vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) CalmTheme.SurfaceHigh else Color.Transparent)
-                            .padding(horizontal = 14.dp, vertical = 4.dp)
-                    ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = if (active) CalmTheme.InkPrimary else CalmTheme.InkMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = tab.label,
+                        tint = if (active) CalmTheme.InkPrimary else CalmTheme.InkMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
                     Text(
                         text = tab.label,
                         color = if (active) CalmTheme.InkPrimary else CalmTheme.InkMuted,
@@ -1411,168 +1522,365 @@ private fun RecordScreen(
             state.recentFrames[inspectedFrameIdx]
         } else state.latestPreviewJpeg
     }
-    val previewBmpState by produceState<ImageBitmap?>(initialValue = null, key1 = activeBytes) {
+    val previewState by produceState<Pair<ImageBitmap, Pair<Int, Int>>?>(initialValue = null, key1 = activeBytes) {
         val bytes = activeBytes
         if (bytes == null) {
             value = null
         } else {
-            value = withContext(Dispatchers.Default) {
+            val decoded = withContext(Dispatchers.Default) {
                 runCatching {
+                    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+                    val trueW = boundsOpts.outWidth
+                    val trueH = boundsOpts.outHeight
                     val opts = BitmapFactory.Options().apply {
                         inSampleSize = 2
-                        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                        inPreferredConfig = Bitmap.Config.RGB_565
                     }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                    if (bmp != null) {
+                        val dims = if (trueW > 0 && trueH > 0) trueW to trueH else bmp.width to bmp.height
+                        bmp to dims
+                    } else null
                 }.getOrNull()
             }
+            if (decoded != null) value = decoded
         }
     }
-    val previewBmp = previewBmpState
+    val previewBmp = previewState?.first
+    val previewDims = previewState?.second
+    val thumbCache = remember { LruCache<Int, ImageBitmap>(24) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Inline capture error banner when service reports lastError
         val serviceError = state.lastError
         if (!serviceError.isNullOrBlank()) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0x26E53935),
+                shape = RoundedCornerShape(12.dp),
+                color = CalmTheme.CrimsonSoft,
+                border = BorderStroke(1.dp, CalmTheme.Crimson.copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
                     text = serviceError,
-                    color = Color(0xFFFFB4AB),
+                    color = CalmTheme.InkPrimary,
                     fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                 )
             }
         }
 
-        // 1. Hero Timer & Preview Surface
         val heroCard: @Composable () -> Unit = {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = CalmTheme.Surface,
-            border = BorderStroke(1.dp, Color(0x14FFFFFF)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = CalmTheme.Surface,
+                border = BorderStroke(1.dp, CalmTheme.Border),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Bottom
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    Column {
-                        Text(
-                            text = if (isLiveOrPaused) {
-                                "${state.screenshotCount} frames \u00B7 ${state.trackedSeconds}s credited"
-                            } else if (hasCompletedResult) {
-                                "Finished \u00B7 ${state.screenshotCount} frames"
-                            } else {
-                                if (recordToCloud) "Lapse Cloud Timelapse" else "Local On-Device MP4"
-                            },
-                            color = CalmTheme.InkSecondary,
-                            fontSize = 13.sp
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = SessionTimerRatchet.formatDuration(state.displaySeconds),
-                            color = CalmTheme.InkPrimary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 48.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-1.5).sp
-                        )
-                    }
-
-                    if (hasCompletedResult) {
-                        TextButton(onClick = onDiscard) {
-                            Text("Discard", color = CalmTheme.InkSecondary, fontSize = 13.sp)
-                        }
-                    }
-                }
-
-                var showFrameLightbox by remember { mutableStateOf(false) }
-
-                if (previewBmp != null && (isLiveOrPaused || hasCompletedResult)) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 440.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF090A0F))
-                            .clickable { showFrameLightbox = true },
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
                     ) {
-                        Image(
-                            bitmap = previewBmp,
-                            contentDescription = "Full-Frame Preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color(0xCC090A0F),
-                            border = BorderStroke(0.75.dp, Color(0x2EFFFFFF)),
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(10.dp)
-                        ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "${previewBmp.width}×${previewBmp.height} · Tap to expand",
-                                color = Color(0xFFE5E7EB),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                text = if (isLiveOrPaused) {
+                                    "${state.screenshotCount} frames \u00B7 ${state.trackedSeconds}s credited"
+                                } else if (hasCompletedResult) {
+                                    "Finished \u00B7 ${state.screenshotCount} frames"
+                                } else {
+                                    if (recordToCloud) "Lapse Cloud Timelapse" else "Local On-Device MP4"
+                                },
+                                color = CalmTheme.InkSecondary,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Text(
+                                text = SessionTimerRatchet.formatDuration(state.displaySeconds),
+                                color = CalmTheme.InkPrimary,
+                                style = MaterialTheme.typography.displayMedium
                             )
                         }
-                    }
-                }
 
-                if (state.recentFrames.size > 1 && (isLiveOrPaused || hasCompletedResult)) {
-                    val selectedIdx = inspectedFrameIdx?.coerceIn(0, state.recentFrames.lastIndex)
-                        ?: state.recentFrames.lastIndex
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(state.recentFrames) { idx, bytes ->
-                            val thumb by produceState<ImageBitmap?>(initialValue = null, key1 = bytes) {
-                                value = withContext(Dispatchers.Default) {
-                                    runCatching {
-                                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
-                                    }.getOrNull()
-                                }
+                        if (hasCompletedResult) {
+                            TextButton(onClick = onDiscard) {
+                                Text("Discard", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                             }
-                            val thumbBmp = thumb
-                            if (thumbBmp != null) {
+                        }
+                    }
+
+                    var showFrameLightbox by remember { mutableStateOf(false) }
+
+                    if (previewBmp != null && (isLiveOrPaused || hasCompletedResult)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 240.dp, max = 420.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF070709))
+                                .border(1.dp, CalmTheme.Border, RoundedCornerShape(10.dp))
+                                .clickable { showFrameLightbox = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = previewBmp,
+                                contentDescription = "Full-Frame Preview",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            val w = previewDims?.first ?: previewBmp.width
+                            val h = previewDims?.second ?: previewBmp.height
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xCC0B0B0D),
+                                border = BorderStroke(0.5.dp, CalmTheme.BorderFocus),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = "${w}\u00D7${h} \u00B7 Tap to expand",
+                                    color = CalmTheme.InkPrimary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (state.recentFrames.size > 1 && (isLiveOrPaused || hasCompletedResult)) {
+                        val selectedIdx = inspectedFrameIdx?.coerceIn(0, state.recentFrames.lastIndex)
+                            ?: state.recentFrames.lastIndex
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            itemsIndexed(
+                                items = state.recentFrames,
+                                key = { _, bytes -> System.identityHashCode(bytes) }
+                            ) { idx, bytes ->
+                                val cacheKey = System.identityHashCode(bytes)
+                                val cached = thumbCache.get(cacheKey)
+                                val thumb by produceState<ImageBitmap?>(initialValue = cached, key1 = cacheKey) {
+                                    if (value == null) {
+                                        val bmp = withContext(Dispatchers.Default) {
+                                            runCatching {
+                                                val opts = BitmapFactory.Options().apply {
+                                                    inSampleSize = 4
+                                                    inPreferredConfig = Bitmap.Config.RGB_565
+                                                }
+                                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                                            }.getOrNull()
+                                        }
+                                        if (bmp != null) {
+                                            thumbCache.put(cacheKey, bmp)
+                                            value = bmp
+                                        }
+                                    }
+                                }
                                 val isSelected = idx == selectedIdx
                                 Box(
                                     modifier = Modifier
-                                        .size(width = 58.dp, height = 58.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0xFF0A0B0F))
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(CalmTheme.Canvas)
                                         .border(
                                             width = if (isSelected) 1.5.dp else 0.75.dp,
-                                            color = if (isSelected) CalmTheme.Crimson else Color(0x22FFFFFF),
-                                            shape = RoundedCornerShape(8.dp)
+                                            color = if (isSelected) CalmTheme.InkPrimary else CalmTheme.Border,
+                                            shape = RoundedCornerShape(6.dp)
                                         )
                                         .clickable { onInspectFrame(idx) },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Image(
-                                        bitmap = thumbBmp,
-                                        contentDescription = "Frame ${idx + 1}",
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(2.dp)
+                                    val thumbBmp = thumb
+                                    if (thumbBmp != null) {
+                                        Image(
+                                            bitmap = thumbBmp,
+                                            contentDescription = "Frame ${idx + 1}",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showFrameLightbox) {
+                        val framesForLightbox = remember(state.recentFrames, state.latestPreviewJpeg) {
+                            if (state.recentFrames.isNotEmpty()) state.recentFrames
+                            else listOfNotNull(state.latestPreviewJpeg)
+                        }
+                        if (framesForLightbox.isNotEmpty()) {
+                            val initialIdx = (inspectedFrameIdx ?: framesForLightbox.lastIndex)
+                                .coerceIn(0, framesForLightbox.lastIndex)
+                            FrameLightboxDialog(
+                                frames = framesForLightbox,
+                                initialIndex = initialIdx,
+                                onSelectIndex = { idx ->
+                                    if (idx in state.recentFrames.indices) onInspectFrame(idx)
+                                },
+                                onDismiss = { showFrameLightbox = false }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val controlsPane: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                if (hasCompletedResult) {
+                    val canWatch = state.localMp4Path != null || state.compiledVideoUrl != null
+                    val canEdit = state.localMp4Path != null || !state.editHoldUntil.isNullOrBlank() || (!state.isLocalMode && state.token.isNotBlank())
+                    val canSave = state.localMp4Path != null
+                    val canPublish = state.panelUrl != null || state.redirectUrl != null
+                    val canCopy = state.redirectUrl != null || state.compiledVideoUrl != null
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = CalmTheme.Surface,
+                        border = BorderStroke(1.dp, CalmTheme.Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (canWatch || canEdit) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (canWatch) {
+                                        Button(
+                                            onClick = onWatch,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = CalmTheme.ActionPrimaryBg,
+                                                contentColor = CalmTheme.ActionPrimaryInk
+                                            ),
+                                            contentPadding = PaddingValues(vertical = 13.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Watch MP4", fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                                    }
+                                    if (canEdit) {
+                                        Button(
+                                            onClick = onEdit,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = if (canWatch) CalmTheme.SurfaceSubtle else CalmTheme.ActionPrimaryBg,
+                                                contentColor = if (canWatch) CalmTheme.InkPrimary else CalmTheme.ActionPrimaryInk
+                                            ),
+                                            contentPadding = PaddingValues(vertical = 13.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Edit Video", fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                                    }
+                                }
+                            }
+
+                            if (canSave) {
+                                Button(
+                                    onClick = onSaveGallery,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.SurfaceRaised,
+                                        contentColor = CalmTheme.InkPrimary
+                                    ),
+                                    border = BorderStroke(1.dp, CalmTheme.Border),
+                                    contentPadding = PaddingValues(vertical = 12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Save to Gallery", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                            }
+
+                            if (canPublish || canCopy) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (canPublish) {
+                                        Button(
+                                            onClick = onPublish,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = CalmTheme.SurfaceRaised,
+                                                contentColor = CalmTheme.InkPrimary
+                                            ),
+                                            border = BorderStroke(1.dp, CalmTheme.Border),
+                                            contentPadding = PaddingValues(vertical = 12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Publish", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                                    }
+                                    if (canCopy) {
+                                        Button(
+                                            onClick = onCopyLink,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = CalmTheme.SurfaceRaised,
+                                                contentColor = CalmTheme.InkPrimary
+                                            ),
+                                            border = BorderStroke(1.dp, CalmTheme.Border),
+                                            contentPadding = PaddingValues(vertical = 12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Copy Link", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!isLiveOrPaused) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CalmTheme.Surface,
+                        border = BorderStroke(1.dp, CalmTheme.Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(4.dp)) {
+                            SourceKind.entries.forEach { item ->
+                                val active = source == item
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) CalmTheme.SurfaceSubtle else Color.Transparent)
+                                        .clickable { onSourceChange(item) }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = item.label,
+                                        color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CalmTheme.Surface,
+                        border = BorderStroke(1.dp, CalmTheme.Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(4.dp)) {
+                            listOf(true to "Lapse Cloud", false to "Local MP4").forEach { (cloud, label) ->
+                                val active = recordToCloud == cloud
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) CalmTheme.SurfaceSubtle else Color.Transparent)
+                                        .clickable { onToggleDestination(cloud) }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
                                     )
                                 }
                             }
@@ -1580,224 +1888,94 @@ private fun RecordScreen(
                     }
                 }
 
-                if (showFrameLightbox) {
-                    val framesForLightbox = remember(state.recentFrames, state.latestPreviewJpeg) {
-                        if (state.recentFrames.isNotEmpty()) state.recentFrames
-                        else listOfNotNull(state.latestPreviewJpeg)
-                    }
-                    if (framesForLightbox.isNotEmpty()) {
-                        val initialIdx = (inspectedFrameIdx ?: framesForLightbox.lastIndex)
-                            .coerceIn(0, framesForLightbox.lastIndex)
-                        FrameLightboxDialog(
-                            frames = framesForLightbox,
-                            initialIndex = initialIdx,
-                            onSelectIndex = { idx ->
-                                if (idx in state.recentFrames.indices) onInspectFrame(idx)
-                            },
-                            onDismiss = { showFrameLightbox = false }
-                        )
-                    }
-                }
-            }
-        }
-
-        }
-
-        val controlsPane: @Composable () -> Unit = {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-        // 2. Clean Result Actions (ONLY shown when finished)
-        if (hasCompletedResult) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = CalmTheme.Surface,
-                border = BorderStroke(1.dp, Color(0x14FFFFFF)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (state.localMp4Path != null || state.compiledVideoUrl != null) {
-                            Button(
-                                onClick = onWatch,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Mint, contentColor = Color.Black),
-                                contentPadding = PaddingValues(vertical = 13.dp),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Watch MP4", fontWeight = FontWeight.Bold) }
-                        }
-                        if (state.localMp4Path != null || !state.editHoldUntil.isNullOrBlank() || (!state.isLocalMode && state.token.isNotBlank())) {
-                            Button(
-                                onClick = onEdit,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Crimson, contentColor = Color.White),
-                                contentPadding = PaddingValues(vertical = 13.dp),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Edit Video", fontWeight = FontWeight.Bold) }
-                        }
-                        if (state.localMp4Path != null) {
-                            Button(
-                                onClick = onSaveGallery,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                                contentPadding = PaddingValues(vertical = 13.dp),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Save") }
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (state.panelUrl != null || state.redirectUrl != null) {
-                            Button(
-                                onClick = onPublish,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                                contentPadding = PaddingValues(vertical = 12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Publish") }
-                        }
-                        if (state.redirectUrl != null || state.compiledVideoUrl != null) {
-                            Button(
-                                onClick = onCopyLink,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                                contentPadding = PaddingValues(vertical = 12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Copy Link") }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Clean Source & Mode Pickers (hidden while actively recording)
-        if (!isLiveOrPaused) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = CalmTheme.Surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(modifier = Modifier.padding(4.dp)) {
-                    SourceKind.entries.forEach { item ->
-                        val active = source == item
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (active) CalmTheme.SurfaceHigh else Color.Transparent)
-                                .clickable { onSourceChange(item) }
-                                .padding(vertical = 11.dp),
-                            contentAlignment = Alignment.Center
+                if (isLiveOrPaused) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = onPauseResume,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.SurfaceSubtle,
+                                contentColor = CalmTheme.InkPrimary
+                            ),
+                            contentPadding = PaddingValues(vertical = 15.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Text(
-                                text = item.label,
-                                color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                text = if (state.status == SessionLifecycleStatus.PAUSED) "Resume" else "Pause",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Button(
+                            onClick = onStop,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.Crimson,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(vertical = 15.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Stop", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Button(
+                        onClick = onStopAndEdit,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CalmTheme.Surface,
+                            contentColor = CalmTheme.InkPrimary
+                        ),
+                        border = BorderStroke(1.dp, CalmTheme.Border),
+                        contentPadding = PaddingValues(vertical = 13.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Stop & Edit Video", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    }
+                    TextButton(
+                        onClick = onDiscard,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text("Cancel & Discard", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                } else {
+                    Button(
+                        enabled = !isBusy,
+                        onClick = onStart,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CalmTheme.ActionPrimaryBg,
+                            contentColor = CalmTheme.ActionPrimaryInk,
+                            disabledContainerColor = CalmTheme.SurfaceSubtle,
+                            disabledContentColor = CalmTheme.InkMuted
+                        ),
+                        contentPadding = PaddingValues(vertical = 15.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(color = CalmTheme.ActionPrimaryInk, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text("Starting...", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Text(
+                                text = when {
+                                    recordToCloud && !isLinked -> "Sign in with Lapse"
+                                    recordToCloud -> "Start Recording"
+                                    else -> "Record Local MP4"
+                                },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
                 }
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                listOf(true to "Lapse Cloud", false to "Local MP4").forEach { (cloud, label) ->
-                    val active = recordToCloud == cloud
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Surface)
-                            .clickable { onToggleDestination(cloud) }
-                            .padding(vertical = 12.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Primary Action Controls
-        if (isLiveOrPaused) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    onClick = onPauseResume,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                    contentPadding = PaddingValues(vertical = 16.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = if (state.status == SessionLifecycleStatus.PAUSED) "Resume" else "Pause",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Button(
-                    onClick = onStop,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Crimson, contentColor = Color.White),
-                    contentPadding = PaddingValues(vertical = 16.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Stop", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-            Button(
-                onClick = onStopAndEdit,
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                contentPadding = PaddingValues(vertical = 13.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Stop & Open Video Editor (Trim / Blur / Cut)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
-            TextButton(
-                onClick = onDiscard,
-                modifier = Modifier.align(Alignment.CenterHorizontally)
-            ) {
-                Text("Cancel & Discard", color = CalmTheme.InkMuted, fontSize = 13.sp)
-            }
-        } else {
-            Button(
-                enabled = !isBusy,
-                onClick = onStart,
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Crimson, contentColor = Color.White),
-                contentPadding = PaddingValues(vertical = 17.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (isBusy) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text("Starting...", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                } else {
-                    Text(
-                        text = when {
-                            recordToCloud && !isLinked -> "Sign in with Lapse"
-                            recordToCloud -> "Start Recording"
-                            else -> "Record Local MP4"
-                        },
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-        }
         }
 
         if (isTablet) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
                 verticalAlignment = Alignment.Top
             ) {
                 Box(modifier = Modifier.weight(1.22f)) { heroCard() }
@@ -1832,27 +2010,33 @@ private fun AppsScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         if (isLiveOrPaused) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = CalmTheme.MintSoft,
-                border = BorderStroke(1.dp, CalmTheme.Mint.copy(alpha = 0.3f)),
+                shape = RoundedCornerShape(10.dp),
+                color = CalmTheme.Surface,
+                border = BorderStroke(1.dp, CalmTheme.Border),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
-                Text(
-                    text = "Recording active \u00B7 Tap any app to switch to it without interrupting Lookout",
-                    color = CalmTheme.Mint,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(CalmTheme.Mint))
+                    Text(
+                        text = "Recording active \u00B7 Tap any app to switch without interrupting Lookout",
+                        color = CalmTheme.InkSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = 20.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1860,32 +2044,93 @@ private fun AppsScreen(
                 value = search,
                 onValueChange = onSearchChange,
                 placeholder = { Text("Search apps...", color = CalmTheme.InkMuted, fontSize = 14.sp) },
+                trailingIcon = if (search.isNotEmpty()) {
+                    {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onSearchChange("") }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("\u00D7", color = CalmTheme.InkSecondary, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                } else null,
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(10.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = CalmTheme.Surface,
                     unfocusedContainerColor = CalmTheme.Surface,
-                    focusedBorderColor = Color(0x24FFFFFF),
-                    unfocusedBorderColor = Color(0x12FFFFFF),
+                    focusedBorderColor = CalmTheme.BorderFocus,
+                    unfocusedBorderColor = CalmTheme.Border,
                     focusedTextColor = CalmTheme.InkPrimary,
                     unfocusedTextColor = CalmTheme.InkPrimary
                 ),
                 modifier = Modifier.weight(1f)
             )
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (onlyCoding) CalmTheme.CrimsonSoft else CalmTheme.Surface,
-                border = BorderStroke(1.dp, if (onlyCoding) CalmTheme.Crimson.copy(alpha = 0.55f) else Color(0x14FFFFFF)),
+                shape = RoundedCornerShape(10.dp),
+                color = if (onlyCoding) CalmTheme.SurfaceSubtle else CalmTheme.Surface,
+                border = BorderStroke(1.dp, if (onlyCoding) CalmTheme.BorderFocus else CalmTheme.Border),
                 modifier = Modifier.clickable { onlyCoding = !onlyCoding }
             ) {
                 Text(
                     text = if (onlyCoding) "Coding" else "All",
-                    color = if (onlyCoding) CalmTheme.Crimson else CalmTheme.InkSecondary,
+                    color = if (onlyCoding) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp)
                 )
             }
+        }
+
+        if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = LookoutIcons.ScreenDisplay,
+                        contentDescription = null,
+                        tint = CalmTheme.InkMuted,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Text(
+                        text = if (apps.isEmpty()) "Loading installed apps..." else "No matching apps",
+                        color = CalmTheme.InkPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (search.isNotEmpty() || onlyCoding) {
+                        Text(
+                            text = "Try a different search or clear active filters.",
+                            color = CalmTheme.InkSecondary,
+                            fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            onClick = {
+                                onSearchChange("")
+                                onlyCoding = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.SurfaceSubtle,
+                                contentColor = CalmTheme.InkPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                        ) {
+                            Text("Clear filters", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+            return
         }
 
         val renderAppItem: @Composable (InstalledAppEntry, Boolean) -> Unit = { app, asCard ->
@@ -1904,15 +2149,15 @@ private fun AppsScreen(
                             bitmap = app.icon,
                             contentDescription = app.label,
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(8.dp))
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(CalmTheme.SurfaceHigh)
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CalmTheme.SurfaceRaised)
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -1923,7 +2168,7 @@ private fun AppsScreen(
                             Text(
                                 app.label,
                                 color = CalmTheme.InkPrimary,
-                                fontSize = 15.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1931,15 +2176,16 @@ private fun AppsScreen(
                             )
                             if (knownCodingApp != null) {
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (knownCodingApp.isOpenSource) CalmTheme.Mint.copy(alpha = 0.16f) else CalmTheme.Crimson.copy(alpha = 0.16f)
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = CalmTheme.SurfaceRaised,
+                                    border = BorderStroke(0.5.dp, CalmTheme.Border)
                                 ) {
                                     Text(
                                         text = if (knownCodingApp.isOpenSource) "FOSS" else "Code",
-                                        color = if (knownCodingApp.isOpenSource) CalmTheme.Mint else CalmTheme.Crimson,
+                                        color = CalmTheme.InkSecondary,
                                         fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
                             }
@@ -1947,14 +2193,15 @@ private fun AppsScreen(
                         Text(app.packageName, color = CalmTheme.InkMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (isLiveOrPaused) CalmTheme.MintSoft else CalmTheme.SurfaceHigh
+                        shape = RoundedCornerShape(8.dp),
+                        color = CalmTheme.SurfaceRaised,
+                        border = BorderStroke(1.dp, CalmTheme.Border)
                     ) {
                         Text(
                             text = if (isLiveOrPaused) "Open" else "Record",
-                            color = if (isLiveOrPaused) CalmTheme.Mint else CalmTheme.InkPrimary,
+                            color = CalmTheme.InkPrimary,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
                     }
@@ -1962,14 +2209,14 @@ private fun AppsScreen(
             }
             if (asCard) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(12.dp),
                     color = CalmTheme.Surface,
-                    border = BorderStroke(1.dp, Color(0x12FFFFFF)),
+                    border = BorderStroke(1.dp, CalmTheme.Border),
                     modifier = Modifier.fillMaxWidth()
                 ) { rowContent() }
             } else {
                 rowContent()
-                HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp, modifier = Modifier.padding(start = 74.dp))
+                HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp, modifier = Modifier.padding(start = 70.dp))
             }
         }
 
@@ -1995,28 +2242,105 @@ private fun AppsScreen(
     }
 }
 
+private fun sessionStatusMeta(status: SessionLifecycleStatus): Pair<String, Color> = when (status) {
+    SessionLifecycleStatus.ACTIVE -> "Recording" to CalmTheme.Crimson
+    SessionLifecycleStatus.PAUSED -> "Paused" to CalmTheme.Amber
+    SessionLifecycleStatus.COMPILING -> "Compiling" to CalmTheme.InkSecondary
+    SessionLifecycleStatus.COMPLETE -> "Ready" to CalmTheme.Mint
+    SessionLifecycleStatus.STOPPED -> "Stopped" to CalmTheme.InkSecondary
+    SessionLifecycleStatus.FAILED -> "Failed" to CalmTheme.Crimson
+    SessionLifecycleStatus.PENDING -> "Pending" to CalmTheme.Amber
+    SessionLifecycleStatus.IDLE -> "Saved" to CalmTheme.InkMuted
+}
+
 @Composable
 private fun LibraryScreen(
     isTablet: Boolean = false,
     sessions: List<SavedSession>,
+    onStartRecording: () -> Unit,
     onWatch: (SavedSession) -> Unit,
     onEdit: (SavedSession) -> Unit,
     onPublish: (SavedSession) -> Unit,
     onCopy: (SavedSession) -> Unit,
     onDelete: (SavedSession) -> Unit
 ) {
+    var pendingDelete by remember { mutableStateOf<SavedSession?>(null) }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = CalmTheme.Surface,
+            shape = RoundedCornerShape(16.dp),
+            title = { Text("Delete timelapse?", color = CalmTheme.InkPrimary, fontWeight = FontWeight.SemiBold) },
+            text = { Text("This removes \"${target.programName}\" from your library.", color = CalmTheme.InkSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val toDelete = target
+                    pendingDelete = null
+                    onDelete(toDelete)
+                }) { Text("Delete", color = CalmTheme.Crimson, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel", color = CalmTheme.InkSecondary) }
+            }
+        )
+    }
+
     if (sessions.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("No timelapses yet", color = CalmTheme.InkMuted, fontSize = 15.sp)
+        Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CalmTheme.Surface)
+                        .border(1.dp, CalmTheme.Border, RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = LookoutIcons.Filmstrip,
+                        contentDescription = null,
+                        tint = CalmTheme.InkSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Text("No timelapses yet", color = CalmTheme.InkPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Recorded cloud sessions and local MP4 timelapses appear here.",
+                    color = CalmTheme.InkSecondary,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = onStartRecording,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CalmTheme.ActionPrimaryBg,
+                        contentColor = CalmTheme.ActionPrimaryInk
+                    ),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    Text("Start Recording", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
         return
     }
 
     val sessionCard: @Composable (SavedSession) -> Unit = { s ->
+        val (statusLabel, statusColor) = sessionStatusMeta(s.status)
+        val canWatch = s.videoUrl != null
+        val canEdit = s.videoUrl != null || !LookoutApiClient.isLocalToken(s.token)
+        val canPublish = s.panelUrl != null || s.redirectUrl != null
+        val canCopy = s.redirectUrl != null || s.videoUrl != null
+
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(16.dp),
             color = CalmTheme.Surface,
-            border = BorderStroke(1.dp, Color(0x14FFFFFF)),
+            border = BorderStroke(1.dp, CalmTheme.Border),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -2030,9 +2354,9 @@ private fun LibraryScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
-                            text = "${s.programName} \u00B7 #${s.token.takeLast(6).uppercase()}",
+                            text = s.programName,
                             color = CalmTheme.InkPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2040,52 +2364,91 @@ private fun LibraryScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${s.screenshotCount} frames \u00B7 ${SessionTimerRatchet.formatDuration(s.trackedSeconds)} \u00B7 ${s.status.raw}",
+                            text = "${s.screenshotCount} frames \u00B7 ${SessionTimerRatchet.formatDuration(s.trackedSeconds)}",
                             color = CalmTheme.InkSecondary,
-                            fontSize = 12.sp
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
-                    TextButton(onClick = { onDelete(s) }) {
-                        Text("Delete", color = CalmTheme.InkMuted, fontSize = 12.sp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(statusColor))
+                        Text(
+                            text = statusLabel,
+                            color = CalmTheme.InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (s.videoUrl != null) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = CalmTheme.SurfaceHigh,
-                            modifier = Modifier.clickable { onWatch(s) }
-                        ) {
-                            Text("Watch", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                if (canWatch || canEdit) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (canWatch) {
+                            Button(
+                                onClick = { onWatch(s) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CalmTheme.ActionPrimaryBg,
+                                    contentColor = CalmTheme.ActionPrimaryInk
+                                ),
+                                contentPadding = PaddingValues(vertical = 10.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                            ) {
+                                Text("Watch", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        if (canEdit) {
+                            Button(
+                                onClick = { onEdit(s) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (canWatch) CalmTheme.SurfaceSubtle else CalmTheme.ActionPrimaryBg,
+                                    contentColor = if (canWatch) CalmTheme.InkPrimary else CalmTheme.ActionPrimaryInk
+                                ),
+                                contentPadding = PaddingValues(vertical = 10.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                            ) {
+                                Text("Edit", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
-                    if (s.videoUrl != null || !LookoutApiClient.isLocalToken(s.token)) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = CalmTheme.Crimson,
-                            modifier = Modifier.clickable { onEdit(s) }
-                        ) {
-                            Text("Edit", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                }
+
+                HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (canPublish) {
+                            TextButton(
+                                onClick = { onPublish(s) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("Publish", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                        if (canCopy) {
+                            TextButton(
+                                onClick = { onCopy(s) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("Copy Link", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
-                    if (s.panelUrl != null || s.redirectUrl != null) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = CalmTheme.SurfaceHigh,
-                            modifier = Modifier.clickable { onPublish(s) }
-                        ) {
-                            Text("Publish", color = CalmTheme.InkPrimary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                        }
-                    }
-                    if (s.redirectUrl != null || s.videoUrl != null) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = CalmTheme.Canvas,
-                            modifier = Modifier.clickable { onCopy(s) }
-                        ) {
-                            Text("Copy Link", color = CalmTheme.InkSecondary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
-                        }
+                    TextButton(
+                        onClick = { pendingDelete = s },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("Delete", color = CalmTheme.InkMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -2095,7 +2458,7 @@ private fun LibraryScreen(
     if (isTablet) {
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 330.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxSize()
@@ -2104,7 +2467,7 @@ private fun LibraryScreen(
         }
     } else {
         LazyColumn(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize()
         ) {
@@ -2112,6 +2475,15 @@ private fun LibraryScreen(
         }
     }
 }
+
+@Composable
+private fun unifiedSwitchColors() = SwitchDefaults.colors(
+    checkedTrackColor = CalmTheme.Mint,
+    checkedThumbColor = Color.White,
+    uncheckedTrackColor = CalmTheme.SurfaceSubtle,
+    uncheckedThumbColor = CalmTheme.InkSecondary,
+    uncheckedBorderColor = CalmTheme.Border
+)
 
 @Composable
 private fun SettingsScreen(
@@ -2141,521 +2513,569 @@ private fun SettingsScreen(
     onShowOnboarding: () -> Unit,
     onOpenLegal: (LegalDocument) -> Unit
 ) {
+    val switchColors = unifiedSwitchColors()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         val leftColumnCards: @Composable () -> Unit = {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-        // Floating Recording Bar Studio
-        var studioExpanded by remember { mutableStateOf(false) }
-        val showStudio = topDotEnabled || studioExpanded
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                // Floating Recording Bar Studio (collapsed by default behind a single Customize row)
+                var studioExpanded by remember { mutableStateOf(false) }
+                val showStudio = studioExpanded
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Floating pause/stop bar over any app", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                    }
-                    Switch(
-                        checked = topDotEnabled,
-                        onCheckedChange = onToggleTopDot,
-                        colors = SwitchDefaults.colors(checkedTrackColor = CalmTheme.Mint, checkedThumbColor = Color.White)
-                    )
-                }
-
-                if (!topDotEnabled) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CalmTheme.Canvas)
-                            .clickable { studioExpanded = !studioExpanded }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text("Customize Floating Bar", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        Text(if (studioExpanded) "Hide" else "Configure", color = CalmTheme.InkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                AnimatedVisibility(visible = showStudio) {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
-
-                        Text(
-                            text = "Customize Floating Bar",
-                            color = CalmTheme.InkPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-
-                        // Live Inline Preview
-                        FloatingBarInlinePreview(config = overlayConfig)
-
-                        // Theme Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Theme", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                OverlayTheme.entries.forEach { t ->
-                                    val active = overlayConfig.theme == t
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                            .border(
-                                                width = if (active) 1.dp else 0.dp,
-                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
-                                                shape = RoundedCornerShape(10.dp)
-                                            )
-                                            .clickable { onOverlayConfigChange(overlayConfig.copy(theme = t)) }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = t.label,
-                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Size Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Size", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                OverlaySize.entries.forEach { s ->
-                                    val active = overlayConfig.size == s
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                            .border(
-                                                width = if (active) 1.dp else 0.dp,
-                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
-                                                shape = RoundedCornerShape(10.dp)
-                                            )
-                                            .clickable { onOverlayConfigChange(overlayConfig.copy(size = s)) }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = s.label,
-                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Opacity Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Opacity", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                listOf(65, 85, 100).forEach { pct ->
-                                    val active = overlayConfig.opacityPct == pct
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                            .border(
-                                                width = if (active) 1.dp else 0.dp,
-                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
-                                                shape = RoundedCornerShape(10.dp)
-                                            )
-                                            .clickable { onOverlayConfigChange(overlayConfig.copy(opacityPct = pct)) }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "$pct%",
-                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Visibility Toggle
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text("Show only while recording", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                Text("Auto-hides when idle and re-appears as soon as recording starts", color = CalmTheme.InkSecondary, fontSize = 11.sp)
+                                Text("Floating Recording Bar", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Floating pause/stop bar over any app", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                             }
                             Switch(
-                                checked = overlayConfig.onlyWhileRecording,
-                                onCheckedChange = { onOverlayConfigChange(overlayConfig.copy(onlyWhileRecording = it)) },
-                                colors = SwitchDefaults.colors(checkedTrackColor = CalmTheme.Mint, checkedThumbColor = Color.White)
+                                checked = topDotEnabled,
+                                onCheckedChange = onToggleTopDot,
+                                colors = switchColors
                             )
                         }
 
-                        // Auto-collapse Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Auto-collapse", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                listOf(0 to "Off", 5 to "5s", 10 to "10s").forEach { (sec, label) ->
-                                    val active = overlayConfig.autoCollapseSec == sec
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                            .border(
-                                                width = if (active) 1.dp else 0.dp,
-                                                color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
-                                                shape = RoundedCornerShape(10.dp)
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CalmTheme.SurfaceRaised)
+                                .clickable { studioExpanded = !studioExpanded }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Customize", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = if (studioExpanded) "\u25B4" else "\u25BE",
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showStudio) {
+                            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                // Live Inline Preview
+                                FloatingBarInlinePreview(config = overlayConfig)
+
+                                // Theme Selector
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Theme", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OverlayTheme.entries.forEach { t ->
+                                            val active = overlayConfig.theme == t
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (active) CalmTheme.SurfaceSubtle else CalmTheme.Canvas)
+                                                    .border(
+                                                        width = 1.dp,
+                                                        color = if (active) CalmTheme.BorderFocus else CalmTheme.Border,
+                                                        shape = RoundedCornerShape(8.dp)
+                                                    )
+                                                    .clickable { onOverlayConfigChange(overlayConfig.copy(theme = t)) }
+                                                    .padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = t.label,
+                                                    color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Size Selector
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Size", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OverlaySize.entries.forEach { s ->
+                                            val active = overlayConfig.size == s
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (active) CalmTheme.SurfaceSubtle else CalmTheme.Canvas)
+                                                    .border(
+                                                        width = 1.dp,
+                                                        color = if (active) CalmTheme.BorderFocus else CalmTheme.Border,
+                                                        shape = RoundedCornerShape(8.dp)
+                                                    )
+                                                    .clickable { onOverlayConfigChange(overlayConfig.copy(size = s)) }
+                                                    .padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = s.label,
+                                                    color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Opacity Selector
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Opacity", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf(65, 85, 100).forEach { pct ->
+                                            val active = overlayConfig.opacityPct == pct
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (active) CalmTheme.SurfaceSubtle else CalmTheme.Canvas)
+                                                    .border(
+                                                        width = 1.dp,
+                                                        color = if (active) CalmTheme.BorderFocus else CalmTheme.Border,
+                                                        shape = RoundedCornerShape(8.dp)
+                                                    )
+                                                    .clickable { onOverlayConfigChange(overlayConfig.copy(opacityPct = pct)) }
+                                                    .padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = "$pct%",
+                                                    color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                                    style = MaterialTheme.typography.labelMedium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Visibility Toggle
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text("Show only while recording", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Text("Auto-hides when idle and re-appears as soon as recording starts", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                                    }
+                                    Switch(
+                                        checked = overlayConfig.onlyWhileRecording,
+                                        onCheckedChange = { onOverlayConfigChange(overlayConfig.copy(onlyWhileRecording = it)) },
+                                        colors = switchColors
+                                    )
+                                }
+
+                                // Auto-collapse Selector
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Auto-collapse", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        listOf(0 to "Off", 5 to "5s", 10 to "10s").forEach { (sec, label) ->
+                                            val active = overlayConfig.autoCollapseSec == sec
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (active) CalmTheme.SurfaceSubtle else CalmTheme.Canvas)
+                                                    .border(
+                                                        width = 1.dp,
+                                                        color = if (active) CalmTheme.BorderFocus else CalmTheme.Border,
+                                                        shape = RoundedCornerShape(8.dp)
+                                                    )
+                                                    .clickable { onOverlayConfigChange(overlayConfig.copy(autoCollapseSec = sec)) }
+                                                    .padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                                    style = MaterialTheme.typography.labelMedium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Reset Position Button
+                                Button(
+                                    onClick = onResetOverlayPosition,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CalmTheme.Canvas,
+                                        contentColor = CalmTheme.InkPrimary
+                                    ),
+                                    border = BorderStroke(1.dp, CalmTheme.Border),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Reset Position", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val rightColumnCards: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
+                // Lapse Account
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Hack Club Lapse", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (isLinked) "Connected for 1-tap recording" else "Not connected", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                        }
+                        TextButton(onClick = if (isLinked) onUnlinkLapse else onSignInLapse) {
+                            Text(
+                                text = if (isLinked) "Disconnect" else "Sign in",
+                                color = if (isLinked) CalmTheme.InkSecondary else CalmTheme.InkPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                // Hackatime Coding Tracker
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenHackatime() }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Hackatime Coding Tracker", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (hackatimeConnected) "Connected \u00B7 ${hackatimeTodayText ?: "Active"}" else "Termux, Acode, AndroidIDE & any app",
+                                color = if (hackatimeConnected) CalmTheme.Mint else CalmTheme.InkSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = onOpenHackatime) {
+                            Text(
+                                text = if (hackatimeConnected) "Configure" else "Connect",
+                                color = CalmTheme.InkPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                // Capture preferences
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Single-App Capture Picker", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("Pick one app instead of your full screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                            }
+                            Switch(
+                                checked = singleAppCapture,
+                                onCheckedChange = onToggleSingleApp,
+                                colors = switchColors
+                            )
+                        }
+
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Timelapse Speed", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Local MP4 only \u00B7 Cloud uses Lookout's 1-min interval",
+                                    color = CalmTheme.InkSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            val speedPresets = listOf(
+                                listOf(2 to "2s \u00B7 Short", 5 to "5s \u00B7 Medium"),
+                                listOf(10 to "10s \u00B7 Long", 30 to "30s \u00B7 Marathon")
+                            )
+                            speedPresets.forEach { rowItems ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    rowItems.forEach { (sec, label) ->
+                                        val active = localIntervalSec == sec
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (active) CalmTheme.SurfaceSubtle else CalmTheme.Canvas)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (active) CalmTheme.BorderFocus else CalmTheme.Border,
+                                                    shape = RoundedCornerShape(8.dp)
+                                                )
+                                                .clickable { onSelectInterval(sec) }
+                                                .padding(vertical = 9.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1
                                             )
-                                            .clickable { onOverlayConfigChange(overlayConfig.copy(autoCollapseSec = sec)) }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+                }
 
-                        // Reset Position Button
-                        Button(
-                            onClick = onResetOverlayPosition,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.Canvas, contentColor = CalmTheme.InkPrimary),
+                // Manual Session / Pairing Link
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Manual Session or Pairing Link", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        OutlinedTextField(
+                            value = manualInput,
+                            onValueChange = onManualInputChange,
+                            placeholder = { Text("https://lookout.hackclub.com/session?token=...", color = CalmTheme.InkMuted, fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = CalmTheme.Canvas,
+                                unfocusedContainerColor = CalmTheme.Canvas,
+                                focusedBorderColor = CalmTheme.BorderFocus,
+                                unfocusedBorderColor = CalmTheme.Border,
+                                focusedTextColor = CalmTheme.InkPrimary,
+                                unfocusedTextColor = CalmTheme.InkPrimary
+                            ),
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Reset Position", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        )
+                        Button(
+                            onClick = onLoadManual,
+                            enabled = manualInput.isNotBlank(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.SurfaceSubtle,
+                                contentColor = CalmTheme.InkPrimary,
+                                disabledContainerColor = CalmTheme.SurfaceRaised,
+                                disabledContentColor = CalmTheme.InkMuted
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Load Link", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                    }
+                }
+
+                // Version & Updates
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text("Lookout Android v${BuildConfig.VERSION_NAME}", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("FOSS \u00B7 GitHub Releases", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                        }
+                        if (availableUpdate != null) {
+                            TextButton(enabled = !isUpdating, onClick = { onInstallUpdate(availableUpdate) }) {
+                                Text(if (isUpdating) "Downloading..." else "Install ${availableUpdate.versionTag}", color = CalmTheme.Mint, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            TextButton(onClick = onCheckUpdates) {
+                                Text("Check updates", color = CalmTheme.InkSecondary)
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        }
-        }
-
-        val rightColumnCards: @Composable () -> Unit = {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-        // Lapse Account
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Hack Club Lapse", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text(if (isLinked) "Connected for 1-tap recording" else "Not connected", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                }
-                TextButton(onClick = if (isLinked) onUnlinkLapse else onSignInLapse) {
-                    Text(
-                        text = if (isLinked) "Disconnect" else "Sign in",
-                        color = if (isLinked) CalmTheme.InkSecondary else CalmTheme.Crimson,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-
-        // Hackatime Coding Tracker
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = CalmTheme.Surface,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenHackatime() }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("Hackatime Coding Tracker", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = if (hackatimeConnected) "Connected · ${hackatimeTodayText ?: "Active"}" else "Termux, Acode, AndroidIDE & any app",
-                        color = if (hackatimeConnected) CalmTheme.Mint else CalmTheme.InkSecondary,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                TextButton(onClick = onOpenHackatime) {
-                    Text(
-                        text = if (hackatimeConnected) "Configure" else "Connect",
-                        color = if (hackatimeConnected) CalmTheme.InkPrimary else CalmTheme.Crimson,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-
-        // Capture preferences
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                // Welcome Guide
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Single-App Capture Picker", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("Pick one app instead of your full screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onShowOnboarding() }
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text("Welcome Guide", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                        }
+                        Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
-                    Switch(checked = singleAppCapture, onCheckedChange = onToggleSingleApp)
                 }
 
-                HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Timelapse Speed", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                // Open Source & Support
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                         Text(
-                            "Local MP4 only · Cloud uses Lookout's 1-min interval",
+                            text = "Open Source & Support",
                             color = CalmTheme.InkSecondary,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                         )
+                        val ctx = LocalContext.current
+                        val openExternalUrl: (String) -> Unit = { url ->
+                            val uri = Uri.parse(url)
+                            val res = AuthBrowserLauncher.launch(ctx, uri)
+                            if (res is AuthBrowserLauncher.LaunchResult.FallbackToWebView) {
+                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { openExternalUrl("https://github.com/partofcosmos-site/lookout-android") }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("GitHub Repository", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("Star, report issues, or contribute to Lookout Android", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                            }
+                            Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { openExternalUrl("https://github.com/sponsors/partofcosmos-site") }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Sponsor Development", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("Support 100% FOSS Android builds on GitHub Sponsors", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                            }
+                            Text("Support", color = CalmTheme.Mint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                        HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp, modifier = Modifier.padding(horizontal = 16.dp))
+                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                            Text("Built With & Shoutouts", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Hack Club Lookout \u00B7 Lapse \u00B7 Hackatime \u00B7 Shizuku \u00B7 Termux \u00B7 Acode",
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
-                    val speedPresets = listOf(
-                        listOf(2 to "2s · Short", 5 to "5s · Medium"),
-                        listOf(10 to "10s · Long", 30 to "30s · Marathon")
-                    )
-                    speedPresets.forEach { rowItems ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            rowItems.forEach { (sec, label) ->
-                                val active = localIntervalSec == sec
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (active) CalmTheme.SurfaceHigh else CalmTheme.Canvas)
-                                        .border(
-                                            width = if (active) 1.dp else 0.dp,
-                                            color = if (active) CalmTheme.Crimson.copy(alpha = 0.7f) else Color.Transparent,
-                                            shape = RoundedCornerShape(10.dp)
-                                        )
-                                        .clickable { onSelectInterval(sec) }
-                                        .padding(vertical = 9.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (active) CalmTheme.InkPrimary else CalmTheme.InkSecondary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                }
+                }
+
+                // About & Legal
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Text(
+                            text = "About & Legal",
+                            color = CalmTheme.InkSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                        listOf(
+                            LegalDocument.PRIVACY to "Privacy Policy",
+                            LegalDocument.TERMS to "Terms of Use",
+                            LegalDocument.LICENSES to "Open-Source Licenses"
+                        ).forEachIndexed { index, (doc, label) ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    color = CalmTheme.Divider,
+                                    thickness = 0.5.dp,
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenLegal(doc) }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(label, color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("View", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
                 }
             }
-        }
-
-        // Manual Session / Pairing Link
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Manual Session or Pairing Link", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                OutlinedTextField(
-                    value = manualInput,
-                    onValueChange = onManualInputChange,
-                    placeholder = { Text("https://lookout.hackclub.com/session?token=...", color = CalmTheme.InkMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CalmTheme.Canvas,
-                        unfocusedContainerColor = CalmTheme.Canvas,
-                        focusedBorderColor = Color.Transparent,
-                        unfocusedBorderColor = Color.Transparent,
-                        focusedTextColor = CalmTheme.InkPrimary,
-                        unfocusedTextColor = CalmTheme.InkPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = onLoadManual,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Load Link") }
-            }
-        }
-
-        // Version & Updates
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text("Lookout Android v${BuildConfig.VERSION_NAME}", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("FOSS \u00B7 GitHub Releases", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                }
-                if (availableUpdate != null) {
-                    TextButton(enabled = !isUpdating, onClick = { onInstallUpdate(availableUpdate) }) {
-                        Text(if (isUpdating) "Downloading..." else "Install ${availableUpdate.versionTag}", color = CalmTheme.Mint, fontWeight = FontWeight.Bold)
-                    }
-                } else {
-                    TextButton(onClick = onCheckUpdates) {
-                        Text("Check updates", color = CalmTheme.InkSecondary)
-                    }
-                }
-            }
-        }
-
-        // Welcome Guide
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onShowOnboarding() }
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text("Welcome Guide", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("Re-open the first-time setup screen", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                }
-                Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        // Open Source & Support
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                Text(
-                    text = "Open Source & Support",
-                    color = CalmTheme.InkSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                val ctx = LocalContext.current
-                val openExternalUrl: (String) -> Unit = { url ->
-                    val uri = Uri.parse(url)
-                    val res = com.partofcosmos.lookout.ui.AuthBrowserLauncher.launch(ctx, uri)
-                    if (res is com.partofcosmos.lookout.ui.AuthBrowserLauncher.LaunchResult.FallbackToWebView) {
-                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { openExternalUrl("https://github.com/partofcosmos-site/lookout-android") }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("GitHub Repository", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("Star, report issues, or contribute to Lookout Android", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                    }
-                    Text("Open", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-                HorizontalDivider(color = CalmTheme.Divider, modifier = Modifier.padding(horizontal = 16.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { openExternalUrl("https://github.com/sponsors/partofcosmos-site") }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Sponsor Development", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("Support 100% FOSS Android builds on GitHub Sponsors", color = CalmTheme.InkSecondary, fontSize = 12.sp)
-                    }
-                    Text("Support", color = CalmTheme.Mint, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
-                HorizontalDivider(color = CalmTheme.Divider, modifier = Modifier.padding(horizontal = 16.dp))
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text("Built With & Shoutouts", color = CalmTheme.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        "Hack Club Lookout · Lapse · Hackatime · Shizuku · Termux · Acode",
-                        color = CalmTheme.InkSecondary,
-                        fontSize = 12.sp
-                    )
-                }
-            }
-        }
-
-        // About & Legal
-        Surface(shape = RoundedCornerShape(18.dp), color = CalmTheme.Surface, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                Text(
-                    text = "About & Legal",
-                    color = CalmTheme.InkSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                listOf(
-                    LegalDocument.PRIVACY to "Privacy Policy",
-                    LegalDocument.TERMS to "Terms of Use",
-                    LegalDocument.LICENSES to "Open-Source Licenses"
-                ).forEachIndexed { index, (doc, label) ->
-                    if (index > 0) {
-                        HorizontalDivider(
-                            color = CalmTheme.Divider,
-                            thickness = 0.5.dp,
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenLegal(doc) }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(label, color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("View", color = CalmTheme.InkSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
-        }
         }
 
         if (isTablet) {
@@ -2678,36 +3098,36 @@ private fun SettingsScreen(
 @Composable
 private fun FloatingBarInlinePreview(config: OverlayConfig) {
     val pillFill = when (config.theme) {
-        OverlayTheme.OBSIDIAN -> Color(0xF507080C)
-        OverlayTheme.FROSTED -> Color(0xCC141720)
-        OverlayTheme.LIGHT_GLASS -> Color(0xDCEEF1F6)
-        OverlayTheme.CRIMSON_DARK -> Color(0xE61B0E14)
+        OverlayTheme.OBSIDIAN -> Color(0xF50B0B0D)
+        OverlayTheme.FROSTED -> Color(0xCC19191D)
+        OverlayTheme.LIGHT_GLASS -> Color(0xECF4F4F5)
+        OverlayTheme.CRIMSON_DARK -> Color(0xE61E1114)
     }
     val pillBorder = when (config.theme) {
-        OverlayTheme.OBSIDIAN -> Color(0x2EFFFFFF)
-        OverlayTheme.FROSTED -> Color(0x3DFFFFFF)
-        OverlayTheme.LIGHT_GLASS -> Color(0x2E11131A)
-        OverlayTheme.CRIMSON_DARK -> Color(0x55EC3750)
+        OverlayTheme.OBSIDIAN -> Color(0x24FFFFFF)
+        OverlayTheme.FROSTED -> Color(0x33FFFFFF)
+        OverlayTheme.LIGHT_GLASS -> Color(0x260B0B0D)
+        OverlayTheme.CRIMSON_DARK -> Color(0x55E5484D)
     }
     val textColor = when (config.theme) {
-        OverlayTheme.LIGHT_GLASS -> Color(0xFF11131A)
-        else -> Color(0xFFF3F4F6)
+        OverlayTheme.LIGHT_GLASS -> Color(0xFF0B0B0D)
+        else -> Color(0xFFF4F4F5)
     }
     val btnFill = when (config.theme) {
-        OverlayTheme.OBSIDIAN -> Color(0xFF1D202B)
-        OverlayTheme.FROSTED -> Color(0x28FFFFFF)
-        OverlayTheme.LIGHT_GLASS -> Color(0x1611131A)
-        OverlayTheme.CRIMSON_DARK -> Color(0xFF2C1620)
+        OverlayTheme.OBSIDIAN -> Color(0xFF19191D)
+        OverlayTheme.FROSTED -> Color(0x24FFFFFF)
+        OverlayTheme.LIGHT_GLASS -> Color(0x140B0B0D)
+        OverlayTheme.CRIMSON_DARK -> Color(0xFF2B161B)
     }
     val btnBorder = when (config.theme) {
-        OverlayTheme.LIGHT_GLASS -> Color(0x1E11131A)
-        OverlayTheme.CRIMSON_DARK -> Color(0x44EC3750)
-        else -> Color(0x26FFFFFF)
+        OverlayTheme.LIGHT_GLASS -> Color(0x1E0B0B0D)
+        OverlayTheme.CRIMSON_DARK -> Color(0x44E5484D)
+        else -> Color(0x20FFFFFF)
     }
     val appIconColor = when (config.theme) {
-        OverlayTheme.LIGHT_GLASS -> Color(0xFF2563EB)
-        OverlayTheme.CRIMSON_DARK -> Color(0xFFFDA4AF)
-        else -> Color(0xFF93C5FD)
+        OverlayTheme.LIGHT_GLASS -> Color(0xFF18181B)
+        OverlayTheme.CRIMSON_DARK -> Color(0xFFFCA5A5)
+        else -> Color(0xFFA1A1AA)
     }
 
     val scale = config.size.scale
@@ -2716,9 +3136,9 @@ private fun FloatingBarInlinePreview(config: OverlayConfig) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF0A0C12))
-            .border(0.75.dp, Color(0x1AFFFFFF), RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(CalmTheme.Canvas)
+            .border(1.dp, CalmTheme.Border, RoundedCornerShape(12.dp))
             .padding(vertical = 18.dp, horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -2742,9 +3162,10 @@ private fun FloatingBarInlinePreview(config: OverlayConfig) {
                 Text(
                     text = "00:42",
                     color = textColor,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = (11.5f * scale).sp,
-                    fontWeight = FontWeight.SemiBold
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = (11.5f * scale).sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 )
                 Spacer(Modifier.width((2f * scale).dp))
                 Box(
@@ -2789,23 +3210,46 @@ private fun FrameLightboxDialog(
     onSelectIndex: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var currentIndex by remember(frames.size) { mutableIntStateOf(initialIndex.coerceIn(0, frames.lastIndex)) }
-    var zoomScale by remember(currentIndex) { mutableFloatStateOf(1f) }
-    var panOffset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
+    if (frames.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
 
-    val activeBytes = frames[currentIndex]
-    val activeBmpState by produceState<ImageBitmap?>(initialValue = null, key1 = activeBytes) {
-        value = withContext(Dispatchers.Default) {
+    var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, frames.lastIndex)) }
+    val safeIndex = currentIndex.coerceIn(0, frames.lastIndex)
+    var zoomScale by remember(safeIndex) { mutableFloatStateOf(1f) }
+    var panOffset by remember(safeIndex) { mutableStateOf(Offset.Zero) }
+
+    val activeBytes = frames[safeIndex]
+    val isZoomed = zoomScale > 1.15f
+    var displayedBmp by remember { mutableStateOf<ImageBitmap?>(null) }
+    var trueDims by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+
+    LaunchedEffect(activeBytes, isZoomed) {
+        val decoded = withContext(Dispatchers.Default) {
             runCatching {
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, boundsOpts)
+                val trueW = boundsOpts.outWidth
+                val trueH = boundsOpts.outHeight
                 val opts = BitmapFactory.Options().apply {
-                    inSampleSize = 2
-                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    inSampleSize = if (isZoomed) 1 else 2
+                    inPreferredConfig = if (isZoomed) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
                 }
-                BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, opts)?.asImageBitmap()
+                val bmp = BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, opts)?.asImageBitmap()
+                if (bmp != null) {
+                    val dims = if (trueW > 0 && trueH > 0) trueW to trueH else bmp.width to bmp.height
+                    bmp to dims
+                } else null
             }.getOrNull()
         }
+        if (decoded != null) {
+            displayedBmp = decoded.first
+            trueDims = decoded.second
+        }
     }
-    val activeBmp = activeBmpState
+
+    val activeBmp = displayedBmp
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -2814,7 +3258,7 @@ private fun FrameLightboxDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF050608))
+                .background(CalmTheme.Canvas)
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
@@ -2827,17 +3271,17 @@ private fun FrameLightboxDialog(
             ) {
                 Column {
                     Text(
-                        text = "Frame ${currentIndex + 1} of ${frames.size}",
+                        text = "Frame ${safeIndex + 1} of ${frames.size}",
                         color = CalmTheme.InkPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
+                        style = MaterialTheme.typography.titleMedium
                     )
                     if (activeBmp != null) {
+                        val w = trueDims?.first ?: activeBmp.width
+                        val h = trueDims?.second ?: activeBmp.height
                         Text(
-                            text = "${activeBmp.width}×${activeBmp.height} · Pinch to zoom (${"%.1f".format(zoomScale)}x)",
+                            text = "${w}\u00D7${h} \u00B7 Pinch to zoom (${"%.1f".format(zoomScale)}x)",
                             color = CalmTheme.InkSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
+                            style = MaterialTheme.typography.labelSmall
                         )
                     }
                 }
@@ -2850,8 +3294,8 @@ private fun FrameLightboxDialog(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color(0xFF050608))
-                    .pointerInput(currentIndex) {
+                    .background(Color(0xFF050507))
+                    .pointerInput(safeIndex) {
                         detectTransformGestures { _, pan, zoom, _ ->
                             val newScale = (zoomScale * zoom).coerceIn(1f, 4f)
                             zoomScale = newScale
@@ -2872,7 +3316,7 @@ private fun FrameLightboxDialog(
                 if (activeBmp != null) {
                     Image(
                         bitmap = activeBmp,
-                        contentDescription = "Full-Screen Frame ${currentIndex + 1}",
+                        contentDescription = "Full-Screen Frame ${safeIndex + 1}",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -2890,52 +3334,65 @@ private fun FrameLightboxDialog(
                 modifier = Modifier.fillMaxWidth(),
                 color = CalmTheme.Surface
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = {
-                            if (currentIndex > 0) {
-                                currentIndex -= 1
-                                onSelectIndex(currentIndex)
-                            }
-                        },
-                        enabled = currentIndex > 0,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                        modifier = Modifier.weight(1f)
+                Column {
+                    HorizontalDivider(color = CalmTheme.Divider, thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Prev", fontWeight = FontWeight.SemiBold)
-                    }
-
-                    if (zoomScale > 1.05f) {
-                        TextButton(
+                        Button(
                             onClick = {
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
-                            }
+                                if (safeIndex > 0) {
+                                    currentIndex = safeIndex - 1
+                                    onSelectIndex(currentIndex)
+                                }
+                            },
+                            enabled = safeIndex > 0,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.SurfaceSubtle,
+                                contentColor = CalmTheme.InkPrimary,
+                                disabledContainerColor = CalmTheme.SurfaceRaised,
+                                disabledContentColor = CalmTheme.InkMuted
+                            ),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("1x", color = CalmTheme.Mint, fontWeight = FontWeight.Bold)
+                            Text("Prev", fontWeight = FontWeight.Medium)
                         }
-                    }
 
-                    Button(
-                        onClick = {
-                            if (currentIndex < frames.lastIndex) {
-                                currentIndex += 1
-                                onSelectIndex(currentIndex)
+                        if (zoomScale > 1.05f) {
+                            TextButton(
+                                onClick = {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                }
+                            ) {
+                                Text("1x", color = CalmTheme.InkPrimary, fontWeight = FontWeight.SemiBold)
                             }
-                        },
-                        enabled = currentIndex < frames.lastIndex,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CalmTheme.SurfaceHigh, contentColor = CalmTheme.InkPrimary),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Next", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        Button(
+                            onClick = {
+                                if (safeIndex < frames.lastIndex) {
+                                    currentIndex = safeIndex + 1
+                                    onSelectIndex(currentIndex)
+                                }
+                            },
+                            enabled = safeIndex < frames.lastIndex,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CalmTheme.SurfaceSubtle,
+                                contentColor = CalmTheme.InkPrimary,
+                                disabledContainerColor = CalmTheme.SurfaceRaised,
+                                disabledContentColor = CalmTheme.InkMuted
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Next", fontWeight = FontWeight.Medium)
+                        }
                     }
                 }
             }

@@ -26,6 +26,7 @@ class SessionTimerRatchet(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private var slackSeconds: Int = DEFAULT_INTERPOLATION_SLACK_SECS
 ) {
+    @Volatile
     var baseSeconds: Int = 0
         private set
     private var highestDisplaySeconds: Int = 0
@@ -34,6 +35,7 @@ class SessionTimerRatchet(
     private var active: Boolean = false
     private var unboundedLocal: Boolean = false
 
+    @Synchronized
     fun configure(
         intervalSeconds: Int = 60,
         unboundedLocal: Boolean = false,
@@ -44,6 +46,7 @@ class SessionTimerRatchet(
         this.slackSeconds = slackSeconds.coerceAtLeast(0)
     }
 
+    @Synchronized
     fun restoreBaseSeconds(savedSeconds: Int) {
         if (savedSeconds > baseSeconds) {
             baseSeconds = savedSeconds
@@ -53,6 +56,7 @@ class SessionTimerRatchet(
         }
     }
 
+    @Synchronized
     fun reset() {
         baseSeconds = 0
         highestDisplaySeconds = 0
@@ -62,6 +66,7 @@ class SessionTimerRatchet(
         unboundedLocal = false
     }
 
+    @Synchronized
     fun startTicking(nowMs: Long = clockMs()) {
         holdNowMs = null
         lastSyncMs = nowMs
@@ -71,16 +76,19 @@ class SessionTimerRatchet(
         }
     }
 
+    @Synchronized
     fun beginHold(nowMs: Long = clockMs()) {
         if (holdNowMs == null) {
             holdNowMs = nowMs
         }
     }
 
+    @Synchronized
     fun releaseHold() {
         holdNowMs = null
     }
 
+    @Synchronized
     fun onServerTrackedSeconds(serverTrackedSeconds: Int, nowMs: Long = clockMs()) {
         if (serverTrackedSeconds > baseSeconds) {
             val prevDisplay = if (active) getDisplaySeconds(nowMs) else baseSeconds
@@ -91,6 +99,7 @@ class SessionTimerRatchet(
         }
     }
 
+    @Synchronized
     fun commitLocalProgress(nowMs: Long = clockMs()): Int {
         if (active && unboundedLocal) {
             val effectiveNow = holdNowMs ?: nowMs
@@ -98,12 +107,13 @@ class SessionTimerRatchet(
             if (elapsedS > 0) {
                 baseSeconds += elapsedS
                 highestDisplaySeconds = max(highestDisplaySeconds, baseSeconds)
-                lastSyncMs = effectiveNow
+                lastSyncMs += elapsedS * 1_000L
             }
         }
         return baseSeconds
     }
 
+    @Synchronized
     fun onSourceLoss(finalServerTracked: Int? = null, nowMs: Long = clockMs()) {
         onSessionInactive(
             finalServerTracked = finalServerTracked,
@@ -112,6 +122,7 @@ class SessionTimerRatchet(
         )
     }
 
+    @Synchronized
     fun onSessionInactive(
         finalServerTracked: Int? = null,
         nowMs: Long = clockMs(),
@@ -136,6 +147,7 @@ class SessionTimerRatchet(
         active = false
     }
 
+    @Synchronized
     fun getDisplaySeconds(nowMs: Long = clockMs()): Int {
         if (!active) return baseSeconds
         val effectiveNow = holdNowMs ?: nowMs

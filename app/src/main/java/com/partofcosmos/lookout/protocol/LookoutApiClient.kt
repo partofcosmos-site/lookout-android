@@ -37,7 +37,7 @@ class LookoutApiClient(
     private val jpegMediaType = "image/jpeg".toMediaType()
     private val mp4MediaType = "video/mp4".toMediaType()
 
-    suspend fun getSession(token: String): SessionInfo = withContext(Dispatchers.IO) {
+    suspend fun getSession(token: String): SessionInfo = withRetry(maxAttempts = 2) {
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/api/sessions/$token")
             .header("X-Lookout-Client", clientInfo)
@@ -46,7 +46,7 @@ class LookoutApiClient(
         executeJson(req) { json -> parseSessionInfo(json) }
     }
 
-    suspend fun getSessionStatus(token: String): SessionInfo = withContext(Dispatchers.IO) {
+    suspend fun getSessionStatus(token: String): SessionInfo = withRetry(maxAttempts = 2) {
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/api/sessions/$token/status")
             .header("X-Lookout-Client", clientInfo)
@@ -55,7 +55,7 @@ class LookoutApiClient(
         executeJson(req) { json -> parseSessionInfo(json) }
     }
 
-    suspend fun getVideoUrl(token: String): String? = withContext(Dispatchers.IO) {
+    suspend fun getVideoUrl(token: String): String? = withRetry(maxAttempts = 2) {
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/api/sessions/$token/video")
             .header("X-Lookout-Client", clientInfo)
@@ -210,7 +210,10 @@ class LookoutApiClient(
                 throw e
             } catch (e: SessionConflictException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (e: HttpStatusException) {
+                if (e.code == 401 || e.code == 403 || e.code == 404) throw e
+                // Fall back seamlessly to legacy single-JPEG upload so the minute is never lost
+            } catch (_: Exception) {
                 // Fall back seamlessly to legacy single-JPEG upload so the minute is never lost
             }
         }
@@ -227,7 +230,7 @@ class LookoutApiClient(
      * before final compilation.
      */
     suspend fun stopSession(token: String, edit: Boolean = false): SessionInfo =
-        withContext(Dispatchers.IO) {
+        withRetry(maxAttempts = 2) {
             val bodyJson = if (edit) """{"edit":true}""" else "{}"
             val req = Request.Builder()
                 .url("${baseUrl.trimEnd('/')}/api/sessions/$token/stop")
@@ -323,7 +326,7 @@ class LookoutApiClient(
         }
     }
 
-    suspend fun compileSession(token: String): CompileSessionResponse = withContext(Dispatchers.IO) {
+    suspend fun compileSession(token: String): CompileSessionResponse = withRetry(maxAttempts = 2) {
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/api/sessions/$token/compile")
             .header("X-Lookout-Client", clientInfo)
@@ -423,6 +426,21 @@ class LookoutApiClient(
         return json.optString(key).takeIf { it.isNotBlank() && it != "null" }
     }
 
+    private fun extractErrorDetail(bodyStr: String): String? {
+        val trimmed = bodyStr.trim()
+        if (trimmed.isEmpty()) return null
+        val fromJson = runCatching {
+            val j = JSONObject(trimmed)
+            listOf("error", "message", "detail")
+                .map { j.optString(it).trim() }
+                .firstOrNull { it.isNotBlank() && it != "null" }
+        }.getOrNull()
+        if (!fromJson.isNullOrBlank()) return fromJson
+        // Avoid dumping raw HTML pages into UI errors
+        if (trimmed.startsWith("<", ignoreCase = true)) return null
+        return trimmed.take(160)
+    }
+
     private suspend fun <T> executeJson(
         req: Request,
         sentAtMs: Long = System.currentTimeMillis(),
@@ -433,12 +451,25 @@ class LookoutApiClient(
             clockOffset.observeHttpDate(resp.header("Date"), sentAtMs, recvAtMs)
             val bodyStr = resp.body?.string().orEmpty()
             if (resp.code == 409) {
-                throw SessionConflictException("Session conflict (409): $bodyStr")
+                val detail = extractErrorDetail(bodyStr)
+                throw SessionConflictException(
+                    if (detail != null) "Session conflict (409): $detail" else "Session conflict (409)"
+                )
             }
             if (!resp.isSuccessful) {
-                throw HttpStatusException(resp.code, "HTTP ${resp.code}: $bodyStr")
+                val detail = extractErrorDetail(bodyStr)
+                throw HttpStatusException(
+                    resp.code,
+                    if (detail != null) "HTTP ${resp.code}: $detail" else "HTTP ${resp.code}"
+                )
             }
-            val json = if (bodyStr.isBlank()) JSONObject() else JSONObject(bodyStr)
+            val json = if (bodyStr.isBlank()) {
+                JSONObject()
+            } else {
+                runCatching { JSONObject(bodyStr) }.getOrElse {
+                    throw IOException("Invalid JSON response (HTTP ${resp.code})")
+                }
+            }
             parser(json)
         }
     }
@@ -504,6 +535,8 @@ class LookoutApiClient(
             tokenParamRegex.find(trimmed)?.let { return it.groupValues[1] }
             val pathTokenRegex = Regex("lookout://(?:session|record)/([A-Za-z0-9_-]{16,128})")
             pathTokenRegex.find(trimmed)?.let { return it.groupValues[1] }
+            val webSessionRegex = Regex("https?://[^/]+/session/([A-Za-z0-9_-]{16,128})", RegexOption.IGNORE_CASE)
+            webSessionRegex.find(trimmed)?.let { return it.groupValues[1] }
             if (Regex("^[A-Za-z0-9_-]{16,128}$").matches(trimmed)) return trimmed
             return null
         }

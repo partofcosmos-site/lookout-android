@@ -35,11 +35,13 @@ data class HackatimeLiveState(
 
 object HackatimeTracker {
     private const val HEARTBEAT_INTERVAL_MS = 60_000L
+    private const val POLL_INTERVAL_MS = 15_000L
     private const val COLD_LOOKBACK_MS = 15 * 60_000L
     private const val WARM_OVERLAP_MS = 5_000L
     private const val MAX_WARM_WINDOW_MS = 120_000L
     private const val STATS_FALLBACK_WINDOW_MS = 30 * 60_000L
     private const val STATS_REFRESH_INTERVAL_MS = 180_000L
+    private const val STATS_FAILURE_COOLDOWN_MS = 60_000L
 
     private val _liveState = MutableStateFlow(HackatimeLiveState())
     val liveState: StateFlow<HackatimeLiveState> = _liveState.asStateFlow()
@@ -50,7 +52,13 @@ object HackatimeTracker {
     private var lastHeartbeatAtMs: Long = 0L
 
     @Volatile
+    private var lastPollAtMs: Long = 0L
+
+    @Volatile
     private var lastStatsRefreshAtMs: Long = 0L
+
+    @Volatile
+    private var lastStatsFailureAtMs: Long = 0L
 
     @Volatile
     private var lastKnownForegroundPackage: String? = null
@@ -58,6 +66,7 @@ object HackatimeTracker {
     @Volatile
     private var lastEventQueryMs: Long = 0L
 
+    @Suppress("DEPRECATION")
     fun hasUsageStatsPermission(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -67,7 +76,6 @@ object HackatimeTracker {
                 context.packageName
             )
         } else {
-            @Suppress("DEPRECATION")
             appOps.checkOpNoThrow(
                 AppOpsManager.OPSTR_GET_USAGE_STATS,
                 Process.myUid(),
@@ -82,13 +90,14 @@ object HackatimeTracker {
      * - Queries incrementally with 5s overlap (15m on cold start).
      * - Preserves `lastKnownForegroundPackage` while the user stays in the same coding app for >20s.
      * - Clears cache on SCREEN_NON_INTERACTIVE / KEYGUARD_SHOWN.
-     * - Falls back to `queryUsageStats(INTERVAL_DAILY)` on cold start when event buffer is empty.
+     * - Falls back to `queryUsageStats(INTERVAL_DAILY)` only on true cold start when event buffer is empty.
      */
     fun detectForegroundPackage(context: Context): String? {
         if (!hasUsageStatsPermission(context)) return null
         val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
         val now = System.currentTimeMillis()
-        val queryStart = if (lastEventQueryMs > 0L) {
+        val wasColdStart = lastEventQueryMs == 0L
+        val queryStart = if (!wasColdStart) {
             (lastEventQueryMs - WARM_OVERLAP_MS).coerceAtLeast(now - MAX_WARM_WINDOW_MS)
         } else {
             now - COLD_LOOKBACK_MS
@@ -131,20 +140,29 @@ object HackatimeTracker {
 
         if (screenLockedAt > latestTs) {
             lastKnownForegroundPackage = null
-        }
-        if (latestPkg != null) {
+            return null
+        } else if (latestPkg != null) {
             lastKnownForegroundPackage = latestPkg
             return latestPkg
         }
         lastKnownForegroundPackage?.let { return it }
 
+        if (!wasColdStart) return null
+
         // Cold-start fallback when user was already inside a coding app before Lookout started
+        val cutoff = now - STATS_FALLBACK_WINDOW_MS
         val stats = runCatching {
-            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - STATS_FALLBACK_WINDOW_MS, now)
+            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cutoff, now)
         }.getOrNull().orEmpty()
         val best = stats
             .filter {
+                val lastSeen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    it.lastTimeVisible
+                } else {
+                    it.lastTimeUsed
+                }
                 !it.packageName.isNullOrBlank() &&
+                    lastSeen >= cutoff &&
                     it.packageName != "com.android.systemui" &&
                     !it.packageName.contains("launcher", ignoreCase = true)
             }
@@ -197,11 +215,21 @@ object HackatimeTracker {
         val apiKey = HackatimeClient.getApiKey(context)
         if (apiKey.isBlank()) return null
         val now = System.currentTimeMillis()
-        if (!force && (now - lastStatsRefreshAtMs) < STATS_REFRESH_INTERVAL_MS) return null
+        if (!force && (
+                (now - lastStatsRefreshAtMs) < STATS_REFRESH_INTERVAL_MS ||
+                    (now - lastStatsFailureAtMs) < STATS_FAILURE_COOLDOWN_MS
+                )
+        ) {
+            return null
+        }
         return runCatching { client.fetchTodayStats(apiKey) }
             .onSuccess { stats ->
                 lastStatsRefreshAtMs = now
+                lastStatsFailureAtMs = 0L
                 updateTodayStats(stats.text, stats.totalSeconds)
+            }
+            .onFailure {
+                lastStatsFailureAtMs = now
             }
             .getOrNull()
     }
@@ -213,23 +241,35 @@ object HackatimeTracker {
         force: Boolean = false
     ) {
         if (!HackatimeClient.isEnabled(context)) return
+
+        val nowPre = System.currentTimeMillis()
+        if (!force) {
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (powerManager != null && !powerManager.isInteractive) return
+
+            val heartbeatDue = (nowPre - lastHeartbeatAtMs) >= HEARTBEAT_INTERVAL_MS
+            if (!heartbeatDue && HackatimeHeartbeatQueue.cachedCount == 0) return
+            if ((nowPre - lastPollAtMs) < POLL_INTERVAL_MS) return
+        }
+
         val apiKey = HackatimeClient.getApiKey(context)
         if (apiKey.isBlank()) return
-
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (!force && powerManager != null && !powerManager.isInteractive) return
 
         tickMutex.withLock {
             val now = System.currentTimeMillis()
             if (!force && (now - lastHeartbeatAtMs) < HEARTBEAT_INTERVAL_MS) {
+                lastPollAtMs = now
                 // Still opportunistically drain any offline queued heartbeats
-                val drain = HackatimeHeartbeatQueue.drain(context, client, apiKey, force = false)
-                if (drain.syncedCount > 0 || drain.lastError != null) {
-                    onDrainResult(drain)
+                if (HackatimeHeartbeatQueue.cachedCount != 0) {
+                    val drain = HackatimeHeartbeatQueue.drain(context, client, apiKey, force = false)
+                    if (drain.syncedCount > 0 || drain.lastError != null) {
+                        onDrainResult(drain)
+                    }
                 }
                 return
             }
 
+            lastPollAtMs = now
             val detected = detectForegroundPackage(context) ?: fallbackPackage?.takeIf { it.isNotBlank() }
             val activePackage = detected ?: if (force) context.packageName else return
 

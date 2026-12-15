@@ -9,15 +9,18 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.ComponentName
 import android.content.Context
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -42,6 +45,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.view.Display
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.partofcosmos.lookout.BuildConfig
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.R
@@ -147,6 +151,11 @@ class LookoutCaptureService : Service() {
     private var currentCaptureW: Int = 0
     private var currentCaptureH: Int = 0
     private var currentCaptureDpi: Int = 0
+    private var reusableCaptureBitmap: Bitmap? = null
+    private var reusableCropBitmap: Bitmap? = null
+    private val captureJpegStream = ByteArrayOutputStream(192 * 1024)
+    @Volatile private var isUiHidden: Boolean = false
+    @Volatile private var lastTopDotSignature: String? = null
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -170,17 +179,29 @@ class LookoutCaptureService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         topDotOverlay?.reclampForDisplayChange()
-        if (activeMode == CaptureMode.SCREEN && virtualDisplay != null) {
+        if (activeMode == CaptureMode.SCREEN && (virtualDisplay != null || usingShizukuMirror)) {
             scope.launch { syncVirtualDisplayOrientationIfNeeded() }
         }
     }
 
-    private fun saveLmkRecoveryCheckpoint(token: String, intervalSec: Int) {
+    private fun saveLmkRecoveryCheckpoint(
+        token: String,
+        intervalSec: Int,
+        mode: CaptureMode = activeMode,
+        screenshotCount: Int = _state.value.screenshotCount,
+        trackedSeconds: Int = _state.value.trackedSeconds,
+        clipsMode: Boolean = _state.value.clipsMode,
+        commitSync: Boolean = true
+    ) {
         runCatching {
-            getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
+            val editor = getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
                 .putString(KEY_LMK_TOKEN, token)
                 .putInt(KEY_LMK_INTERVAL, intervalSec)
-                .commit()
+                .putString(KEY_LMK_MODE, mode.name)
+                .putInt(KEY_LMK_SCREENSHOT_COUNT, screenshotCount)
+                .putInt(KEY_LMK_TRACKED_SECONDS, trackedSeconds)
+                .putBoolean(KEY_LMK_CLIPS_MODE, clipsMode)
+            if (commitSync) editor.commit() else editor.apply()
         }
     }
 
@@ -189,22 +210,24 @@ class LookoutCaptureService : Service() {
             getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
                 .remove(KEY_LMK_TOKEN)
                 .remove(KEY_LMK_INTERVAL)
+                .remove(KEY_LMK_MODE)
+                .remove(KEY_LMK_SCREENSHOT_COUNT)
+                .remove(KEY_LMK_TRACKED_SECONDS)
+                .remove(KEY_LMK_CLIPS_MODE)
                 .commit()
         }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-        ) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            isUiHidden = true
+            val clearPreview = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
             _state.update { cur ->
-                if (cur.recentFrames.isNotEmpty() ||
-                    (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && cur.latestPreviewJpeg != null)
-                ) {
+                if (cur.recentFrames.isNotEmpty() || (clearPreview && cur.latestPreviewJpeg != null)) {
                     cur.copy(
                         recentFrames = emptyList(),
-                        latestPreviewJpeg = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) null else cur.latestPreviewJpeg
+                        latestPreviewJpeg = if (clearPreview) null else cur.latestPreviewJpeg
                     )
                 } else cur
             }
@@ -213,6 +236,7 @@ class LookoutCaptureService : Service() {
 
     override fun onLowMemory() {
         super.onLowMemory()
+        isUiHidden = true
         _state.update { it.copy(recentFrames = emptyList(), latestPreviewJpeg = null) }
     }
 
@@ -222,10 +246,24 @@ class LookoutCaptureService : Service() {
             val prefs = getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE)
             val savedToken = prefs.getString(KEY_LMK_TOKEN, null)
             val savedInterval = prefs.getInt(KEY_LMK_INTERVAL, 5).coerceIn(2, 60)
+            val savedCount = prefs.getInt(KEY_LMK_SCREENSHOT_COUNT, 0).coerceAtLeast(0)
+            val savedTracked = prefs.getInt(KEY_LMK_TRACKED_SECONDS, 0).coerceAtLeast(0)
+            val savedClipsMode = if (prefs.contains(KEY_LMK_CLIPS_MODE)) {
+                prefs.getBoolean(KEY_LMK_CLIPS_MODE, false)
+            } else null
             if (!savedToken.isNullOrBlank()) {
+                isUiHidden = true
                 localCadenceMs = savedInterval * 1000L
                 startForegroundCompat("Auto-recovered (low RAM) \u00B7 Shizuku", isCamera = false, isPaused = false, useDataSync = true)
-                scope.launch { startShizukuScreenSession(savedToken, savedInterval) }
+                scope.launch {
+                    startShizukuScreenSession(
+                        token = savedToken,
+                        intervalSec = savedInterval,
+                        restoredCount = savedCount,
+                        restoredTrackedSeconds = savedTracked,
+                        restoredClipsMode = savedClipsMode
+                    )
+                }
                 return START_STICKY
             }
             stopSelf()
@@ -236,6 +274,7 @@ class LookoutCaptureService : Service() {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
+                isUiHidden = false
                 localCadenceMs = intervalSec * 1000L
                 val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -244,16 +283,17 @@ class LookoutCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (data == null) return START_NOT_STICKY
-                saveLmkRecoveryCheckpoint(token, intervalSec)
+                saveLmkRecoveryCheckpoint(token, intervalSec, mode = CaptureMode.SCREEN)
                 startForegroundCompat("Recording full screen \u00B7 00:00", isCamera = false, isPaused = false)
-                startScreenSession(token, resultCode, data, intervalSec)
+                scope.launch { startScreenSession(token, resultCode, data, intervalSec) }
                 return START_STICKY
             }
             ACTION_START_SCREEN_SHIZUKU -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
+                isUiHidden = false
                 localCadenceMs = intervalSec * 1000L
-                saveLmkRecoveryCheckpoint(token, intervalSec)
+                saveLmkRecoveryCheckpoint(token, intervalSec, mode = CaptureMode.SCREEN)
                 startForegroundCompat("Recording via Shizuku \u00B7 00:00", isCamera = false, isPaused = false, useDataSync = true)
                 scope.launch { startShizukuScreenSession(token, intervalSec) }
                 return START_STICKY
@@ -262,14 +302,18 @@ class LookoutCaptureService : Service() {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
+                isUiHidden = false
                 localCadenceMs = intervalSec * 1000L
-                saveLmkRecoveryCheckpoint(token, intervalSec)
+                saveLmkRecoveryCheckpoint(token, intervalSec, mode = CaptureMode.CAMERA)
                 startForegroundCompat("Recording camera \u00B7 00:00", isCamera = true, isPaused = false)
-                startCameraSession(token, useFront, intervalSec)
+                scope.launch { startCameraSession(token, useFront, intervalSec) }
                 return START_STICKY
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
-            ACTION_RESUME -> scope.launch { resumeActiveSession() }
+            ACTION_RESUME -> {
+                isUiHidden = false
+                scope.launch { resumeActiveSession() }
+            }
             ACTION_STOP -> {
                 clearLmkRecoveryCheckpoint()
                 scope.launch { stopActiveSession(openEditHold = false) }
@@ -285,7 +329,10 @@ class LookoutCaptureService : Service() {
                 scope.launch { discardActiveSession() }
                 return START_NOT_STICKY
             }
-            ACTION_SYNC_TOP_DOT -> { ensureTopDot().showOrUpdate(_state.value) }
+            ACTION_SYNC_TOP_DOT -> {
+                isUiHidden = false
+                syncTopDotIfChanged(_state.value, force = true)
+            }
         }
         return if (_state.value.status == SessionLifecycleStatus.ACTIVE || _state.value.status == SessionLifecycleStatus.PAUSED) {
             START_STICKY
@@ -331,7 +378,17 @@ class LookoutCaptureService : Service() {
     private fun updateNotification(text: String, isPaused: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(text, isPaused))
-        if (TopDotOverlayController.isEnabled(this)) ensureTopDot().showOrUpdate(_state.value)
+        syncTopDotIfChanged(_state.value)
+    }
+
+    private fun syncTopDotIfChanged(state: RecorderUiState, force: Boolean = false) {
+        if (!TopDotOverlayController.isEnabled(this)) return
+        val sig = "${state.status}|${state.displaySeconds}|${state.screenshotCount}|${state.captureHealth}|${state.staleCaptureBanner}"
+        if (!force && sig == lastTopDotSignature) return
+        lastTopDotSignature = sig
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching { ensureTopDot().showOrUpdate(state) }
+        }
     }
 
     private fun buildNotification(text: String, isPaused: Boolean): Notification {
@@ -505,10 +562,25 @@ class LookoutCaptureService : Service() {
      */
     private fun syncVirtualDisplayOrientationIfNeeded(): Boolean {
         if (!shouldSyncFullScreenOrientation(isSingleAppMode)) return false
-        val vd = virtualDisplay ?: return false
         val (newW, newH) = computeFullScreenCaptureSize()
         val newDpi = resources.displayMetrics.densityDpi
         if (newW == currentCaptureW && newH == currentCaptureH) return false
+
+        if (usingShizukuMirror) {
+            synchronized(captureLock) {
+                if (newW == currentCaptureW && newH == currentCaptureH) return false
+                ShizukuCaptureManager.resizeMirror(newW, newH, newDpi) ?: return false
+                currentCaptureW = newW
+                currentCaptureH = newH
+                currentCaptureDpi = newDpi
+                _state.update {
+                    it.copy(orientationLabel = if (newW > newH) "LANDSCAPE" else "PORTRAIT")
+                }
+            }
+            return true
+        }
+
+        val vd = virtualDisplay ?: return false
 
         synchronized(captureLock) {
             if (newW == currentCaptureW && newH == currentCaptureH) return false
@@ -559,8 +631,8 @@ class LookoutCaptureService : Service() {
         displayListener = null
     }
 
-    private fun startScreenSession(token: String, resultCode: Int, data: Intent, intervalSec: Int) {
-        loopJob?.cancel()
+    private suspend fun startScreenSession(token: String, resultCode: Int, data: Intent, intervalSec: Int) = lifecycleMutex.withLock {
+        loopJob?.cancelAndJoin()
         loopJob = null
         teardownCaptureResources()
         resetStateIfNewToken(token, CaptureMode.SCREEN, intervalSec)
@@ -573,7 +645,7 @@ class LookoutCaptureService : Service() {
             _state.update { it.copy(lastError = "Failed to acquire MediaProjection session.") }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            return
+            return@withLock
         }
         mediaProjection = projection
         isCapturedContentVisible = true
@@ -613,12 +685,12 @@ class LookoutCaptureService : Service() {
                 _state.update { cur ->
                     cur.copy(
                         captureHealth = if (!isVisible) CaptureHealth.APP_HIDDEN else CaptureHealth.CAPTURING,
-                        staleCaptureBanner = if (!isVisible) "App hidden · waiting for app to return" else null
+                        staleCaptureBanner = if (!isVisible) "App hidden \u00B7 waiting for app to return" else null
                     )
                 }
                 if (!isVisible && _state.value.status == SessionLifecycleStatus.ACTIVE) {
                     updateNotification(
-                        "App hidden · waiting · ${SessionTimerRatchet.formatDuration(_state.value.displaySeconds)}",
+                        "App hidden \u00B7 waiting \u00B7 ${SessionTimerRatchet.formatDuration(_state.value.displaySeconds)}",
                         isPaused = false
                     )
                 }
@@ -720,13 +792,13 @@ class LookoutCaptureService : Service() {
     private suspend fun tryFailoverToShizukuMirror(): Boolean {
         if (!ShizukuCaptureManager.ensureBound()) return false
         var waitedMs = 0L
-        while (!ShizukuCaptureManager.isConnected && waitedMs < 2000L) {
+        while (!ShizukuCaptureManager.isAlive() && waitedMs < 2000L) {
             delay(100L)
             waitedMs += 100L
         }
-        if (!ShizukuCaptureManager.isConnected) return false
+        if (!ShizukuCaptureManager.isAlive()) return false
         val (targetW, targetH) = computeFullScreenCaptureSize()
-        val reader = ShizukuCaptureManager.startMirror(targetW, targetH) ?: return false
+        ShizukuCaptureManager.startMirror(targetW, targetH) ?: return false
         usingShizukuMirror = true
         isSingleAppMode = false
         isCapturedContentVisible = true
@@ -734,6 +806,9 @@ class LookoutCaptureService : Service() {
             currentCaptureW = targetW
             currentCaptureH = targetH
             currentCaptureDpi = resources.displayMetrics.densityDpi
+        }
+        if (displayListener == null) {
+            registerDisplayRotationListener()
         }
         _state.update {
             it.copy(
@@ -747,11 +822,28 @@ class LookoutCaptureService : Service() {
         return true
     }
 
-    private suspend fun startShizukuScreenSession(token: String, intervalSec: Int) {
-        loopJob?.cancel()
+    private suspend fun startShizukuScreenSession(
+        token: String,
+        intervalSec: Int,
+        restoredCount: Int = 0,
+        restoredTrackedSeconds: Int = 0,
+        restoredClipsMode: Boolean? = null
+    ) = lifecycleMutex.withLock {
+        loopJob?.cancelAndJoin()
         loopJob = null
         teardownCaptureResources()
         resetStateIfNewToken(token, CaptureMode.SCREEN, intervalSec)
+        if (restoredCount > 0 || restoredTrackedSeconds > 0 || restoredClipsMode != null) {
+            ratchet.restoreBaseSeconds(restoredTrackedSeconds)
+            _state.update {
+                it.copy(
+                    screenshotCount = maxOf(it.screenshotCount, restoredCount),
+                    trackedSeconds = maxOf(it.trackedSeconds, restoredTrackedSeconds),
+                    displaySeconds = maxOf(it.displaySeconds, restoredTrackedSeconds),
+                    clipsMode = restoredClipsMode ?: it.clipsMode
+                )
+            }
+        }
         activeToken = token
         activeMode = CaptureMode.SCREEN
 
@@ -759,10 +851,10 @@ class LookoutCaptureService : Service() {
             _state.update { it.copy(lastError = "Shizuku service unavailable. Re-grant Shizuku or use standard Screen capture.") }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            return
+            return@withLock
         }
         var waitedMs = 0L
-        while (!ShizukuCaptureManager.isConnected && waitedMs < 2500L) {
+        while (!ShizukuCaptureManager.isAlive() && waitedMs < 2500L) {
             delay(100L)
             waitedMs += 100L
         }
@@ -772,7 +864,7 @@ class LookoutCaptureService : Service() {
             _state.update { it.copy(lastError = "Shizuku mirror failed to start. Try standard Screen capture.") }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            return
+            return@withLock
         }
         usingShizukuMirror = true
         synchronized(captureLock) {
@@ -780,6 +872,7 @@ class LookoutCaptureService : Service() {
             currentCaptureH = targetH
             currentCaptureDpi = resources.displayMetrics.densityDpi
         }
+        registerDisplayRotationListener()
         acquireWakeLock()
         ratchet.startTicking()
         _state.update {
@@ -799,8 +892,8 @@ class LookoutCaptureService : Service() {
         startCaptureLoop(token, initialWarmupMs = 350L)
     }
 
-    private fun startCameraSession(token: String, useFront: Boolean, intervalSec: Int) {
-        loopJob?.cancel()
+    private suspend fun startCameraSession(token: String, useFront: Boolean, intervalSec: Int) = lifecycleMutex.withLock {
+        loopJob?.cancelAndJoin()
         loopJob = null
         teardownCaptureResources()
         resetStateIfNewToken(token, CaptureMode.CAMERA, intervalSec)
@@ -821,7 +914,7 @@ class LookoutCaptureService : Service() {
             _state.update { it.copy(lastError = "No camera found on this device.") }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
-            return
+            return@withLock
         }
 
         val thread = HandlerThread("LookoutCamera2").apply { start() }
@@ -868,8 +961,8 @@ class LookoutCaptureService : Service() {
                     else -> cur.captureHealth
                 }
                 val newBanner = when (newHealth) {
-                    CaptureHealth.APP_HIDDEN -> "App hidden · waiting for app to return"
-                    CaptureHealth.STALE_CAPTURE -> "No confirmed capture for ${staleAgeSec / 60}m · check app visibility or network"
+                    CaptureHealth.APP_HIDDEN -> "App hidden \u00B7 waiting for app to return"
+                    CaptureHealth.STALE_CAPTURE -> "No confirmed capture for ${staleAgeSec / 60}m \u00B7 check app visibility or network"
                     else -> null
                 }
                 _state.update {
@@ -883,14 +976,14 @@ class LookoutCaptureService : Service() {
                 if (isStale && staleAgeSec % 15L == 0L) {
                     updateNotification(
                         if (newHealth == CaptureHealth.APP_HIDDEN) {
-                            "App hidden · waiting · ${SessionTimerRatchet.formatDuration(secs)}"
+                            "App hidden \u00B7 waiting \u00B7 ${SessionTimerRatchet.formatDuration(secs)}"
                         } else {
-                            "Capture stalled (${staleAgeSec / 60}m) · check connection"
+                            "Capture stalled (${staleAgeSec / 60}m) \u00B7 check connection"
                         },
                         isPaused = false
                     )
                 }
-                if (TopDotOverlayController.isEnabled(this@LookoutCaptureService)) ensureTopDot().showOrUpdate(_state.value)
+                syncTopDotIfChanged(_state.value)
                 delay(1_000L)
             }
         }
@@ -921,6 +1014,15 @@ class LookoutCaptureService : Service() {
                     redirectUrl = cur.redirectUrl,
                     localMp4Path = cur.localMp4Path
                 )
+            )
+            saveLmkRecoveryCheckpoint(
+                token = token,
+                intervalSec = cur.localIntervalSec,
+                mode = activeMode,
+                screenshotCount = frameIndex,
+                trackedSeconds = maxOf(cur.trackedSeconds, cur.displaySeconds),
+                clipsMode = cur.clipsMode,
+                commitSync = false
             )
             f.absolutePath
         }.getOrNull()
@@ -953,7 +1055,7 @@ class LookoutCaptureService : Service() {
                             val displaySecs = ratchet.commitLocalProgress()
                             val nextIso = Instant.now().plusMillis(localCadenceMs).toString()
                             _state.update { cur ->
-                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                val updatedStrip = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                                 cur.copy(
                                     status = SessionLifecycleStatus.ACTIVE,
                                     trackedSeconds = displaySecs,
@@ -987,7 +1089,7 @@ class LookoutCaptureService : Service() {
                             ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                             val displaySecs = ratchet.getDisplaySeconds()
                             _state.update { cur ->
-                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                val updatedStrip = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                                 cur.copy(
                                     status = SessionLifecycleStatus.ACTIVE,
                                     trackedSeconds = confirm.trackedSeconds,
@@ -1033,7 +1135,7 @@ class LookoutCaptureService : Service() {
                             val curCount = clipBuffer.size
                             val displaySecsNow = ratchet.getDisplaySeconds()
                             _state.update { cur ->
-                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                val updatedStrip = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                                 cur.copy(
                                     status = SessionLifecycleStatus.ACTIVE,
                                     displaySeconds = displaySecsNow,
@@ -1117,7 +1219,7 @@ class LookoutCaptureService : Service() {
                             ratchet.onServerTrackedSeconds(confirm.trackedSeconds)
                             val displaySecs = ratchet.getDisplaySeconds()
                             _state.update { cur ->
-                                val updatedStrip = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                val updatedStrip = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                                 cur.copy(
                                     status = SessionLifecycleStatus.ACTIVE,
                                     trackedSeconds = confirm.trackedSeconds,
@@ -1188,6 +1290,11 @@ class LookoutCaptureService : Service() {
     }
 
     private suspend fun grabValidFrameWithRetry(): CapturedFrame? {
+        if (activeMode == CaptureMode.SCREEN && usingShizukuMirror && !ShizukuCaptureManager.isAlive()) {
+            if (tryFailoverToShizukuMirror()) {
+                delay(250L)
+            }
+        }
         if (activeMode == CaptureMode.SCREEN &&
             shouldSyncFullScreenOrientation(isSingleAppMode) &&
             syncVirtualDisplayOrientationIfNeeded()
@@ -1208,38 +1315,85 @@ class LookoutCaptureService : Service() {
             }
             if (attempt < 2) delay(300L)
         }
-        if (activeMode == CaptureMode.SCREEN && !usingShizukuMirror) {
-            val (resolved, health) = resolveScreenFrameWithLkg(
-                freshFrame = null,
-                lastKnownGood = lastValidScreenFrame,
-                isContentVisible = isCapturedContentVisible,
-                nowIso = Instant.now().toString()
-            )
-            _state.update { it.copy(captureHealth = health) }
-            return resolved
+        if (activeMode == CaptureMode.SCREEN) {
+            if (usingShizukuMirror) {
+                if (!ShizukuCaptureManager.isAlive()) {
+                    if (tryFailoverToShizukuMirror()) {
+                        delay(250L)
+                        grabScreenFrame()?.let { fresh ->
+                            lastValidScreenFrame = fresh
+                            _state.update { it.copy(captureHealth = CaptureHealth.CAPTURING) }
+                            return fresh
+                        }
+                    }
+                    return null
+                }
+                val (resolved, health) = resolveScreenFrameWithLkg(
+                    freshFrame = null,
+                    lastKnownGood = lastValidScreenFrame,
+                    isContentVisible = true,
+                    nowIso = Instant.now().toString()
+                )
+                _state.update { it.copy(captureHealth = health) }
+                return resolved
+            } else {
+                val (resolved, health) = resolveScreenFrameWithLkg(
+                    freshFrame = null,
+                    lastKnownGood = lastValidScreenFrame,
+                    isContentVisible = isCapturedContentVisible,
+                    nowIso = Instant.now().toString()
+                )
+                _state.update { it.copy(captureHealth = health) }
+                return resolved
+            }
         }
         return null
     }
 
+    private fun obtainReusableCaptureBitmapLocked(width: Int, height: Int): Bitmap {
+        val existing = reusableCaptureBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        if (existing != null && !existing.isRecycled) {
+            runCatching { existing.recycle() }
+        }
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            reusableCaptureBitmap = it
+        }
+    }
+
+    private fun obtainReusableCropBitmapLocked(width: Int, height: Int): Bitmap {
+        val existing = reusableCropBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        if (existing != null && !existing.isRecycled) {
+            runCatching { existing.recycle() }
+        }
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            reusableCropBitmap = it
+        }
+    }
+
     private fun grabScreenFrame(): CapturedFrame? {
         if (usingShizukuMirror) {
-            val bmp = ShizukuCaptureManager.grabLatestBitmap() ?: return null
-            return try {
+            return ShizukuCaptureManager.withLatestBitmap { bmp ->
                 if (isBlankBitmap(bmp)) {
                     _state.update { it.copy(skippedBlankFrames = it.skippedBlankFrames + 1) }
                     null
                 } else {
-                    val out = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                    CapturedFrame(
-                        jpegBytes = out.toByteArray(),
-                        width = bmp.width,
-                        height = bmp.height,
-                        capturedAtIso = Instant.now().toString()
-                    )
+                    synchronized(captureLock) {
+                        captureJpegStream.reset()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, captureJpegStream)
+                        CapturedFrame(
+                            jpegBytes = captureJpegStream.toByteArray(),
+                            width = bmp.width,
+                            height = bmp.height,
+                            capturedAtIso = Instant.now().toString()
+                        )
+                    }
                 }
-            } finally {
-                if (!bmp.isRecycled) runCatching { bmp.recycle() }
             }
         }
         if (!isCapturedContentVisible) {
@@ -1248,28 +1402,26 @@ class LookoutCaptureService : Service() {
         return synchronized(captureLock) {
             val reader = imageReader ?: return null
             val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
-            var bitmap: Bitmap? = null
-            var cropped: Bitmap? = null
             try {
                 val plane = image.planes[0]
                 val buffer = plane.buffer
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
                 val rowPadding = rowStride - pixelStride * image.width
-                bitmap = Bitmap.createBitmap(
-                    image.width + rowPadding / pixelStride,
-                    image.height,
-                    Bitmap.Config.ARGB_8888
-                )
-                bitmap.copyPixelsFromBuffer(buffer)
+                val paddedW = image.width + rowPadding / pixelStride
+                val full = obtainReusableCaptureBitmapLocked(paddedW, image.height)
+                full.copyPixelsFromBuffer(buffer)
                 val target = if (rowPadding == 0) {
-                    bitmap
+                    full
                 } else {
-                    Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also {
-                        cropped = it
-                        bitmap.recycle()
-                        bitmap = null
-                    }
+                    val cropped = obtainReusableCropBitmapLocked(image.width, image.height)
+                    Canvas(cropped).drawBitmap(
+                        full,
+                        Rect(0, 0, image.width, image.height),
+                        Rect(0, 0, image.width, image.height),
+                        null
+                    )
+                    cropped
                 }
 
                 if (isBlankBitmap(target)) {
@@ -1277,20 +1429,18 @@ class LookoutCaptureService : Service() {
                     return null
                 }
 
-                val out = ByteArrayOutputStream()
-                target.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                captureJpegStream.reset()
+                target.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, captureJpegStream)
                 val w = target.width
                 val h = target.height
 
                 CapturedFrame(
-                    jpegBytes = out.toByteArray(),
+                    jpegBytes = captureJpegStream.toByteArray(),
                     width = w,
                     height = h,
                     capturedAtIso = Instant.now().toString()
                 )
             } finally {
-                if (cropped != null && !cropped!!.isRecycled) runCatching { cropped!!.recycle() }
-                if (bitmap != null && !bitmap!!.isRecycled) runCatching { bitmap!!.recycle() }
                 runCatching { image.close() }
             }
         }
@@ -1466,6 +1616,8 @@ class LookoutCaptureService : Service() {
         ratchet.beginHold()
         loopJob?.cancelAndJoin()
         loopJob = null
+        tickerJob?.cancelAndJoin()
+        tickerJob = null
         releaseWakeLock()
         try {
             if (isLocal) {
@@ -1515,8 +1667,18 @@ class LookoutCaptureService : Service() {
             ratchet.releaseHold()
             throw e
         } catch (t: Throwable) {
-            ratchet.releaseHold()
-            _state.update { it.copy(lastError = t.message) }
+            ratchet.onSessionInactive(dropInterpolatedRemainder = fromSourceLoss)
+            val secs = ratchet.getDisplaySeconds()
+            _state.update {
+                it.copy(
+                    status = SessionLifecycleStatus.PAUSED,
+                    displaySeconds = secs,
+                    nextCaptureRemainingSec = 0,
+                    lastError = t.message
+                )
+            }
+            notifyQuickSettingsTile()
+            updateNotification("Paused (offline) \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
         }
     }
 
@@ -1546,6 +1708,7 @@ class LookoutCaptureService : Service() {
                 }
                 notifyQuickSettingsTile()
                 updateNotification("Local Studio \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                startTicker()
                 startCaptureLoop(token, initialWarmupMs = 200L)
             } else {
                 val info = api.resumeSession(token)
@@ -1563,6 +1726,7 @@ class LookoutCaptureService : Service() {
                 }
                 notifyQuickSettingsTile()
                 updateNotification("Recording \u00B7 ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                startTicker()
                 startCaptureLoop(token, initialWarmupMs = 250L)
             }
         } catch (e: CancellationException) {
@@ -1580,7 +1744,7 @@ class LookoutCaptureService : Service() {
         loopJob = null
         tickerJob?.cancelAndJoin()
         tickerJob = null
-        releaseWakeLock()
+        clipBuffer.clear()
         try {
             // Grab one final frame before releasing VirtualDisplay (bounded by 12s flush budget)
             withTimeoutOrNull(FLUSH_BUDGET_MS) {
@@ -1594,7 +1758,7 @@ class LookoutCaptureService : Service() {
                             latestFrameWidth = frame.width,
                             latestFrameHeight = frame.height,
                             latestFramePath = savedPath,
-                            recentFrames = (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                            recentFrames = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
                         )
                     }
                     if (!isLocal) {
@@ -1692,7 +1856,9 @@ class LookoutCaptureService : Service() {
         } catch (t: Throwable) {
             _state.update { it.copy(isCompilingPollActive = false, lastError = t.message) }
         } finally {
+            clipBuffer.clear()
             teardownCaptureResources()
+            releaseWakeLock()
             notifyQuickSettingsTile()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -1702,6 +1868,7 @@ class LookoutCaptureService : Service() {
     private fun teardownCaptureResources() {
         unregisterDisplayRotationListener()
         releaseWakeLock()
+        clipBuffer.clear()
         lastValidScreenFrame = null
         isSingleAppMode = false
         if (usingShizukuMirror) {
@@ -1713,6 +1880,11 @@ class LookoutCaptureService : Service() {
             virtualDisplay = null
             runCatching { imageReader?.close() }
             imageReader = null
+            reusableCropBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+            reusableCropBitmap = null
+            reusableCaptureBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+            reusableCaptureBitmap = null
+            captureJpegStream.reset()
             currentCaptureW = 0
             currentCaptureH = 0
         }
@@ -1750,9 +1922,7 @@ class LookoutCaptureService : Service() {
         ratchet.reset()
         activeToken = null
         _state.value = RecorderUiState()
-        if (TopDotOverlayController.isEnabled(this)) {
-            ensureTopDot().showOrUpdate(_state.value)
-        }
+        syncTopDotIfChanged(_state.value, force = true)
         notifyQuickSettingsTile()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -1760,12 +1930,8 @@ class LookoutCaptureService : Service() {
 
     override fun onDestroy() {
         WakaTimeLoopbackProxy.stop()
-        val overlay = TopDotOverlayController.getInstance(applicationContext)
-        if (TopDotOverlayController.isEnabled(this)) {
-            overlay.showOrUpdate(_state.value)
-        } else {
-            overlay.hide()
-        }
+        runCatching { TopDotOverlayController.getInstance(applicationContext).hide() }
+        lastTopDotSignature = null
         notifyQuickSettingsTile()
         teardownCaptureResources()
         scope.cancel()
@@ -1795,24 +1961,28 @@ class LookoutCaptureService : Service() {
     ): Triple<ByteArray, Int, Int> {
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
             ?: return Triple(rawBytes, 0, 0)
-        if (rotationDegrees == 0 && !mirrorHorizontal) {
-            val w = decoded.width
-            val h = decoded.height
-            decoded.recycle()
-            return Triple(rawBytes, w, h)
+        var rotated: Bitmap? = null
+        return try {
+            if (rotationDegrees == 0 && !mirrorHorizontal) {
+                Triple(rawBytes, decoded.width, decoded.height)
+            } else {
+                val matrix = Matrix().apply {
+                    if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+                    if (mirrorHorizontal) postScale(-1f, 1f)
+                }
+                rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                val out = ByteArrayOutputStream(192 * 1024)
+                rotated.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                Triple(out.toByteArray(), rotated.width, rotated.height)
+            }
+        } finally {
+            if (rotated != null && rotated !== decoded && !rotated.isRecycled) {
+                runCatching { rotated.recycle() }
+            }
+            if (!decoded.isRecycled) {
+                runCatching { decoded.recycle() }
+            }
         }
-        val matrix = Matrix().apply {
-            if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
-            if (mirrorHorizontal) postScale(-1f, 1f)
-        }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-        val out = ByteArrayOutputStream()
-        rotated.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-        val w = rotated.width
-        val h = rotated.height
-        rotated.recycle()
-        return Triple(out.toByteArray(), w, h)
     }
 
     companion object {
@@ -1835,6 +2005,10 @@ class LookoutCaptureService : Service() {
         private const val PREFS_LMK_RECOVERY = "lookout_lmk_recovery"
         private const val KEY_LMK_TOKEN = "active_token"
         private const val KEY_LMK_INTERVAL = "interval_sec"
+        private const val KEY_LMK_MODE = "capture_mode"
+        private const val KEY_LMK_SCREENSHOT_COUNT = "screenshot_count"
+        private const val KEY_LMK_TRACKED_SECONDS = "tracked_seconds"
+        private const val KEY_LMK_CLIPS_MODE = "clips_mode"
         private const val MAX_CAPTURE_LONG_EDGE = 1280
         private const val JPEG_QUALITY = 80
 
@@ -2035,7 +2209,11 @@ class LookoutCaptureService : Service() {
             val intent = Intent(context, LookoutCaptureService::class.java).apply {
                 this.action = action
             }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }.onFailure {
+                runCatching { ContextCompat.startForegroundService(context, intent) }
+            }
         }
     }
 }

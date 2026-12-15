@@ -11,15 +11,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure-JDK localhost WakaTime/Hackatime loopback proxy (`127.0.0.1:47123`).
@@ -31,6 +35,7 @@ object WakaTimeLoopbackProxy {
     const val PORT = 47123
     private const val TOKEN_KEY = "wakatime_loopback_token_v1"
     private const val MAX_BODY_BYTES = 262_144
+    private const val MAX_CONCURRENT_CLIENTS = 8
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -41,6 +46,9 @@ object WakaTimeLoopbackProxy {
     @Volatile
     var isRunning: Boolean = false
         private set
+
+    private val concurrencyLimiter = Semaphore(MAX_CONCURRENT_CLIENTS)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     fun getOrCreateLocalToken(context: Context): String {
         val existing = SecureTokenStore.getString(context, TOKEN_KEY)
@@ -53,46 +61,82 @@ object WakaTimeLoopbackProxy {
     }
 
     fun start(context: Context, scope: CoroutineScope, client: HackatimeClient) {
-        if (isRunning) return
-        val appCtx = context.applicationContext
-        val localToken = getOrCreateLocalToken(appCtx)
-        acceptJob = scope.launch(Dispatchers.IO) {
-            val srv = runCatching {
-                ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
-            }.getOrNull() ?: return@launch
-            serverSocket = srv
+        synchronized(this) {
+            if (isRunning || acceptJob?.isActive == true) return
+            val appCtx = context.applicationContext
+            val localToken = getOrCreateLocalToken(appCtx)
             isRunning = true
-            HackatimeTracker.setProxyRunning(true)
-            try {
-                while (isActive && !srv.isClosed) {
-                    val sock = runCatching { srv.accept() }.getOrNull() ?: break
-                    launch(Dispatchers.IO) {
-                        handleSocket(appCtx, sock, localToken, client)
+            acceptJob = scope.launch(Dispatchers.IO) {
+                val srv = runCatching {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 16)
                     }
+                }.getOrNull()
+                if (srv == null) {
+                    synchronized(this@WakaTimeLoopbackProxy) {
+                        isRunning = false
+                        serverSocket = null
+                    }
+                    HackatimeTracker.setProxyRunning(false)
+                    return@launch
                 }
-            } finally {
-                isRunning = false
-                HackatimeTracker.setProxyRunning(false)
-                runCatching { srv.close() }
-                serverSocket = null
+                synchronized(this@WakaTimeLoopbackProxy) {
+                    if (!isRunning) {
+                        runCatching { srv.close() }
+                        return@launch
+                    }
+                    serverSocket = srv
+                }
+                HackatimeTracker.setProxyRunning(true)
+                try {
+                    while (isActive && !srv.isClosed) {
+                        val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                        activeSockets.add(sock)
+                        launch(Dispatchers.IO) {
+                            try {
+                                concurrencyLimiter.withPermit {
+                                    handleSocket(appCtx, sock, localToken, client, scope)
+                                }
+                            } finally {
+                                activeSockets.remove(sock)
+                                runCatching { sock.close() }
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(this@WakaTimeLoopbackProxy) {
+                        isRunning = false
+                        if (serverSocket === srv) {
+                            serverSocket = null
+                        }
+                    }
+                    HackatimeTracker.setProxyRunning(false)
+                    runCatching { srv.close() }
+                }
             }
         }
     }
 
     fun stop() {
-        isRunning = false
-        HackatimeTracker.setProxyRunning(false)
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        acceptJob?.cancel()
-        acceptJob = null
+        synchronized(this) {
+            isRunning = false
+            HackatimeTracker.setProxyRunning(false)
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            acceptJob?.cancel()
+            acceptJob = null
+            activeSockets.forEach { sock -> runCatching { sock.close() } }
+            activeSockets.clear()
+        }
     }
 
     private suspend fun handleSocket(
         context: Context,
         sock: Socket,
         expectedToken: String,
-        client: HackatimeClient
+        client: HackatimeClient,
+        scope: CoroutineScope
     ) {
         sock.use { s ->
             s.soTimeout = 5_000
@@ -145,6 +189,15 @@ object WakaTimeLoopbackProxy {
                 writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""")
                 return
             }
+
+            if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+                runCatching {
+                    val os = s.getOutputStream()
+                    os.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                    os.flush()
+                }
+            }
+
             val bodyBytes = if (contentLength > 0) readExact(input, contentLength) else ByteArray(0)
             val bodyStr = String(bodyBytes, Charsets.UTF_8).trim()
 
@@ -164,7 +217,7 @@ object WakaTimeLoopbackProxy {
                 }
 
                 method == "POST" && (path.endsWith("/heartbeats") || path.endsWith("/heartbeats.bulk")) -> {
-                    val fallbackProject = HackatimeClient.getProject(context)
+                    val fallbackProject = HackatimeClient.getProject(context).ifBlank { "lookout-android" }
                     val parsed = parseHeartbeats(bodyStr, fallbackProject)
                     if (parsed.isEmpty()) {
                         writeResponse(s, 400, "Bad Request", """{"error":"no heartbeats"}""")
@@ -173,12 +226,6 @@ object WakaTimeLoopbackProxy {
                     val qSize = HackatimeHeartbeatQueue.enqueue(context, parsed)
                     HackatimeTracker.setQueuedCount(qSize)
 
-                    val realApiKey = HackatimeClient.getApiKey(context)
-                    if (realApiKey.isNotBlank()) {
-                        val drain = HackatimeHeartbeatQueue.drain(context, client, realApiKey)
-                        HackatimeTracker.onDrainResult(drain, parsed.last().editor, parsed.last().entity)
-                    }
-
                     val respArr = JSONArray()
                     repeat(parsed.size) {
                         respArr.put(JSONArray().put(JSONObject()).put(201))
@@ -186,6 +233,18 @@ object WakaTimeLoopbackProxy {
                     val code = if (path.endsWith(".bulk")) 201 else 202
                     val statusText = if (code == 201) "Created" else "Accepted"
                     writeResponse(s, code, statusText, JSONObject().put("responses", respArr).toString())
+
+                    val realApiKey = HackatimeClient.getApiKey(context)
+                    if (realApiKey.isNotBlank()) {
+                        val lastEditor = parsed.last().editor
+                        val lastEntity = parsed.last().entity
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                val drain = HackatimeHeartbeatQueue.drain(context, client, realApiKey)
+                                HackatimeTracker.onDrainResult(drain, lastEditor, lastEntity)
+                            }
+                        }
+                    }
                 }
 
                 else -> writeResponse(s, 404, "Not Found", """{"error":"unknown route"}""")

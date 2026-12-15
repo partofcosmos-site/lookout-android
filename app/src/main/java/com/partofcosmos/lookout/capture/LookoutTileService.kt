@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.core.content.ContextCompat
 import com.partofcosmos.lookout.MainActivity
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import com.partofcosmos.lookout.protocol.SessionTimerRatchet
@@ -22,10 +23,16 @@ import kotlinx.coroutines.launch
 class LookoutTileService : TileService() {
 
     private var tileScope: CoroutineScope? = null
+    private var lastTileState: Int = -1
+    private var lastTileStatus: SessionLifecycleStatus? = null
+    private var lastTileSubtitle: String? = null
 
     override fun onStartListening() {
         super.onStartListening()
         tileScope?.cancel()
+        lastTileState = -1
+        lastTileStatus = null
+        lastTileSubtitle = null
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         tileScope = scope
         syncTile()
@@ -47,10 +54,10 @@ class LookoutTileService : TileService() {
         val s = LookoutCaptureService.state.value
         when (s.status) {
             SessionLifecycleStatus.ACTIVE -> {
-                LookoutCaptureService.sendCommand(this, LookoutCaptureService.ACTION_PAUSE)
+                sendCommandSafe(LookoutCaptureService.ACTION_PAUSE)
             }
             SessionLifecycleStatus.PAUSED -> {
-                LookoutCaptureService.sendCommand(this, LookoutCaptureService.ACTION_RESUME)
+                sendCommandSafe(LookoutCaptureService.ACTION_RESUME)
             }
             else -> {
                 val launch = Intent(this, MainActivity::class.java).apply {
@@ -73,31 +80,56 @@ class LookoutTileService : TileService() {
         syncTile()
     }
 
+    private fun sendCommandSafe(action: String) {
+        runCatching {
+            LookoutCaptureService.sendCommand(this, action)
+        }.onFailure {
+            runCatching {
+                val intent = Intent(this, LookoutCaptureService::class.java).apply {
+                    this.action = action
+                }
+                ContextCompat.startForegroundService(this, intent)
+            }
+        }
+    }
+
     private fun syncTile() {
         val tile = qsTile ?: return
         val s = LookoutCaptureService.state.value
+        val desiredState: Int
+        val desiredLabel: String
+        val desiredSubtitle: String
         when (s.status) {
             SessionLifecycleStatus.ACTIVE -> {
-                tile.state = Tile.STATE_ACTIVE
-                tile.label = "REC ${SessionTimerRatchet.formatDuration(s.displaySeconds)}"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "${s.screenshotCount} frames \u00B7 Tap to pause"
-                }
+                desiredState = Tile.STATE_ACTIVE
+                desiredLabel = "REC ${SessionTimerRatchet.formatDuration(s.displaySeconds)}"
+                desiredSubtitle = "${s.screenshotCount} frames \u00B7 Tap to pause"
             }
             SessionLifecycleStatus.PAUSED -> {
-                tile.state = Tile.STATE_INACTIVE
-                tile.label = "Lookout Paused"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "${SessionTimerRatchet.formatDuration(s.displaySeconds)} \u00B7 Tap to resume"
-                }
+                desiredState = Tile.STATE_INACTIVE
+                desiredLabel = "Lookout Paused"
+                desiredSubtitle = "${SessionTimerRatchet.formatDuration(s.displaySeconds)} \u00B7 Tap to resume"
             }
             else -> {
-                tile.state = Tile.STATE_INACTIVE
-                tile.label = "Lookout"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Tap to start timelapse"
-                }
+                desiredState = Tile.STATE_INACTIVE
+                desiredLabel = "Lookout"
+                desiredSubtitle = "Tap to start timelapse"
             }
+        }
+        if (desiredState == lastTileState &&
+            s.status == lastTileStatus &&
+            desiredSubtitle == lastTileSubtitle
+        ) {
+            return
+        }
+        lastTileState = desiredState
+        lastTileStatus = s.status
+        lastTileSubtitle = desiredSubtitle
+
+        tile.state = desiredState
+        tile.label = desiredLabel
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = desiredSubtitle
         }
         tile.updateTile()
     }

@@ -5,8 +5,9 @@ import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
-import java.util.Locale
 import java.nio.file.StandardCopyOption
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class SessionCheckpoint(
     val token: String,
@@ -25,11 +26,35 @@ data class SessionCheckpoint(
 
 /**
  * Durable crash-proof session storage under `filesDir/sessions/<token>/` (immune to OS/Device Care cache wipes)
- * with fsync + atomic rename `session.json` checkpoints for instant recovery after LMK/reboot.
+ * with fsync + atomic rename `session.json` checkpoints (and `.bak` fallback) for instant recovery after LMK/reboot.
  */
 object SessionStorage {
     private const val SESSIONS_DIR = "sessions"
     private const val CHECKPOINT_FILE = "session.json"
+    private const val CHECKPOINT_BACKUP_FILE = "session.json.bak"
+
+    private val dirLocks = ConcurrentHashMap<String, Any>()
+
+    private fun dirLockFor(sessionDir: File): Any {
+        val key = runCatching { sessionDir.canonicalPath }.getOrElse { sessionDir.absolutePath }
+        return dirLocks.computeIfAbsent(key) { Any() }
+    }
+
+    private fun moveAtomically(src: File, dst: File) {
+        runCatching {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        }.onFailure {
+            if (!src.renameTo(dst)) {
+                dst.delete()
+                src.renameTo(dst)
+            }
+        }
+    }
 
     fun sessionsRoot(context: Context): File =
         File(context.applicationContext.filesDir, SESSIONS_DIR).apply { mkdirs() }
@@ -43,6 +68,24 @@ object SessionStorage {
     fun frameFile(sessionDir: File, frameIndex: Int): File =
         File(sessionDir, String.format(Locale.ROOT, "frame_%06d.jpg", frameIndex))
 
+    fun writeFrameAtomic(sessionDir: File, frameIndex: Int, jpegBytes: ByteArray): File {
+        if (!sessionDir.exists()) sessionDir.mkdirs()
+        val target = frameFile(sessionDir, frameIndex)
+        val tmp = File(sessionDir, "${target.name}.tmp")
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(jpegBytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            moveAtomically(tmp, target)
+            return target
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
+
     fun listFramesSorted(sessionDir: File): List<File> {
         val raw = sessionDir.listFiles { f ->
             f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg") && f.length() > 0L
@@ -53,53 +96,60 @@ object SessionStorage {
     }
 
     fun writeCheckpointAtomic(sessionDir: File, cp: SessionCheckpoint) {
-        runCatching {
-            if (!sessionDir.exists()) sessionDir.mkdirs()
-            val obj = JSONObject().apply {
-                put("schemaVersion", 1)
-                put("token", cp.token)
-                put("isLocalMode", cp.isLocalMode)
-                put("clipsMode", cp.clipsMode)
-                put("localIntervalSec", cp.localIntervalSec)
-                put("status", cp.status.raw)
-                put("trackedSeconds", cp.trackedSeconds)
-                put("displaySeconds", cp.displaySeconds)
-                put("screenshotCount", cp.screenshotCount)
-                if (!cp.panelUrl.isNullOrBlank()) put("panelUrl", cp.panelUrl)
-                if (!cp.redirectUrl.isNullOrBlank()) put("redirectUrl", cp.redirectUrl)
-                if (!cp.localMp4Path.isNullOrBlank()) put("localMp4Path", cp.localMp4Path)
-                put("updatedAtMs", cp.updatedAtMs)
-            }
-            val tmp = File(sessionDir, "$CHECKPOINT_FILE.tmp")
-            val target = File(sessionDir, CHECKPOINT_FILE)
-            tmp.outputStream().use { fos ->
-                fos.write(obj.toString().toByteArray(Charsets.UTF_8))
-                fos.flush()
-                runCatching { fos.fd.sync() }
-            }
+        synchronized(dirLockFor(sessionDir)) {
             runCatching {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            }.onFailure {
-                if (!tmp.renameTo(target)) {
-                    target.delete()
-                    tmp.renameTo(target)
+                if (!sessionDir.exists()) sessionDir.mkdirs()
+                val obj = JSONObject().apply {
+                    put("schemaVersion", 1)
+                    put("token", cp.token)
+                    put("isLocalMode", cp.isLocalMode)
+                    put("clipsMode", cp.clipsMode)
+                    put("localIntervalSec", cp.localIntervalSec)
+                    put("status", cp.status.raw)
+                    put("trackedSeconds", cp.trackedSeconds)
+                    put("displaySeconds", cp.displaySeconds)
+                    put("screenshotCount", cp.screenshotCount)
+                    if (!cp.panelUrl.isNullOrBlank()) put("panelUrl", cp.panelUrl)
+                    if (!cp.redirectUrl.isNullOrBlank()) put("redirectUrl", cp.redirectUrl)
+                    if (!cp.localMp4Path.isNullOrBlank()) put("localMp4Path", cp.localMp4Path)
+                    put("updatedAtMs", cp.updatedAtMs)
+                }
+                val tmp = File(sessionDir, "$CHECKPOINT_FILE.tmp")
+                val target = File(sessionDir, CHECKPOINT_FILE)
+                val backup = File(sessionDir, CHECKPOINT_BACKUP_FILE)
+                try {
+                    tmp.outputStream().use { fos ->
+                        fos.write(obj.toString().toByteArray(Charsets.UTF_8))
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                    if (target.exists() && target.length() > 0L) {
+                        runCatching {
+                            Files.copy(
+                                target.toPath(),
+                                backup.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
+                        }
+                    }
+                    moveAtomically(tmp, target)
+                } finally {
+                    if (tmp.exists()) {
+                        runCatching { tmp.delete() }
+                    }
                 }
             }
         }
     }
 
-    fun readCheckpoint(sessionDir: File): SessionCheckpoint? {
-        val target = File(sessionDir, CHECKPOINT_FILE)
-        if (!target.exists()) return null
+    private fun parseCheckpointFile(file: File): SessionCheckpoint? {
+        if (!file.exists() || file.length() == 0L) return null
         return runCatching {
-            val obj = JSONObject(target.readText())
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val token = obj.optString("token")
+            if (token.isBlank()) return@runCatching null
             SessionCheckpoint(
-                token = obj.optString("token"),
+                token = token,
                 isLocalMode = obj.optBoolean("isLocalMode", true),
                 clipsMode = obj.optBoolean("clipsMode", false),
                 localIntervalSec = obj.optInt("localIntervalSec", 5),
@@ -110,9 +160,16 @@ object SessionStorage {
                 panelUrl = obj.optString("panelUrl").takeIf { it.isNotBlank() && it != "null" },
                 redirectUrl = obj.optString("redirectUrl").takeIf { it.isNotBlank() && it != "null" },
                 localMp4Path = obj.optString("localMp4Path").takeIf { it.isNotBlank() && it != "null" },
-                updatedAtMs = obj.optLong("updatedAtMs", target.lastModified())
+                updatedAtMs = obj.optLong("updatedAtMs", file.lastModified())
             )
         }.getOrNull()
+    }
+
+    fun readCheckpoint(sessionDir: File): SessionCheckpoint? {
+        return synchronized(dirLockFor(sessionDir)) {
+            parseCheckpointFile(File(sessionDir, CHECKPOINT_FILE))
+                ?: parseCheckpointFile(File(sessionDir, CHECKPOINT_BACKUP_FILE))
+        }
     }
 
     fun findInterruptedSessions(context: Context): List<Pair<File, SessionCheckpoint>> {
@@ -131,16 +188,22 @@ object SessionStorage {
 
     fun deleteSessionDir(context: Context, token: String) {
         runCatching {
-            sessionDirFor(context, token).deleteRecursively()
+            val dir = File(sessionsRoot(context), sanitizeToken(token))
+            if (dir.exists()) dir.deleteRecursively()
             // Also clean legacy cacheDir path if present
-            File(File(context.applicationContext.cacheDir, "local_sessions"), sanitizeToken(token)).deleteRecursively()
+            val legacy = File(File(context.applicationContext.cacheDir, "local_sessions"), sanitizeToken(token))
+            if (legacy.exists()) legacy.deleteRecursively()
         }
     }
 
     fun deleteFramesOnly(context: Context, token: String) {
         runCatching {
-            val dir = sessionDirFor(context, token)
-            listFramesSorted(dir).forEach { it.delete() }
+            val dir = File(sessionsRoot(context), sanitizeToken(token))
+            if (dir.exists()) {
+                dir.listFiles { f ->
+                    f.isFile && f.name.startsWith("frame_") && f.name.contains(".jpg")
+                }?.forEach { it.delete() }
+            }
             File(File(context.applicationContext.cacheDir, "local_sessions"), "latest_frame.jpg").delete()
         }
     }

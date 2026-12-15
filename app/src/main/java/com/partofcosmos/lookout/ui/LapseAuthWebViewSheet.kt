@@ -6,7 +6,9 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Message
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -31,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,7 +51,8 @@ import androidx.compose.ui.window.DialogProperties
 /**
  * Hardened in-app WebView fallback for Hack Club Lapse / Lookout PKCE pairing & session pages.
  * - MIXED_CONTENT_NEVER_ALLOW, allowFileAccess=false, allowContentAccess=false
- * - Multi-window OAuth popup routing, BackHandler, imePadding(), and full WebView.destroy() cleanup
+ * - Multi-window OAuth popup routing, BackHandler, imePadding(), onRenderProcessGone guard,
+ *   and full AndroidView.onRelease() detach + destroy cleanup
  * - Intercepts lookout://pair and lookout://session natively without losing Android user-gesture tokens
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -67,25 +69,14 @@ fun InAppWebSheet(
     var currentHost by remember(initialUrl) {
         mutableStateOf(runCatching { Uri.parse(initialUrl).host }.getOrNull().orEmpty().ifBlank { "lapse.hackclub.com" })
     }
-    var isLoading by remember { mutableStateOf(true) }
-    var canGoBack by remember { mutableStateOf(false) }
-    var loadError by remember { mutableStateOf<String?>(null) }
-    var handledCallback by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var isLoading by remember(initialUrl) { mutableStateOf(true) }
+    var canGoBack by remember(initialUrl) { mutableStateOf(false) }
+    var loadError by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var handledCallback by remember(initialUrl) { mutableStateOf(false) }
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
 
     BackHandler(enabled = canGoBack) {
-        webViewRef?.goBack()
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef?.apply {
-                stopLoading()
-                loadUrl("about:blank")
-                destroy()
-            }
-            webViewRef = null
-        }
+        webViewHolder[0]?.goBack()
     }
 
     Dialog(
@@ -117,7 +108,7 @@ fun InAppWebSheet(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     TextButton(onClick = {
-                        if (canGoBack) webViewRef?.goBack() else onDismiss()
+                        if (canGoBack) webViewHolder[0]?.goBack() else onDismiss()
                     }) {
                         Text(
                             text = if (canGoBack) "Back" else "Close",
@@ -178,7 +169,7 @@ fun InAppWebSheet(
                         Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = {
                             loadError = null
-                            webViewRef?.reload()
+                            webViewHolder[0]?.reload()
                         }) {
                             Text("Retry", color = Color.White, fontSize = 12.sp)
                         }
@@ -191,7 +182,7 @@ fun InAppWebSheet(
                         .weight(1f),
                     factory = { ctx ->
                         WebView(ctx).apply {
-                            webViewRef = this
+                            webViewHolder[0] = this
                             setBackgroundColor(android.graphics.Color.parseColor("#0B0D12"))
                             val wv = this
                             CookieManager.getInstance().apply {
@@ -201,7 +192,6 @@ fun InAppWebSheet(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
-                                databaseEnabled = true
                                 loadWithOverviewMode = true
                                 useWideViewPort = true
                                 allowFileAccess = false
@@ -329,9 +319,29 @@ fun InAppWebSheet(
                                     isLoading = false
                                     loadError = "TLS certificate verification failed"
                                 }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
+                                    isLoading = false
+                                    loadError = "Browser renderer stopped unexpectedly. Tap Retry or open in Browser."
+                                    return true
+                                }
                             }
                             loadUrl(initialUrl)
                         }
+                    },
+                    onRelease = { wv ->
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        wv.stopLoading()
+                        wv.webChromeClient = null
+                        wv.webViewClient = WebViewClient()
+                        wv.loadUrl("about:blank")
+                        wv.clearHistory()
+                        wv.removeAllViews()
+                        wv.destroy()
+                        if (webViewHolder[0] === wv) webViewHolder[0] = null
                     }
                 )
             }
