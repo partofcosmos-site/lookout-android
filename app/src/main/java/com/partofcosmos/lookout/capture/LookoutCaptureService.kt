@@ -175,8 +175,59 @@ class LookoutCaptureService : Service() {
         }
     }
 
+    private fun saveLmkRecoveryCheckpoint(token: String, intervalSec: Int) {
+        runCatching {
+            getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
+                .putString(KEY_LMK_TOKEN, token)
+                .putInt(KEY_LMK_INTERVAL, intervalSec)
+                .commit()
+        }
+    }
+
+    private fun clearLmkRecoveryCheckpoint() {
+        runCatching {
+            getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
+                .remove(KEY_LMK_TOKEN)
+                .remove(KEY_LMK_INTERVAL)
+                .commit()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            _state.update { cur ->
+                if (cur.recentFrames.isNotEmpty() ||
+                    (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && cur.latestPreviewJpeg != null)
+                ) {
+                    cur.copy(
+                        recentFrames = emptyList(),
+                        latestPreviewJpeg = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) null else cur.latestPreviewJpeg
+                    )
+                } else cur
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        _state.update { it.copy(recentFrames = emptyList(), latestPreviewJpeg = null) }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            // Auto-recover seamlessly if Android lmkd killed the process mid-recording
+            val prefs = getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE)
+            val savedToken = prefs.getString(KEY_LMK_TOKEN, null)
+            val savedInterval = prefs.getInt(KEY_LMK_INTERVAL, 5).coerceIn(2, 60)
+            if (!savedToken.isNullOrBlank()) {
+                localCadenceMs = savedInterval * 1000L
+                startForegroundCompat("Auto-recovered (low RAM) \u00B7 Shizuku", isCamera = false, isPaused = false, useDataSync = true)
+                scope.launch { startShizukuScreenSession(savedToken, savedInterval) }
+                return START_STICKY
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -193,32 +244,54 @@ class LookoutCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (data == null) return START_NOT_STICKY
+                saveLmkRecoveryCheckpoint(token, intervalSec)
                 startForegroundCompat("Recording full screen \u00B7 00:00", isCamera = false, isPaused = false)
                 startScreenSession(token, resultCode, data, intervalSec)
+                return START_STICKY
             }
             ACTION_START_SCREEN_SHIZUKU -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
                 localCadenceMs = intervalSec * 1000L
+                saveLmkRecoveryCheckpoint(token, intervalSec)
                 startForegroundCompat("Recording via Shizuku \u00B7 00:00", isCamera = false, isPaused = false, useDataSync = true)
                 scope.launch { startShizukuScreenSession(token, intervalSec) }
+                return START_STICKY
             }
             ACTION_START_CAMERA -> {
                 val token = intent.getStringExtra(EXTRA_TOKEN) ?: return START_NOT_STICKY
                 val useFront = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, false)
                 val intervalSec = intent.getIntExtra(EXTRA_LOCAL_INTERVAL_SEC, 5).coerceIn(2, 60)
                 localCadenceMs = intervalSec * 1000L
+                saveLmkRecoveryCheckpoint(token, intervalSec)
                 startForegroundCompat("Recording camera \u00B7 00:00", isCamera = true, isPaused = false)
                 startCameraSession(token, useFront, intervalSec)
+                return START_STICKY
             }
             ACTION_PAUSE -> scope.launch { pauseActiveSession() }
             ACTION_RESUME -> scope.launch { resumeActiveSession() }
-            ACTION_STOP -> scope.launch { stopActiveSession(openEditHold = false) }
-            ACTION_STOP_AND_EDIT -> scope.launch { stopActiveSession(openEditHold = true) }
-            ACTION_DISCARD -> scope.launch { discardActiveSession() }
+            ACTION_STOP -> {
+                clearLmkRecoveryCheckpoint()
+                scope.launch { stopActiveSession(openEditHold = false) }
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_AND_EDIT -> {
+                clearLmkRecoveryCheckpoint()
+                scope.launch { stopActiveSession(openEditHold = true) }
+                return START_NOT_STICKY
+            }
+            ACTION_DISCARD -> {
+                clearLmkRecoveryCheckpoint()
+                scope.launch { discardActiveSession() }
+                return START_NOT_STICKY
+            }
             ACTION_SYNC_TOP_DOT -> { ensureTopDot().showOrUpdate(_state.value) }
         }
-        return START_NOT_STICKY
+        return if (_state.value.status == SessionLifecycleStatus.ACTIVE || _state.value.status == SessionLifecycleStatus.PAUSED) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
     }
 
     private fun notifyQuickSettingsTile() {
@@ -440,7 +513,7 @@ class LookoutCaptureService : Service() {
         synchronized(captureLock) {
             if (newW == currentCaptureW && newH == currentCaptureH) return false
             val oldReader = imageReader
-            val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 3)
+            val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2)
             runCatching {
                 vd.surface = null
                 vd.resize(newW, newH, newDpi)
@@ -514,7 +587,7 @@ class LookoutCaptureService : Service() {
                     val vd = virtualDisplay ?: return
                     if (newW == currentCaptureW && newH == currentCaptureH) return
                     val oldReader = imageReader
-                    val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 3)
+                    val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2)
                     runCatching {
                         vd.surface = null
                         vd.resize(newW, newH, currentCaptureDpi.coerceAtLeast(160))
@@ -607,7 +680,7 @@ class LookoutCaptureService : Service() {
             currentCaptureW = targetW
             currentCaptureH = targetH
             currentCaptureDpi = densityDpi
-            imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 3)
+            imageReader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2)
             virtualDisplay = projection.createVirtualDisplay(
                 "LookoutFullScreen",
                 targetW,
@@ -1758,7 +1831,10 @@ class LookoutCaptureService : Service() {
         }
         private const val CHANNEL_ID = "lookout_capture_channel"
         private const val NOTIFICATION_ID = 4042
-        private const val MAX_FILMSTRIP_FRAMES = 12
+        private const val MAX_FILMSTRIP_FRAMES = 6
+        private const val PREFS_LMK_RECOVERY = "lookout_lmk_recovery"
+        private const val KEY_LMK_TOKEN = "active_token"
+        private const val KEY_LMK_INTERVAL = "interval_sec"
         private const val MAX_CAPTURE_LONG_EDGE = 1280
         private const val JPEG_QUALITY = 80
 

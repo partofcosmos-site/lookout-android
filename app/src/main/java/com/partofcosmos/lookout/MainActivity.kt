@@ -1411,9 +1411,23 @@ private fun RecordScreen(
             state.recentFrames[inspectedFrameIdx]
         } else state.latestPreviewJpeg
     }
-    val previewBmp = remember(activeBytes) {
-        activeBytes?.let { b -> runCatching { BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap() }.getOrNull() }
+    val previewBmpState by produceState<ImageBitmap?>(initialValue = null, key1 = activeBytes) {
+        val bytes = activeBytes
+        if (bytes == null) {
+            value = null
+        } else {
+            value = withContext(Dispatchers.Default) {
+                runCatching {
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = 2
+                        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                }.getOrNull()
+            }
+        }
     }
+    val previewBmp = previewBmpState
 
     Column(
         modifier = Modifier
@@ -2780,9 +2794,18 @@ private fun FrameLightboxDialog(
     var panOffset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
 
     val activeBytes = frames[currentIndex]
-    val activeBmp = remember(activeBytes) {
-        runCatching { BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size)?.asImageBitmap() }.getOrNull()
+    val activeBmpState by produceState<ImageBitmap?>(initialValue = null, key1 = activeBytes) {
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 2
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, opts)?.asImageBitmap()
+            }.getOrNull()
+        }
     }
+    val activeBmp = activeBmpState
 
     Dialog(
         onDismissRequest = onDismiss,

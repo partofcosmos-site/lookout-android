@@ -104,19 +104,44 @@ class LapsePanelClient(
             .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
-        http.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val errMsg = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
-                throw IOException(errMsg.ifBlank { "Publish failed (HTTP ${resp.code})" })
+        var lastErr: IOException? = null
+        for (attempt in 1..2) {
+            try {
+                http.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val parsed = runCatching {
+                            val j = JSONObject(body)
+                            listOf("error", "message", "detail")
+                                .map { j.optString(it).trim() }
+                                .firstOrNull { it.isNotBlank() && it != "null" }
+                                .orEmpty()
+                        }.getOrNull().orEmpty()
+                        val msg = parsed.ifBlank { "Publish failed (HTTP ${resp.code})" }
+                        if (resp.code in listOf(502, 503, 504) && attempt == 1) {
+                            lastErr = IOException(msg)
+                            kotlinx.coroutines.delay(1_200L)
+                            return@use
+                        }
+                        throw IOException(msg)
+                    }
+                    val json = JSONObject(body)
+                    return@withContext LapsePublishResult(
+                        published = json.optBoolean("published", false),
+                        timelapseId = json.optString("timelapseId").takeIf { it.isNotBlank() && it != "null" },
+                        url = json.optString("url").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                }
+            } catch (e: IOException) {
+                lastErr = e
+                if (attempt == 1 && (e.message?.contains("HTTP 4") != true)) {
+                    kotlinx.coroutines.delay(1_200L)
+                } else {
+                    throw e
+                }
             }
-            val json = JSONObject(body)
-            LapsePublishResult(
-                published = json.optBoolean("published", false),
-                timelapseId = json.optString("timelapseId").takeIf { it.isNotBlank() && it != "null" },
-                url = json.optString("url").takeIf { it.isNotBlank() && it != "null" }
-            )
         }
+        throw (lastErr ?: IOException("Publish failed"))
     }
 
     companion object {

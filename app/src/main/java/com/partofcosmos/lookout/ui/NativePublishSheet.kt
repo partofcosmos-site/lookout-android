@@ -450,7 +450,57 @@ fun NativePublishDialog(
                         }
                     }
 
-                    val finalProject = (matchedExisting ?: trimmedProject).takeIf { it.isNotBlank() }
+                    val sanitizedNewProject = trimmedProject
+                        .replace(Regex("[\\p{Cntrl}]+"), "")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                    val finalProject = if (hackatimeLinked) {
+                        (matchedExisting ?: sanitizedNewProject).takeIf { it.isNotBlank() }
+                    } else null
+
+                    errorMsg?.let { err ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0x2AE53935),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(err, color = Color(0xFFFF8A80), fontSize = 12.sp)
+                                if (finalProject != null && matchedExisting == null && !isSubmitting) {
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                isSubmitting = true
+                                                errorMsg = null
+                                                runCatching {
+                                                    client.publishTimelapse(
+                                                        panelToken = activePanelToken,
+                                                        name = title.trim(),
+                                                        description = description.trim(),
+                                                        visibility = visibility,
+                                                        hackatimeProject = null
+                                                    )
+                                                }.onSuccess { res ->
+                                                    publishResult = res
+                                                    onPublished(res)
+                                                }.onFailure { e2 ->
+                                                    errorMsg = e2.message ?: "Publish failed"
+                                                }
+                                                isSubmitting = false
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Publish Now Without New Project", color = Color(0xFFF3F4F6), fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     Button(
                         enabled = !isSubmitting && !draftMissingPermanently && title.trim().length >= 2,
