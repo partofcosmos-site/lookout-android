@@ -4,10 +4,13 @@ import android.content.Context
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.min
 
 data class SessionCheckpoint(
     val token: String,
@@ -35,26 +38,78 @@ object SessionStorage {
 
     private val dirLocks = ConcurrentHashMap<String, Any>()
 
-    private fun dirLockFor(sessionDir: File): Any {
-        val key = runCatching { sessionDir.canonicalPath }.getOrElse { sessionDir.absolutePath }
-        return dirLocks.computeIfAbsent(key) { Any() }
-    }
+    private fun dirLockKey(sessionDir: File): String =
+        runCatching { sessionDir.canonicalPath }.getOrElse { sessionDir.absolutePath }
 
-    private fun moveAtomically(src: File, dst: File) {
-        runCatching {
+    private fun dirLockFor(sessionDir: File): Any =
+        dirLocks.computeIfAbsent(dirLockKey(sessionDir)) { Any() }
+
+    private fun moveAtomically(src: File, dst: File): Boolean {
+        val atomicMoved = runCatching {
             Files.move(
                 src.toPath(),
                 dst.toPath(),
                 StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE
             )
-        }.onFailure {
-            if (!src.renameTo(dst)) {
-                dst.delete()
-                src.renameTo(dst)
-            }
+            true
+        }.getOrDefault(false)
+        if (atomicMoved) return true
+
+        val replaceMoved = runCatching {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+            true
+        }.getOrDefault(false)
+        if (replaceMoved) return true
+
+        if (src.renameTo(dst)) return true
+
+        // Safe backup-and-swap fallback: never delete dst without a backup to restore on failure.
+        val parent = dst.parentFile ?: return false
+        val swapBak = File(parent, "${dst.name}.swap")
+        val hadDst = dst.exists()
+        if (hadDst) {
+            if (swapBak.exists()) swapBak.delete()
+            if (!dst.renameTo(swapBak)) return false
+        }
+        return if (src.renameTo(dst)) {
+            if (swapBak.exists()) runCatching { swapBak.delete() }
+            true
+        } else {
+            if (hadDst && swapBak.exists()) runCatching { swapBak.renameTo(dst) }
+            false
         }
     }
+
+    private fun isValidJpegFile(file: File): Boolean {
+        val len = file.length()
+        if (len < 4L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val b0 = raf.read()
+                val b1 = raf.read()
+                if (b0 != 0xFF || b1 != 0xD8) return@use false
+
+                val tailLen = min(len, 16L).toInt()
+                val tail = ByteArray(tailLen)
+                raf.seek(len - tailLen)
+                raf.readFully(tail)
+                for (i in tailLen - 2 downTo 0) {
+                    if ((tail[i].toInt() and 0xFF) == 0xFF && (tail[i + 1].toInt() and 0xFF) == 0xD9) {
+                        return@use true
+                    }
+                }
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun parseFrameIndex(file: File): Int? =
+        file.name.removePrefix("frame_").removeSuffix(".jpg").toIntOrNull()
 
     fun sessionsRoot(context: Context): File =
         File(context.applicationContext.filesDir, SESSIONS_DIR).apply { mkdirs() }
@@ -78,21 +133,22 @@ object SessionStorage {
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            moveAtomically(tmp, target)
+            if (!moveAtomically(tmp, target)) {
+                throw IOException("Atomic move failed for ${target.name}")
+            }
             return target
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw t
+        } finally {
+            if (tmp.exists()) {
+                runCatching { tmp.delete() }
+            }
         }
     }
 
     fun listFramesSorted(sessionDir: File): List<File> {
         val raw = sessionDir.listFiles { f ->
-            f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg") && f.length() > 0L
+            f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg") && isValidJpegFile(f)
         }?.toList().orEmpty()
-        return raw.sortedBy { f ->
-            f.name.removePrefix("frame_").removeSuffix(".jpg").toIntOrNull() ?: Int.MAX_VALUE
-        }
+        return raw.sortedBy { f -> parseFrameIndex(f) ?: Int.MAX_VALUE }
     }
 
     fun writeCheckpointAtomic(sessionDir: File, cp: SessionCheckpoint) {
@@ -117,6 +173,7 @@ object SessionStorage {
                 val tmp = File(sessionDir, "$CHECKPOINT_FILE.tmp")
                 val target = File(sessionDir, CHECKPOINT_FILE)
                 val backup = File(sessionDir, CHECKPOINT_BACKUP_FILE)
+                val backupTmp = File(sessionDir, "$CHECKPOINT_BACKUP_FILE.tmp")
                 try {
                     tmp.outputStream().use { fos ->
                         fos.write(obj.toString().toByteArray(Charsets.UTF_8))
@@ -127,16 +184,16 @@ object SessionStorage {
                         runCatching {
                             Files.copy(
                                 target.toPath(),
-                                backup.toPath(),
+                                backupTmp.toPath(),
                                 StandardCopyOption.REPLACE_EXISTING
                             )
+                            moveAtomically(backupTmp, backup)
                         }
                     }
                     moveAtomically(tmp, target)
                 } finally {
-                    if (tmp.exists()) {
-                        runCatching { tmp.delete() }
-                    }
+                    if (tmp.exists()) runCatching { tmp.delete() }
+                    if (backupTmp.exists()) runCatching { backupTmp.delete() }
                 }
             }
         }
@@ -180,7 +237,9 @@ object SessionStorage {
             if (cp.status == SessionLifecycleStatus.ACTIVE || cp.status == SessionLifecycleStatus.PAUSED) {
                 val frames = listFramesSorted(dir)
                 if (frames.isNotEmpty()) {
-                    dir to cp.copy(screenshotCount = maxOf(cp.screenshotCount, frames.size))
+                    val maxIndex = frames.mapNotNull { parseFrameIndex(it) }.maxOrNull() ?: 0
+                    val nextCount = maxOf(cp.screenshotCount, frames.size, maxIndex)
+                    dir to cp.copy(screenshotCount = nextCount)
                 } else null
             } else null
         }.sortedByDescending { it.second.updatedAtMs }
@@ -189,7 +248,9 @@ object SessionStorage {
     fun deleteSessionDir(context: Context, token: String) {
         runCatching {
             val dir = File(sessionsRoot(context), sanitizeToken(token))
+            val lockKey = dirLockKey(dir)
             if (dir.exists()) dir.deleteRecursively()
+            dirLocks.remove(lockKey)
             // Also clean legacy cacheDir path if present
             val legacy = File(File(context.applicationContext.cacheDir, "local_sessions"), sanitizeToken(token))
             if (legacy.exists()) legacy.deleteRecursively()
@@ -201,10 +262,9 @@ object SessionStorage {
             val dir = File(sessionsRoot(context), sanitizeToken(token))
             if (dir.exists()) {
                 dir.listFiles { f ->
-                    f.isFile && f.name.startsWith("frame_") && f.name.contains(".jpg")
+                    f.isFile && f.name.startsWith("frame_") && (f.name.endsWith(".jpg") || f.name.endsWith(".jpg.tmp"))
                 }?.forEach { it.delete() }
             }
-            File(File(context.applicationContext.cacheDir, "local_sessions"), "latest_frame.jpg").delete()
         }
     }
 }

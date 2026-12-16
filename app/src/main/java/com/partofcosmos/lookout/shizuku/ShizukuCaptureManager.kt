@@ -26,6 +26,8 @@ object ShizukuCaptureManager {
     private var imageReader: ImageReader? = null
     private var reusableBitmap: Bitmap? = null
     private var reusableCroppedBitmap: Bitmap? = null
+    private var cropCanvas: Canvas? = null
+    private val cropRect = Rect()
 
     @Volatile
     var isConnected: Boolean = false
@@ -129,12 +131,20 @@ object ShizukuCaptureManager {
         synchronized(mirrorLock) {
             val old = imageReader
             val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            val ok = runCatching {
+            val resizedInPlace = runCatching {
                 svc.setSurface(null)
                 svc.resizeMirroring(width, height, densityDpi.coerceAtLeast(160))
                 svc.setSurface(next.surface)
                 true
             }.getOrDefault(false)
+            val ok = if (resizedInPlace) {
+                true
+            } else {
+                // Fallback: recreate the VirtualDisplay with the new dimensions so dead surfaces never freeze on STATIC_HOLD
+                runCatching {
+                    svc.startMirroring(width, height, Display.DEFAULT_DISPLAY, next.surface)
+                }.getOrDefault(false)
+            }
             if (!ok) {
                 runCatching { next.close() }
                 return null
@@ -148,7 +158,7 @@ object ShizukuCaptureManager {
     /**
      * Zero-churn capture helper: reuses internal native Bitmap buffers under [mirrorLock]
      * so callers (like LookoutCaptureService) don't allocate/recycle multi-MB Bitmaps every frame.
-     * Callers MUST NOT recycle the Bitmap passed to [block].
+     * Callers MUST NOT recycle the Bitmap passed to [block] or acquire external locks inside [block].
      */
     fun <T> withLatestBitmap(block: (Bitmap) -> T): T? {
         synchronized(mirrorLock) {
@@ -167,12 +177,9 @@ object ShizukuCaptureManager {
                     full
                 } else {
                     val cropped = obtainReusableCroppedBitmapLocked(image.width, image.height)
-                    Canvas(cropped).drawBitmap(
-                        full,
-                        Rect(0, 0, image.width, image.height),
-                        Rect(0, 0, image.width, image.height),
-                        null
-                    )
+                    val canvas = cropCanvas ?: Canvas(cropped).also { cropCanvas = it }
+                    cropRect.set(0, 0, image.width, image.height)
+                    canvas.drawBitmap(full, cropRect, cropRect, null)
                     cropped
                 }
                 block(target)
@@ -251,10 +258,12 @@ object ShizukuCaptureManager {
         }
         return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
             reusableCroppedBitmap = it
+            cropCanvas = Canvas(it)
         }
     }
 
     private fun recycleReusableBitmapsLocked() {
+        cropCanvas = null
         reusableCroppedBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
         reusableCroppedBitmap = null
         reusableBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }

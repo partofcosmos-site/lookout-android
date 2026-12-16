@@ -30,7 +30,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -163,7 +167,7 @@ import com.partofcosmos.lookout.ui.OnboardingScreen
 import com.partofcosmos.lookout.update.GitHubAutoUpdater
 import com.partofcosmos.lookout.update.ReleaseUpdate
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -280,9 +284,9 @@ private val FALLBACK_LAPSE = LookoutProgram(
 
 class MainActivity : ComponentActivity() {
 
-    private val incomingTokenFlow = MutableStateFlow("")
-    private val incomingPairCallbackFlow = MutableStateFlow("")
-    private val incomingOverlayActionFlow = MutableStateFlow("")
+    private val incomingTokenFlow = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
+    private val incomingPairCallbackFlow = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
+    private val incomingOverlayActionFlow = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -327,14 +331,14 @@ class MainActivity : ComponentActivity() {
         if (!overlayAction.isNullOrBlank()) {
             Log.d("LookoutOverlay", "MainActivity received EXTRA_OVERLAY_ACTION=$overlayAction")
             intent.removeExtra(TopDotOverlayController.EXTRA_OVERLAY_ACTION)
-            incomingOverlayActionFlow.value = "$overlayAction:${System.nanoTime()}"
+            incomingOverlayActionFlow.tryEmit("$overlayAction:${System.nanoTime()}")
         }
         val raw = intent?.data?.toString() ?: return
         if (ProgramPairingManager.parsePairCallback(raw) != null) {
-            incomingPairCallbackFlow.value = raw
+            incomingPairCallbackFlow.tryEmit(raw)
             return
         }
-        LookoutApiClient.extractToken(raw)?.let { incomingTokenFlow.value = it }
+        LookoutApiClient.extractToken(raw)?.let { incomingTokenFlow.tryEmit(it) }
     }
 }
 
@@ -355,9 +359,9 @@ private fun drawableToBitmap(drawable: Drawable): ImageBitmap? {
 
 @Composable
 private fun LookoutAppRoot(
-    incomingTokenFlow: MutableStateFlow<String>,
-    incomingPairCallbackFlow: MutableStateFlow<String>,
-    incomingOverlayActionFlow: MutableStateFlow<String>
+    incomingTokenFlow: MutableSharedFlow<String>,
+    incomingPairCallbackFlow: MutableSharedFlow<String>,
+    incomingOverlayActionFlow: MutableSharedFlow<String>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -368,9 +372,6 @@ private fun LookoutAppRoot(
     val topDotController = remember { TopDotOverlayController.getInstance(context.applicationContext) }
 
     val state by LookoutCaptureService.state.collectAsState()
-    val incomingToken by incomingTokenFlow.collectAsState()
-    val incomingPair by incomingPairCallbackFlow.collectAsState()
-    val incomingOverlayAction by incomingOverlayActionFlow.collectAsState()
 
     val uiPrefs = remember { context.getSharedPreferences("lookout_ui_prefs", Context.MODE_PRIVATE) }
     var activeTab by remember { mutableStateOf(MainTab.RECORD) }
@@ -383,6 +384,10 @@ private fun LookoutAppRoot(
     var linkedPrograms by remember { mutableStateOf<List<LinkedProgram>>(emptyList()) }
     var savedSessions by remember { mutableStateOf<List<SavedSession>>(emptyList()) }
     var shizukuReady by remember { mutableStateOf(false) }
+    var shizukuRunning by remember { mutableStateOf(false) }
+    var libraryFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+    val recordThumbCache = remember { LruCache<Int, ImageBitmap>(24) }
+    val libraryThumbCache = remember { LruCache<String, ImageBitmap>(32) }
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var appSearch by remember { mutableStateOf("") }
     var manualInput by remember { mutableStateOf("") }
@@ -403,14 +408,46 @@ private fun LookoutAppRoot(
     var pendingToken by remember { mutableStateOf<String?>(null) }
     var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
     var inspectedFrameIdx by remember { mutableStateOf<Int?>(null) }
-    var toastMsg by remember { mutableStateOf<String?>(null) }
+    var toastState by remember { mutableStateOf<Pair<String, Long>?>(null) }
+    val toastMsg = toastState?.first
     var editorTarget by remember { mutableStateOf<VideoEditorTarget?>(null) }
     var pendingEditToken by remember { mutableStateOf<String?>(null) }
     var activeLegalDoc by remember { mutableStateOf<LegalDocument?>(null) }
-    LaunchedEffect(toastMsg) {
-        if (toastMsg != null) {
+    LaunchedEffect(toastState) {
+        val current = toastState
+        if (current != null) {
             kotlinx.coroutines.delay(3200L)
-            toastMsg = null
+            if (toastState == current) toastState = null
+        }
+    }
+    DisposableEffect(context) {
+        val owner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    LookoutCaptureService.setUiForeground(true)
+                    val canOverlay = Settings.canDrawOverlays(context)
+                    hasOverlayPerm = canOverlay
+                    topDotEnabled = TopDotOverlayController.isEnabled(context) && canOverlay
+                    scope.launch(Dispatchers.IO) {
+                        val ready = runCatching { ShizukuCaptureManager.isAvailableAndGranted() }.getOrDefault(false)
+                        val running = runCatching { ShizukuCaptureManager.isShizukuRunning() }.getOrDefault(false)
+                        withContext(Dispatchers.Main) {
+                            shizukuReady = ready
+                            shizukuRunning = running
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    LookoutCaptureService.setUiForeground(false)
+                }
+                else -> Unit
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose {
+            owner?.lifecycle?.removeObserver(observer)
+            LookoutCaptureService.setUiForeground(false)
         }
     }
     LaunchedEffect(state.status, state.token, state.editHoldUntil, state.localMp4Path, pendingEditToken) {
@@ -435,6 +472,7 @@ private fun LookoutAppRoot(
     var playerData by remember { mutableStateOf<Triple<String, Uri, File?>?>(null) }
     var playerPublishMeta by remember { mutableStateOf<Triple<String?, String?, String?>?>(null) }
     var showDiscardDialog by remember { mutableStateOf(false) }
+    var showDisconnectLapseDialog by remember { mutableStateOf(false) }
     var showHackatimeDialog by remember { mutableStateOf(false) }
     val hackatimeLive by HackatimeTracker.liveState.collectAsState()
     val hackatimeConnected = remember(showHackatimeDialog, hackatimeLive) {
@@ -448,7 +486,23 @@ private fun LookoutAppRoot(
     val isLiveOrPaused = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
 
     fun showToast(msg: String) {
-        toastMsg = msg
+        toastState = msg to System.nanoTime()
+    }
+
+    fun watchSavedSession(s: SavedSession) {
+        val v = s.videoUrl ?: return
+        playerPublishMeta = Triple(s.token, s.panelUrl, s.redirectUrl)
+        if (v.startsWith("http")) {
+            playerData = Triple(s.programName, Uri.parse(v), null)
+        } else {
+            val f = File(v)
+            if (f.exists() && f.length() > 0L) {
+                playerData = Triple(s.programName, Uri.fromFile(f), f)
+            } else {
+                playerPublishMeta = null
+                showToast("Local file no longer exists")
+            }
+        }
     }
 
     fun copyText(label: String, text: String) {
@@ -602,11 +656,13 @@ private fun LookoutAppRoot(
                     inspectedFrameIdx = null
                     LookoutCaptureService.clearSession(context)
                     LookoutCaptureService.updateFromExternalSession(res.sessionToken, res.sessionInfo)
-                    savedSessions = historyStore.upsert(res.sessionToken, primaryProgram.displayName, res.sessionInfo)
+                    savedSessions = withContext(Dispatchers.IO) {
+                        historyStore.upsert(res.sessionToken, primaryProgram.displayName, res.sessionInfo)
+                    }
                     launchCapture(res.sessionToken, launchPkg)
                 }
                 is InstantStartResult.NeedsRePair -> {
-                    linkedPrograms = pairingManager.getLinkedPrograms()
+                    linkedPrograms = withContext(Dispatchers.IO) { pairingManager.getLinkedPrograms() }
                     beginPairing(primaryProgram)
                 }
                 is InstantStartResult.Failed -> showToast(res.message)
@@ -622,19 +678,23 @@ private fun LookoutAppRoot(
 
     fun discardCurrentSession() {
         val tok = state.token
-        if (isLiveOrPaused) {
+        val wasLive = isLiveOrPaused
+        if (wasLive) {
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_DISCARD)
         } else {
-            if (tok.isNotBlank()) {
-                com.partofcosmos.lookout.capture.SessionStorage.deleteSessionDir(context, tok)
-            }
             LookoutCaptureService.clearSession(context)
-        }
-        if (tok.isNotBlank()) {
-            savedSessions = historyStore.remove(tok)
         }
         inspectedFrameIdx = null
         showToast("Session discarded")
+        if (tok.isNotBlank()) {
+            scope.launch {
+                val updated = withContext(Dispatchers.IO) {
+                    if (!wasLive) SessionStorage.deleteSessionDir(context, tok)
+                    historyStore.remove(tok)
+                }
+                savedSessions = updated
+            }
+        }
     }
 
     // Boot tasks
@@ -646,12 +706,47 @@ private fun LookoutAppRoot(
         }
         launch(Dispatchers.IO) {
             val loadedLinks = runCatching { pairingManager.getLinkedPrograms() }.getOrDefault(emptyList())
-            val loadedSessions = runCatching { historyStore.list() }.getOrDefault(emptyList())
+            val rawLoaded = runCatching { historyStore.list() }.getOrDefault(emptyList())
+            val liveState = LookoutCaptureService.state.value
+            val liveIsActive = liveState.status == SessionLifecycleStatus.ACTIVE ||
+                liveState.status == SessionLifecycleStatus.PAUSED ||
+                liveState.status == SessionLifecycleStatus.COMPILING
+            val activeTok = if (liveIsActive) liveState.token else ""
+            var reconciled = rawLoaded
+            rawLoaded.forEach { s ->
+                val isStaleLive = (s.status == SessionLifecycleStatus.ACTIVE ||
+                    s.status == SessionLifecycleStatus.PAUSED ||
+                    s.status == SessionLifecycleStatus.PENDING) && s.token != activeTok
+                if (isStaleLive) {
+                    reconciled = historyStore.upsert(
+                        token = s.token,
+                        programName = s.programName,
+                        info = SessionInfo(
+                            status = SessionLifecycleStatus.STOPPED,
+                            trackedSeconds = s.trackedSeconds,
+                            screenshotCount = s.screenshotCount,
+                            videoUrl = s.videoUrl,
+                            redirectUrl = s.redirectUrl,
+                            panelUrl = s.panelUrl
+                        )
+                    )
+                }
+            }
             val shizukuOk = runCatching { ShizukuCaptureManager.isAvailableAndGranted() }.getOrDefault(false)
+            val shizukuUp = runCatching { ShizukuCaptureManager.isShizukuRunning() }.getOrDefault(false)
             withContext(Dispatchers.Main) {
                 if (linkedPrograms.isEmpty() && loadedLinks.isNotEmpty()) linkedPrograms = loadedLinks
-                if (savedSessions.isEmpty() && loadedSessions.isNotEmpty()) savedSessions = loadedSessions
+                val byToken = linkedMapOf<String, SavedSession>()
+                savedSessions.forEach { byToken[it.token] = it }
+                reconciled.forEach { loaded ->
+                    val existing = byToken[loaded.token]
+                    if (existing == null || loaded.updatedAtMs > existing.updatedAtMs) {
+                        byToken[loaded.token] = loaded
+                    }
+                }
+                savedSessions = byToken.values.sortedByDescending { it.updatedAtMs }
                 shizukuReady = shizukuOk
+                shizukuRunning = shizukuUp
             }
         }
         launch {
@@ -708,14 +803,51 @@ private fun LookoutAppRoot(
         }
     }
 
-    // Handle PKCE pair callback
-    LaunchedEffect(incomingPair) {
-        if (incomingPair.isNotBlank()) {
-            incomingPairCallbackFlow.value = ""
+    // Reconcile any stale ACTIVE/PAUSED sessions whenever recorder is IDLE or finished
+    LaunchedEffect(state.status, state.token) {
+        val isTerminalOrIdle = state.status == SessionLifecycleStatus.IDLE ||
+            state.status == SessionLifecycleStatus.COMPLETE ||
+            state.status == SessionLifecycleStatus.STOPPED ||
+            state.status == SessionLifecycleStatus.FAILED
+        if (isTerminalOrIdle) {
+            val stale = savedSessions.filter {
+                it.status == SessionLifecycleStatus.ACTIVE ||
+                    it.status == SessionLifecycleStatus.PAUSED ||
+                    it.status == SessionLifecycleStatus.PENDING
+            }
+            if (stale.isNotEmpty()) {
+                val updated = withContext(Dispatchers.IO) {
+                    var latest = historyStore.list()
+                    stale.forEach { s ->
+                        latest = historyStore.upsert(
+                            token = s.token,
+                            programName = s.programName,
+                            info = SessionInfo(
+                                status = SessionLifecycleStatus.STOPPED,
+                                trackedSeconds = s.trackedSeconds,
+                                screenshotCount = s.screenshotCount,
+                                videoUrl = s.videoUrl,
+                                redirectUrl = s.redirectUrl,
+                                panelUrl = s.panelUrl
+                            )
+                        )
+                    }
+                    latest
+                }
+                savedSessions = updated
+            }
+        }
+    }
+
+    // Handle PKCE pair callback without self-cancellation
+    LaunchedEffect(Unit) {
+        incomingPairCallbackFlow.collect { rawPair ->
+            incomingPairCallbackFlow.resetReplayCache()
+            if (rawPair.isBlank()) return@collect
             isBusy = true
-            pairingManager.completePairing(incomingPair)
+            pairingManager.completePairing(rawPair)
                 .onSuccess { linked ->
-                    linkedPrograms = pairingManager.getLinkedPrograms()
+                    linkedPrograms = withContext(Dispatchers.IO) { pairingManager.getLinkedPrograms() }
                     webSheet = null
                     showToast("Connected to ${linked.displayName}")
                 }
@@ -724,26 +856,29 @@ private fun LookoutAppRoot(
         }
     }
 
-    // Handle deep-linked session token
-    LaunchedEffect(incomingToken) {
-        if (incomingToken.isNotBlank()) {
-            val tok = incomingToken
-            incomingTokenFlow.value = ""
+    // Handle deep-linked session token without self-cancellation
+    LaunchedEffect(Unit) {
+        incomingTokenFlow.collect { tok ->
+            incomingTokenFlow.resetReplayCache()
+            if (tok.isBlank()) return@collect
             activeTab = MainTab.RECORD
             runCatching { api.getSession(tok) }
                 .onSuccess { info ->
                     LookoutCaptureService.updateFromExternalSession(tok, info)
-                    savedSessions = historyStore.upsert(tok, "Lapse", info)
+                    savedSessions = withContext(Dispatchers.IO) {
+                        historyStore.upsert(tok, "Lapse", info)
+                    }
                     showToast("Session loaded")
                 }
         }
     }
 
-    // Handle floating bar Rec / App actions
-    LaunchedEffect(incomingOverlayAction) {
-        if (incomingOverlayAction.isNotBlank()) {
-            val action = incomingOverlayAction.substringBefore(":")
-            incomingOverlayActionFlow.value = ""
+    // Handle floating bar Rec / App actions without self-cancellation
+    LaunchedEffect(Unit) {
+        incomingOverlayActionFlow.collect { rawAction ->
+            incomingOverlayActionFlow.resetReplayCache()
+            if (rawAction.isBlank()) return@collect
+            val action = rawAction.substringBefore(":")
             Log.d("LookoutOverlay", "LookoutAppRoot executing overlay action=$action onboardingDone=$onboardingDone isLiveOrPaused=$isLiveOrPaused")
             if (!onboardingDone) {
                 uiPrefs.edit().putBoolean("onboarding_done", true).apply()
@@ -752,7 +887,7 @@ private fun LookoutAppRoot(
             activeTab = MainTab.RECORD
             when (action) {
                 TopDotOverlayController.OVERLAY_ACTION_START_RECORD -> {
-                    if (!isLiveOrPaused && !isBusy) {
+                    if (!isLiveOrPaused && !isBusy && state.status != SessionLifecycleStatus.COMPILING) {
                         if (recordToCloud && isLinked) {
                             startCloudSession()
                         } else {
@@ -788,17 +923,43 @@ private fun LookoutAppRoot(
         )
     }
 
+    if (showDisconnectLapseDialog) {
+        AlertDialog(
+            onDismissRequest = { showDisconnectLapseDialog = false },
+            containerColor = CalmTheme.Surface,
+            shape = RoundedCornerShape(16.dp),
+            title = { Text("Disconnect Hack Club Lapse?", color = CalmTheme.InkPrimary, fontWeight = FontWeight.SemiBold) },
+            text = { Text("You can reconnect anytime. Existing local and cloud sessions remain in your library.", color = CalmTheme.InkSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDisconnectLapseDialog = false
+                    scope.launch {
+                        val updatedLinks = withContext(Dispatchers.IO) {
+                            pairingManager.unlinkProgram(primaryProgram.name)
+                            pairingManager.getLinkedPrograms()
+                        }
+                        linkedPrograms = updatedLinks
+                        showToast("Disconnected Lapse")
+                    }
+                }) { Text("Disconnect", color = CalmTheme.Crimson, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisconnectLapseDialog = false }) { Text("Cancel", color = CalmTheme.InkSecondary) }
+            }
+        )
+    }
+
     webSheet?.let { (title, url) ->
         InAppWebSheet(
             title = title,
             initialUrl = url,
             onPairCallback = { cb ->
                 webSheet = null
-                incomingPairCallbackFlow.value = cb
+                incomingPairCallbackFlow.tryEmit(cb)
             },
             onSessionLink = { link ->
                 webSheet = null
-                LookoutApiClient.extractToken(link)?.let { incomingTokenFlow.value = it }
+                LookoutApiClient.extractToken(link)?.let { incomingTokenFlow.tryEmit(it) }
             },
             onOpenExternal = { ext ->
                 webSheet = null
@@ -820,7 +981,12 @@ private fun LookoutAppRoot(
             onPublished = { res ->
                 publishedInSheet = true
                 if (activeSessionTok.isNotBlank()) {
-                    savedSessions = historyStore.markPublished(activeSessionTok, res.url)
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            historyStore.markPublished(activeSessionTok, res.url)
+                        }
+                        savedSessions = updated
+                    }
                     LookoutCaptureService.clearPublishedSessionFrames(context, activeSessionTok, res.url)
                 }
                 inspectedFrameIdx = null
@@ -933,7 +1099,12 @@ private fun LookoutAppRoot(
                 val pUrl = (target as? VideoEditorTarget.LocalFile)?.panelUrl
                 val rUrl = (target as? VideoEditorTarget.LocalFile)?.redirectUrl
                 if (tok != null) {
-                    savedSessions = historyStore.updateVideoUrl(tok, exportedFile.absolutePath)
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            historyStore.updateVideoUrl(tok, exportedFile.absolutePath)
+                        }
+                        savedSessions = updated
+                    }
                 }
                 if (tok == null || tok == state.token) {
                     LookoutCaptureService.updateLocalMp4Path(exportedFile.absolutePath)
@@ -960,18 +1131,25 @@ private fun LookoutAppRoot(
                 editorTarget = null
                 if (tok != null) {
                     val existing = savedSessions.firstOrNull { it.token == tok }
-                    savedSessions = historyStore.upsert(
-                        token = tok,
-                        programName = existing?.programName ?: "Lapse",
-                        info = SessionInfo(
-                            status = resp.status,
-                            trackedSeconds = existing?.trackedSeconds ?: state.trackedSeconds,
-                            screenshotCount = existing?.screenshotCount ?: state.screenshotCount,
-                            videoUrl = existing?.videoUrl,
-                            redirectUrl = rUrl,
-                            panelUrl = pUrl
-                        )
-                    )
+                    val fallbackSec = existing?.trackedSeconds ?: state.trackedSeconds
+                    val fallbackCount = existing?.screenshotCount ?: state.screenshotCount
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            historyStore.upsert(
+                                token = tok,
+                                programName = existing?.programName ?: "Lapse",
+                                info = SessionInfo(
+                                    status = resp.status,
+                                    trackedSeconds = fallbackSec,
+                                    screenshotCount = fallbackCount,
+                                    videoUrl = existing?.videoUrl,
+                                    redirectUrl = rUrl,
+                                    panelUrl = pUrl
+                                )
+                            )
+                        }
+                        savedSessions = updated
+                    }
                 }
                 if (pUrl != null || rUrl != null) {
                     openPublish(pUrl, rUrl, tok)
@@ -1074,6 +1252,15 @@ private fun LookoutAppRoot(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         activeTab = MainTab.SETTINGS
                     },
+                    recentSessions = savedSessions.take(3),
+                    recordThumbCache = recordThumbCache,
+                    libraryThumbCache = libraryThumbCache,
+                    onWatchSession = ::watchSavedSession,
+                    onPublishSession = { s -> openPublish(s.panelUrl, s.redirectUrl, s.token) },
+                    onViewAllLibrary = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        activeTab = MainTab.LIBRARY
+                    },
                     isBusy = isBusy,
                     isLiveOrPaused = isLiveOrPaused,
                     inspectedFrameIdx = inspectedFrameIdx,
@@ -1125,10 +1312,13 @@ private fun LookoutAppRoot(
                     onDiscard = { showDiscardDialog = true },
                     onWatch = {
                         val localPath = state.localMp4Path
+                        val tok = state.token.takeIf { it.isNotBlank() }
                         if (!localPath.isNullOrBlank() && File(localPath).exists()) {
                             val f = File(localPath)
+                            playerPublishMeta = Triple(tok, state.panelUrl, state.redirectUrl)
                             playerData = Triple("Timelapse", Uri.fromFile(f), f)
                         } else if (!state.compiledVideoUrl.isNullOrBlank()) {
+                            playerPublishMeta = Triple(tok, state.panelUrl, state.redirectUrl)
                             playerData = Triple("Cloud Timelapse", Uri.parse(state.compiledVideoUrl), null)
                         }
                     },
@@ -1175,17 +1365,11 @@ private fun LookoutAppRoot(
                 MainTab.LIBRARY -> LibraryScreen(
                     isTablet = isTablet,
                     sessions = savedSessions,
+                    activeFilter = libraryFilter,
+                    onFilterChange = { libraryFilter = it },
+                    thumbCache = libraryThumbCache,
                     onStartRecording = { activeTab = MainTab.RECORD },
-                    onWatch = { s ->
-                        val v = s.videoUrl ?: return@LibraryScreen
-                        if (v.startsWith("http")) {
-                            playerData = Triple(s.programName, Uri.parse(v), null)
-                        } else {
-                            val f = File(v)
-                            if (f.exists()) playerData = Triple(s.programName, Uri.fromFile(f), f)
-                            else showToast("Local file no longer exists")
-                        }
-                    },
+                    onWatch = ::watchSavedSession,
                     onEdit = { s ->
                         val v = s.videoUrl
                         val localFile = if (!v.isNullOrBlank() && !v.startsWith("http")) File(v).takeIf { it.exists() } else null
@@ -1217,8 +1401,14 @@ private fun LookoutAppRoot(
                         if (!link.isNullOrBlank()) copyText("link", link)
                     },
                     onDelete = { s ->
-                        savedSessions = historyStore.remove(s.token)
-                        if (state.token == s.token) LookoutCaptureService.clearSession()
+                        if (state.token == s.token) LookoutCaptureService.clearSession(context)
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                SessionStorage.deleteSessionDir(context, s.token)
+                                historyStore.remove(s.token)
+                            }
+                            savedSessions = updated
+                        }
                         showToast("Removed")
                     }
                 )
@@ -1252,16 +1442,12 @@ private fun LookoutAppRoot(
                     },
                     isLinked = isLinked,
                     onSignInLapse = { beginPairing(primaryProgram) },
+                    shizukuReady = shizukuReady,
+                    shizukuRunning = shizukuRunning,
                     hackatimeConnected = hackatimeConnected,
                     hackatimeTodayText = hackatimeLive.todayText,
                     onOpenHackatime = { showHackatimeDialog = true },
-                    onUnlinkLapse = {
-                        scope.launch {
-                            pairingManager.unlinkProgram(primaryProgram.name)
-                            linkedPrograms = pairingManager.getLinkedPrograms()
-                            showToast("Disconnected Lapse")
-                        }
-                    },
+                    onUnlinkLapse = { showDisconnectLapseDialog = true },
                     singleAppCapture = singleAppCapture,
                     onToggleSingleApp = { enabled ->
                         singleAppCapture = enabled
@@ -1273,12 +1459,12 @@ private fun LookoutAppRoot(
                     onManualInputChange = { manualInput = it },
                     onLoadManual = {
                         if (ProgramPairingManager.parsePairCallback(manualInput) != null) {
-                            incomingPairCallbackFlow.value = manualInput.trim()
+                            incomingPairCallbackFlow.tryEmit(manualInput.trim())
                             manualInput = ""
                         } else {
                             val tok = LookoutApiClient.extractToken(manualInput)
                             if (tok != null) {
-                                incomingTokenFlow.value = tok
+                                incomingTokenFlow.tryEmit(tok)
                                 manualInput = ""
                             } else {
                                 showToast("Invalid session or pairing link")
@@ -1315,7 +1501,7 @@ private fun LookoutAppRoot(
                         visible = toastMsg != null,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp)
                     ) {
                         toastMsg?.let { msg ->
                             Surface(
@@ -1325,7 +1511,7 @@ private fun LookoutAppRoot(
                                 modifier = Modifier
                                     .widthIn(max = 520.dp)
                                     .fillMaxWidth()
-                                    .clickable { toastMsg = null }
+                                    .clickable { toastState = null }
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
@@ -1586,6 +1772,12 @@ private fun RecordScreen(
     hackatimeConnected: Boolean = false,
     shizukuReady: Boolean = false,
     onOpenSettings: () -> Unit = {},
+    recentSessions: List<SavedSession> = emptyList(),
+    recordThumbCache: LruCache<Int, ImageBitmap>,
+    libraryThumbCache: LruCache<String, ImageBitmap>,
+    onWatchSession: (SavedSession) -> Unit = {},
+    onPublishSession: (SavedSession) -> Unit = {},
+    onViewAllLibrary: () -> Unit = {},
     isBusy: Boolean,
     isLiveOrPaused: Boolean,
     inspectedFrameIdx: Int?,
@@ -1601,7 +1793,8 @@ private fun RecordScreen(
     onSaveGallery: () -> Unit,
     onCopyLink: () -> Unit
 ) {
-    val hasCompletedResult = !isLiveOrPaused &&
+    val isCompiling = state.status == SessionLifecycleStatus.COMPILING
+    val hasCompletedResult = !isLiveOrPaused && !isCompiling &&
         state.status != SessionLifecycleStatus.IDLE &&
         (state.localMp4Path != null || state.compiledVideoUrl != null || state.screenshotCount > 0)
 
@@ -1637,13 +1830,13 @@ private fun RecordScreen(
     }
     val previewBmp = previewState?.first
     val previewDims = previewState?.second
-    val thumbCache = remember { LruCache<Int, ImageBitmap>(24) }
+    val thumbCache = recordThumbCache
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 72.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         val serviceError = state.lastError
@@ -1663,9 +1856,11 @@ private fun RecordScreen(
             }
         }
 
-        if (!isLiveOrPaused) {
+        if (!isLiveOrPaused && !isCompiling) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1706,12 +1901,11 @@ private fun RecordScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = if (isLiveOrPaused) {
-                                    if (state.status == SessionLifecycleStatus.PAUSED) "Recording Paused" else "Recording Live"
-                                } else if (hasCompletedResult) {
-                                    "Finished \u00B7 ${state.screenshotCount} frames"
-                                } else {
-                                    if (recordToCloud) "Lapse Cloud Timelapse" else "Local On-Device MP4"
+                                text = when {
+                                    isLiveOrPaused -> if (state.status == SessionLifecycleStatus.PAUSED) "Recording Paused" else "Recording Live"
+                                    isCompiling -> "Compiling Timelapse \u00B7 ${state.screenshotCount} frames"
+                                    hasCompletedResult -> "Finished \u00B7 ${state.screenshotCount} frames"
+                                    else -> if (recordToCloud) "Lapse Cloud Timelapse" else "Local On-Device MP4"
                                 },
                                 color = CalmTheme.InkSecondary,
                                 style = MaterialTheme.typography.labelMedium
@@ -1744,6 +1938,12 @@ private fun RecordScreen(
                                             .size(8.dp)
                                             .clip(CircleShape)
                                             .background(CalmTheme.Amber)
+                                    )
+                                } else if (isCompiling) {
+                                    CircularProgressIndicator(
+                                        color = CalmTheme.InkSecondary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 Text(
@@ -1949,7 +2149,7 @@ private fun RecordScreen(
                     val canPublish = state.panelUrl != null || state.redirectUrl != null
                     val canCopy = state.redirectUrl != null || state.compiledVideoUrl != null
 
-                    Surface(
+                    if (canWatch || canEdit || canSave || canPublish || canCopy) Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = CalmTheme.Surface,
                         border = BorderStroke(1.dp, CalmTheme.Border),
@@ -2042,7 +2242,7 @@ private fun RecordScreen(
                     }
                 }
 
-                if (!isLiveOrPaused) {
+                if (!isLiveOrPaused && !isCompiling) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = CalmTheme.Surface,
@@ -2166,6 +2366,28 @@ private fun RecordScreen(
                     ) {
                         Text("Cancel & Discard", color = CalmTheme.InkSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
+                } else if (isCompiling) {
+                    Button(
+                        enabled = false,
+                        onClick = {},
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CalmTheme.SurfaceSubtle,
+                            contentColor = CalmTheme.InkSecondary,
+                            disabledContainerColor = CalmTheme.SurfaceSubtle,
+                            disabledContentColor = CalmTheme.InkSecondary
+                        ),
+                        contentPadding = PaddingValues(vertical = 15.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        CircularProgressIndicator(
+                            color = CalmTheme.InkSecondary,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("Compiling timelapse...", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 } else {
                     Button(
                         enabled = !isBusy,
@@ -2201,6 +2423,131 @@ private fun RecordScreen(
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+
+                    if (!hasCompletedResult && recentSessions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = CalmTheme.Surface,
+                            border = BorderStroke(1.dp, CalmTheme.Border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Recent Sessions",
+                                        color = CalmTheme.InkSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    TextButton(
+                                        onClick = onViewAllLibrary,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "View all",
+                                            color = CalmTheme.InkPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                                recentSessions.forEachIndexed { idx, session ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(
+                                            color = CalmTheme.Divider,
+                                            thickness = 0.5.dp,
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                    }
+                                    val playable = remember(session.videoUrl) { isSessionVideoPlayable(session.videoUrl) }
+                                    val publishable = session.panelUrl != null || session.redirectUrl != null
+                                    val relTime = remember(session.updatedAtMs) { formatRelativeSessionTime(session.updatedAtMs) }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                if (playable) onWatchSession(session) else onViewAllLibrary()
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        SessionThumbnail(
+                                            session = session,
+                                            cache = libraryThumbCache,
+                                            playable = playable
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = session.programName,
+                                                color = CalmTheme.InkPrimary,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val meta = buildString {
+                                                append(SessionTimerRatchet.formatDuration(session.trackedSeconds))
+                                                append(" \u00B7 ${session.screenshotCount}f")
+                                                if (relTime.isNotEmpty()) append(" \u00B7 $relTime")
+                                            }
+                                            Text(
+                                                text = meta,
+                                                color = CalmTheme.InkSecondary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (playable) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = CalmTheme.SurfaceSubtle,
+                                                border = BorderStroke(1.dp, CalmTheme.Border),
+                                                modifier = Modifier.clickable { onWatchSession(session) }
+                                            ) {
+                                                Text(
+                                                    text = "Watch",
+                                                    color = CalmTheme.InkPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        } else if (publishable) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = CalmTheme.SurfaceSubtle,
+                                                border = BorderStroke(1.dp, CalmTheme.Border),
+                                                modifier = Modifier.clickable { onPublishSession(session) }
+                                            ) {
+                                                Text(
+                                                    text = "Publish",
+                                                    color = CalmTheme.InkPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2476,7 +2823,10 @@ private fun AppsScreen(
                 }
             }
         } else {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 72.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
                 items(filtered, key = { it.first.packageName }) { (app, known) ->
                     renderAppItem(app, known?.isOpenSource, false)
                 }
@@ -2515,6 +2865,13 @@ private fun formatRelativeSessionTime(updatedAtMs: Long): String {
     }
 }
 
+private fun isSessionVideoPlayable(videoUrl: String?): Boolean {
+    if (videoUrl.isNullOrBlank()) return false
+    if (videoUrl.startsWith("http")) return true
+    val f = File(videoUrl)
+    return f.exists() && f.length() > 0L
+}
+
 @Composable
 private fun SessionThumbnail(
     session: SavedSession,
@@ -2522,7 +2879,7 @@ private fun SessionThumbnail(
     playable: Boolean
 ) {
     val context = LocalContext.current
-    val cacheKey = "${session.token}:${session.videoUrl.orEmpty()}:${session.screenshotCount}"
+    val cacheKey = "${session.token}:${session.videoUrl.orEmpty()}"
     val cached = cache.get(cacheKey)
     val thumb by produceState<ImageBitmap?>(initialValue = cached, key1 = cacheKey) {
         if (value == null) {
@@ -2549,7 +2906,13 @@ private fun SessionThumbnail(
                         }
                     }
                     if (bmp == null) {
-                        val frameFile = SessionStorage.listFramesSorted(SessionStorage.sessionDirFor(context, session.token)).firstOrNull()
+                        val sessionDir = File(
+                            File(context.applicationContext.filesDir, "sessions"),
+                            SessionStorage.sanitizeToken(session.token)
+                        )
+                        val frameFile = if (sessionDir.isDirectory) {
+                            SessionStorage.listFramesSorted(sessionDir).firstOrNull()
+                        } else null
                         if (frameFile != null && frameFile.exists()) {
                             val opts = BitmapFactory.Options().apply {
                                 inSampleSize = 4
@@ -2621,6 +2984,9 @@ private fun SessionThumbnail(
 private fun LibraryScreen(
     isTablet: Boolean = false,
     sessions: List<SavedSession>,
+    activeFilter: LibraryFilter,
+    onFilterChange: (LibraryFilter) -> Unit,
+    thumbCache: LruCache<String, ImageBitmap>,
     onStartRecording: () -> Unit,
     onWatch: (SavedSession) -> Unit,
     onEdit: (SavedSession) -> Unit,
@@ -2630,8 +2996,6 @@ private fun LibraryScreen(
 ) {
     val haptics = LocalHapticFeedback.current
     var pendingDelete by remember { mutableStateOf<SavedSession?>(null) }
-    var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
-    val thumbCache = remember { LruCache<String, ImageBitmap>(32) }
 
     val filteredSessions = remember(sessions, activeFilter) {
         when (activeFilter) {
@@ -2707,8 +3071,8 @@ private fun LibraryScreen(
 
     val sessionCard: @Composable (SavedSession) -> Unit = { s ->
         val (statusLabel, statusColor) = sessionStatusMeta(s.status)
-        val canWatch = s.videoUrl != null
-        val canEdit = s.videoUrl != null || !LookoutApiClient.isLocalToken(s.token)
+        val canWatch = remember(s.videoUrl) { isSessionVideoPlayable(s.videoUrl) }
+        val canEdit = canWatch || !LookoutApiClient.isLocalToken(s.token)
         val canPublish = s.panelUrl != null || s.redirectUrl != null
         val canCopy = s.redirectUrl != null || s.videoUrl != null
         val relTime = remember(s.updatedAtMs) { formatRelativeSessionTime(s.updatedAtMs) }
@@ -2871,7 +3235,7 @@ private fun LibraryScreen(
                         modifier = Modifier.clickable {
                             if (activeFilter != f) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                activeFilter = f
+                                onFilterChange(f)
                             }
                         }
                     ) {
@@ -2899,7 +3263,7 @@ private fun LibraryScreen(
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium
                     )
-                    TextButton(onClick = { activeFilter = LibraryFilter.ALL }) {
+                    TextButton(onClick = { onFilterChange(LibraryFilter.ALL) }) {
                         Text("Show all", color = CalmTheme.InkSecondary, fontSize = 13.sp)
                     }
                 }
@@ -2907,7 +3271,7 @@ private fun LibraryScreen(
         } else if (isTablet) {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 330.dp),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 72.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize()
@@ -2916,7 +3280,7 @@ private fun LibraryScreen(
             }
         } else {
             LazyColumn(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 72.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
@@ -2946,6 +3310,8 @@ private fun SettingsScreen(
     isLinked: Boolean,
     onSignInLapse: () -> Unit,
     onUnlinkLapse: () -> Unit,
+    shizukuReady: Boolean = false,
+    shizukuRunning: Boolean = false,
     hackatimeConnected: Boolean,
     hackatimeTodayText: String?,
     onOpenHackatime: () -> Unit,
@@ -2969,7 +3335,7 @@ private fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 72.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         val leftColumnCards: @Composable () -> Unit = {
@@ -3246,11 +3612,68 @@ private fun SettingsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        TextButton(onClick = onOpenHackatime) {
+                        Text(
+                            text = if (hackatimeConnected) "Configure" else "Connect",
+                            color = CalmTheme.InkPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Shizuku Capture Status
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CalmTheme.Surface,
+                    border = BorderStroke(1.dp, CalmTheme.Border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Shizuku Capture", color = CalmTheme.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = if (hackatimeConnected) "Configure" else "Connect",
-                                color = CalmTheme.InkPrimary,
-                                fontWeight = FontWeight.SemiBold
+                                text = when {
+                                    shizukuReady -> "Active \u00B7 Zero-interruption screen capture"
+                                    shizukuRunning -> "Running \u00B7 Grant permission in Shizuku"
+                                    else -> "Not running \u00B7 Using standard MediaProjection"
+                                },
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            shizukuReady -> CalmTheme.Mint
+                                            shizukuRunning -> CalmTheme.Amber
+                                            else -> CalmTheme.InkMuted
+                                        }
+                                    )
+                            )
+                            Text(
+                                text = when {
+                                    shizukuReady -> "Ready"
+                                    shizukuRunning -> "Pending"
+                                    else -> "Off"
+                                },
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
@@ -3327,7 +3750,8 @@ private fun SettingsScreen(
                     }
                 }
 
-                // Manual Session / Pairing Link
+                // Manual Session / Pairing Link (collapsed when Lapse is already linked)
+                var manualExpanded by remember(isLinked) { mutableStateOf(!isLinked) }
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = CalmTheme.Surface,
@@ -3335,7 +3759,29 @@ private fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Manual Session or Pairing Link", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { manualExpanded = !manualExpanded }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Manual Session or Pairing Link", color = CalmTheme.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                if (!manualExpanded) {
+                                    Text("Paste a Lookout session or pairing URL", color = CalmTheme.InkSecondary, fontSize = 12.sp)
+                                }
+                            }
+                            Text(
+                                text = if (manualExpanded) "\u25B4" else "\u25BE",
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
+                        AnimatedVisibility(visible = manualExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = manualInput,
                             onValueChange = onManualInputChange,
@@ -3364,6 +3810,8 @@ private fun SettingsScreen(
                             ),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Load Link", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                        }
+                        }
                     }
                 }
 
@@ -3666,27 +4114,31 @@ private fun FrameLightboxDialog(
     }
 
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, frames.lastIndex)) }
-    val safeIndex = currentIndex.coerceIn(0, frames.lastIndex)
-    var zoomScale by remember(safeIndex) { mutableFloatStateOf(1f) }
-    var panOffset by remember(safeIndex) { mutableStateOf(Offset.Zero) }
-
+    var pinnedFrameId by remember { mutableIntStateOf(System.identityHashCode(frames[initialIndex.coerceIn(0, frames.lastIndex)])) }
+    val resolvedIdx = frames.indexOfFirst { System.identityHashCode(it) == pinnedFrameId }
+    val safeIndex = if (resolvedIdx >= 0) resolvedIdx else currentIndex.coerceIn(0, frames.lastIndex)
     val activeBytes = frames[safeIndex]
-    val isZoomed = zoomScale > 1.15f
-    var displayedBmp by remember { mutableStateOf<ImageBitmap?>(null) }
-    var trueDims by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    val activeFrameId = System.identityHashCode(activeBytes)
+    var zoomScale by remember(activeFrameId) { mutableFloatStateOf(1f) }
+    var panOffset by remember(activeFrameId) { mutableStateOf(Offset.Zero) }
 
-    LaunchedEffect(activeBytes, isZoomed) {
+    var displayedBmp by remember(activeFrameId) { mutableStateOf<ImageBitmap?>(null) }
+    var trueDims by remember(activeFrameId) { mutableStateOf<Pair<Int, Int>?>(null) }
+
+    LaunchedEffect(activeFrameId) {
+        val bytes = activeBytes
         val decoded = withContext(Dispatchers.Default) {
             runCatching {
                 val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, boundsOpts)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
                 val trueW = boundsOpts.outWidth
                 val trueH = boundsOpts.outHeight
+                val maxDim = maxOf(trueW, trueH)
                 val opts = BitmapFactory.Options().apply {
-                    inSampleSize = if (isZoomed) 1 else 2
-                    inPreferredConfig = if (isZoomed) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+                    inSampleSize = if (maxDim > 1600) 2 else 1
+                    inPreferredConfig = Bitmap.Config.RGB_565
                 }
-                val bmp = BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size, opts)?.asImageBitmap()
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
                 if (bmp != null) {
                     val dims = if (trueW > 0 && trueH > 0) trueW to trueH else bmp.width to bmp.height
                     bmp to dims
@@ -3777,6 +4229,12 @@ private fun FrameLightboxDialog(
                                 translationY = panOffset.y
                             )
                     )
+                } else {
+                    CircularProgressIndicator(
+                        color = CalmTheme.InkSecondary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
 
@@ -3796,8 +4254,10 @@ private fun FrameLightboxDialog(
                         Button(
                             onClick = {
                                 if (safeIndex > 0) {
-                                    currentIndex = safeIndex - 1
-                                    onSelectIndex(currentIndex)
+                                    val nextIdx = safeIndex - 1
+                                    currentIndex = nextIdx
+                                    pinnedFrameId = System.identityHashCode(frames[nextIdx])
+                                    onSelectIndex(nextIdx)
                                 }
                             },
                             enabled = safeIndex > 0,
@@ -3827,8 +4287,10 @@ private fun FrameLightboxDialog(
                         Button(
                             onClick = {
                                 if (safeIndex < frames.lastIndex) {
-                                    currentIndex = safeIndex + 1
-                                    onSelectIndex(currentIndex)
+                                    val nextIdx = safeIndex + 1
+                                    currentIndex = nextIdx
+                                    pinnedFrameId = System.identityHashCode(frames[nextIdx])
+                                    onSelectIndex(nextIdx)
                                 }
                             },
                             enabled = safeIndex < frames.lastIndex,

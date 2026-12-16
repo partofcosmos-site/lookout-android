@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
@@ -60,12 +61,17 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageShader
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -204,18 +210,45 @@ fun VideoEditorDialog(
         is VideoEditorTarget.CloudSession -> cloudUnits?.originalVideoUrl?.let { Uri.parse(it) }
     }
 
-    // TextureView + MediaPlayer state (zero SurfaceView z-fighting, SEEK_CLOSEST, live speed preview)
+    // TextureView + MediaPlayer state (zero SurfaceView z-fighting, OnSeekComplete-gated scrubbing)
     var mediaPlayerRef by remember(videoUri) { mutableStateOf<MediaPlayer?>(null) }
     var boundSurfaceRef by remember(videoUri) { mutableStateOf<Surface?>(null) }
+    var playerSessionNonce by remember(videoUri) { mutableIntStateOf(0) }
+    var shouldAutoPlayOnPrepare by remember(videoUri) { mutableStateOf(true) }
     var wasPlayingBeforePause by remember(videoUri) { mutableStateOf(false) }
+    var wasPlayingBeforeScrub by remember(videoUri) { mutableStateOf(false) }
     var playbackError by remember(videoUri) { mutableStateOf<String?>(null) }
     var isPrepared by remember(videoUri) { mutableStateOf(false) }
     var isPlaying by remember(videoUri) { mutableStateOf(false) }
     var isScrubbing by remember(videoUri) { mutableStateOf(false) }
+    var seekInFlight by remember(videoUri) { mutableStateOf(false) }
+    var boundarySeekInFlight by remember(videoUri) { mutableStateOf(false) }
+    var pendingSeekMs by remember(videoUri) { mutableStateOf<Long?>(null) }
+    var pendingSeekExact by remember(videoUri) { mutableStateOf(false) }
+    var resumeAfterSeek by remember(videoUri) { mutableStateOf(false) }
     var durationMs by remember(videoUri) { mutableLongStateOf(0L) }
     var positionMs by remember(videoUri) { mutableLongStateOf(0L) }
+    var resumePositionMs by remember(videoUri) { mutableLongStateOf(0L) }
     var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
-    var lastLiveSeekWallMs by remember(videoUri) { mutableLongStateOf(0L) }
+
+    // Cached 36x36 checkerboard ShaderBrush for zero-allocation mosaic mask preview
+    val mosaicBrush = remember {
+        val tile = 36
+        val half = tile / 2
+        val pixels = IntArray(tile * tile)
+        val light = 0x50FFFFFF
+        val dark = 0x20000000
+        for (y in 0 until tile) {
+            val rowParity = if (y < half) 0 else 1
+            for (x in 0 until tile) {
+                val colParity = if (x < half) 0 else 1
+                pixels[y * tile + x] = if ((rowParity + colParity) % 2 == 0) light else dark
+            }
+        }
+        val bmp = Bitmap.createBitmap(tile, tile, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(pixels, 0, tile, 0, 0, tile, tile)
+        ShaderBrush(ImageShader(bmp.asImageBitmap(), TileMode.Repeated, TileMode.Repeated))
+    }
 
     // Non-destructive edit state + undo/redo stack
     var trimStartMs by remember(target) { mutableLongStateOf(0L) }
@@ -299,24 +332,44 @@ fun VideoEditorDialog(
         boundSurfaceRef = null
         isPrepared = false
         isPlaying = false
+        seekInFlight = false
+        boundarySeekInFlight = false
+        pendingSeekMs = null
+        pendingSeekExact = false
+        resumeAfterSeek = false
+        isScrubbing = false
     }
 
-    fun seekExact(ms: Long, throttleLive: Boolean = false) {
+    fun dispatchSeek(mp: MediaPlayer, ms: Long, exact: Boolean, isBoundary: Boolean = false) {
         val safeMs = ms.coerceIn(0L, durationMs.coerceAtLeast(1L))
-        positionMs = safeMs
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (throttleLive && (now - lastLiveSeekWallMs) < 80L) return
-        lastLiveSeekWallMs = now
-        val mp = mediaPlayerRef ?: return
-        if (!isPrepared) return
+        seekInFlight = true
+        if (isBoundary) boundarySeekInFlight = true
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val mode = if (throttleLive) MediaPlayer.SEEK_PREVIOUS_SYNC else MediaPlayer.SEEK_CLOSEST
+                val useClosest = exact || durationMs <= 60_000L
+                val mode = if (useClosest) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
                 mp.seekTo(safeMs, mode)
             } else {
                 mp.seekTo(safeMs.toInt())
             }
+        }.onFailure {
+            seekInFlight = false
+            boundarySeekInFlight = false
         }
+    }
+
+    fun seekExact(ms: Long, throttleLive: Boolean = false, isBoundary: Boolean = false) {
+        val safeMs = ms.coerceIn(0L, durationMs.coerceAtLeast(1L))
+        positionMs = safeMs
+        resumePositionMs = safeMs
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        if (seekInFlight) {
+            pendingSeekMs = safeMs
+            pendingSeekExact = pendingSeekExact || !throttleLive
+            return
+        }
+        dispatchSeek(mp, safeMs, exact = !throttleLive, isBoundary = isBoundary)
     }
 
     fun togglePlayPause() {
@@ -326,12 +379,14 @@ fun VideoEditorDialog(
             if (mp.isPlaying) {
                 mp.pause()
                 isPlaying = false
+                shouldAutoPlayOnPrepare = false
             } else {
                 if (positionMs < trimStartMs || positionMs >= (trimEndMs - 50L)) {
                     seekExact(trimStartMs)
                 }
                 mp.start()
                 isPlaying = true
+                shouldAutoPlayOnPrepare = true
                 if (!isCloud) {
                     runCatching {
                         mp.playbackParams = mp.playbackParams.setSpeed(speedMultiplier.coerceIn(0.25f, 4f))
@@ -449,13 +504,18 @@ fun VideoEditorDialog(
                 val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 if (dur > 0L) {
                     val count = 10
+                    val frameOption = if (dur <= 30_000L) {
+                        MediaMetadataRetriever.OPTION_CLOSEST
+                    } else {
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    }
                     for (i in 0 until count) {
                         if (!isActive) break
                         val timeUs = ((dur * i) / count) * 1000L
                         val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160)
+                            retriever.getScaledFrameAtTime(timeUs, frameOption, 160, 160)
                         } else {
-                            val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            val raw = retriever.getFrameAtTime(timeUs, frameOption)
                             if (raw != null && raw.width > 160) {
                                 val targetH = ((raw.height.toFloat() / raw.width.toFloat()) * 160f).roundToInt().coerceAtLeast(1)
                                 val scaled = Bitmap.createScaledBitmap(raw, 160, targetH, true)
@@ -483,10 +543,10 @@ fun VideoEditorDialog(
     val currentCutRanges by rememberUpdatedState(cutRanges)
     val currentIsScrubbing by rememberUpdatedState(isScrubbing)
 
-    // Live playback tracking + real-time cut-range skipping (runs only while playing)
+    // Live playback tracking + real-time cut-range skipping (runs only while playing, gated against seek storms)
     LaunchedEffect(mediaPlayerRef, isPrepared, isPlaying) {
         while (isPrepared && isPlaying && mediaPlayerRef != null) {
-            if (!currentIsScrubbing) {
+            if (!currentIsScrubbing && !seekInFlight && !boundarySeekInFlight) {
                 runCatching {
                     val mp = mediaPlayerRef ?: return@runCatching
                     val pos = mp.currentPosition.toLong()
@@ -496,18 +556,19 @@ fun VideoEditorDialog(
                         if (trimEndMs <= 0L) trimEndMs = dur
                     }
                     positionMs = pos
+                    resumePositionMs = pos
                     val tStart = currentTrimStartMs
                     val tEnd = currentTrimEndMs
                     if (tEnd > tStart) {
                         if (pos < tStart) {
-                            seekExact(tStart)
+                            seekExact(tStart, throttleLive = false, isBoundary = true)
                         } else if (pos >= tEnd) {
-                            seekExact(tStart)
+                            seekExact(tStart, throttleLive = false, isBoundary = true)
                         } else {
                             val activeCut = currentCutRanges.firstOrNull { pos in it.startMs until it.endMs }
                             if (activeCut != null) {
                                 val nextPos = activeCut.endMs.coerceAtMost(tEnd)
-                                seekExact(if (nextPos >= tEnd) tStart else nextPos)
+                                seekExact(if (nextPos >= tEnd) tStart else nextPos, throttleLive = false, isBoundary = true)
                             }
                         }
                     }
@@ -527,6 +588,8 @@ fun VideoEditorDialog(
                 Lifecycle.Event.ON_PAUSE -> {
                     val active = isPlaying || (runCatching { mediaPlayerRef?.isPlaying == true }.getOrDefault(false))
                     wasPlayingBeforePause = active
+                    shouldAutoPlayOnPrepare = active
+                    resumePositionMs = positionMs
                     if (active) {
                         runCatching { mediaPlayerRef?.pause() }
                         isPlaying = false
@@ -766,8 +829,10 @@ fun VideoEditorDialog(
                     val fittedHPx = with(density) { fittedH.toPx().coerceAtLeast(1f) }
 
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(width = fittedW, height = fittedH)
+                            .clipToBounds()
                             .pointerInput(activeTool, isPrepared) {
                                 detectTapGestures(
                                     onTap = {
@@ -778,8 +843,8 @@ fun VideoEditorDialog(
                                 )
                             }
                     ) {
-                        // Hardware TextureView + MediaPlayer (no SurfaceView z-order punching!)
-                        key(videoUri) {
+                        // Hardware TextureView + MediaPlayer (unrotated aspect sizing so 90/270 deg rotation never stretches)
+                        key(videoUri, playerSessionNonce) {
                             AndroidView(
                                 factory = { ctx ->
                                     TextureView(ctx).apply {
@@ -795,6 +860,28 @@ fun VideoEditorDialog(
                                                     mp.setDataSource(ctx, videoUri)
                                                     mp.setSurface(surface)
                                                     mp.isLooping = true
+                                                    mp.setOnSeekCompleteListener { completedMp ->
+                                                        if (mediaPlayerRef !== completedMp) return@setOnSeekCompleteListener
+                                                        val nextMs = pendingSeekMs
+                                                        if (nextMs != null) {
+                                                            val nextExact = pendingSeekExact
+                                                            pendingSeekMs = null
+                                                            pendingSeekExact = false
+                                                            dispatchSeek(completedMp, nextMs, exact = nextExact, isBoundary = false)
+                                                        } else {
+                                                            seekInFlight = false
+                                                            boundarySeekInFlight = false
+                                                            if (resumeAfterSeek) {
+                                                                resumeAfterSeek = false
+                                                                isScrubbing = false
+                                                                if (wasPlayingBeforeScrub && isPrepared) {
+                                                                    runCatching { completedMp.start() }
+                                                                    isPlaying = true
+                                                                }
+                                                                wasPlayingBeforeScrub = false
+                                                            }
+                                                        }
+                                                    }
                                                     mp.setOnPreparedListener { prepared ->
                                                         if (mediaPlayerRef !== prepared) return@setOnPreparedListener
                                                         if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
@@ -805,12 +892,22 @@ fun VideoEditorDialog(
                                                         if (trimEndMs <= 0L) trimEndMs = dur
                                                         isPrepared = true
                                                         playbackError = null
-                                                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                                        val restoreMs = resumePositionMs.coerceIn(0L, dur)
+                                                        if (restoreMs > 0L) {
+                                                            positionMs = restoreMs
+                                                            dispatchSeek(prepared, restoreMs, exact = true, isBoundary = false)
+                                                        }
+                                                        if (shouldAutoPlayOnPrepare && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                                                             prepared.start()
                                                             isPlaying = true
+                                                            if (!isCloud && abs(speedMultiplier - 1.0f) > 0.01f) {
+                                                                runCatching {
+                                                                    prepared.playbackParams = prepared.playbackParams.setSpeed(speedMultiplier.coerceIn(0.25f, 4f))
+                                                                }
+                                                            }
                                                         } else {
                                                             isPlaying = false
-                                                            wasPlayingBeforePause = true
+                                                            wasPlayingBeforePause = shouldAutoPlayOnPrepare
                                                         }
                                                     }
                                                     mp.setOnErrorListener { _, what, extra ->
@@ -838,10 +935,14 @@ fun VideoEditorDialog(
                                 },
                                 onRelease = { releasePlayer() },
                                 modifier = Modifier
-                                    .fillMaxSize()
+                                    .requiredSize(
+                                        width = if (isRotated90) fittedH else fittedW,
+                                        height = if (isRotated90) fittedW else fittedH
+                                    )
                                     .graphicsLayer {
                                         rotationZ = rotationDegrees.toFloat()
                                     }
+                                    .alpha(if (isPrepared && videoAspectRatio > 0f) 1f else 0f)
                             )
                         }
 
@@ -858,11 +959,14 @@ fun VideoEditorDialog(
                             val latestDurationMs by rememberUpdatedState(durationMs)
                             val latestPositionMs by rememberUpdatedState(positionMs)
 
+                            val interactiveMasks = activeTool == EditorToolTab.MASKS
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .pointerInput(fittedWPx, fittedHPx) {
-                                        detectDragGestures(
+                                    .then(
+                                        if (interactiveMasks) {
+                                            Modifier.pointerInput(fittedWPx, fittedHPx) {
+                                                detectDragGestures(
                                             onDragStart = { startOffset ->
                                                 val curMasks = latestMasks
                                                 val curDur = latestDurationMs
@@ -958,9 +1062,15 @@ fun VideoEditorDialog(
                                             onDragEnd = {
                                                 dragTargetId = null
                                                 dragHandle = BoxDragHandle.NONE
+                                            },
+                                            onDragCancel = {
+                                                dragTargetId = null
+                                                dragHandle = BoxDragHandle.NONE
                                             }
                                         )
-                                    }
+                                            }
+                                        } else Modifier
+                                    )
                             ) {
                                 activeMasks.forEach { m ->
                                     val x = m.left * size.width
@@ -982,25 +1092,12 @@ fun VideoEditorDialog(
                                             topLeft = Offset(x, y),
                                             size = Size(w, h)
                                         )
-                                        val cell = 18f
-                                        var gx = x
-                                        var row = 0
-                                        while (gx < x + w) {
-                                            var gy = y
-                                            var col = 0
-                                            while (gy < y + h) {
-                                                val shade = if ((row + col) % 2 == 0) 0x50FFFFFF else 0x20000000
-                                                drawRect(
-                                                    color = Color(shade),
-                                                    topLeft = Offset(gx, gy),
-                                                    size = Size(minOf(cell, x + w - gx), minOf(cell, y + h - gy))
-                                                )
-                                                gy += cell
-                                                col++
-                                            }
-                                            gx += cell
-                                            row++
-                                        }
+                                        drawRect(
+                                            brush = mosaicBrush,
+                                            topLeft = Offset(x, y),
+                                            size = Size(w, h),
+                                            alpha = if (isCurrentlyActive) 0.95f else 0.45f
+                                        )
                                     }
 
                                     drawRect(
@@ -1265,15 +1362,25 @@ fun VideoEditorDialog(
 
                             if (filmstripThumbs.isNotEmpty()) {
                                 Row(modifier = Modifier.fillMaxSize()) {
-                                    filmstripThumbs.forEach { thumb ->
-                                        Image(
-                                            bitmap = thumb,
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxHeight()
-                                        )
+                                    for (slot in 0 until 10) {
+                                        val thumb = filmstripThumbs.getOrNull(slot)
+                                        if (thumb != null) {
+                                            Image(
+                                                bitmap = thumb,
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .background(StudioTheme.SurfaceHigh)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1338,21 +1445,33 @@ fun VideoEditorDialog(
                                                 }
                                             },
                                             onDragEnd = {
-                                                seekExact(latestPos, throttleLive = false)
                                                 dragMode = TimelineDragMode.NONE
-                                                isScrubbing = false
-                                                if (wasPlayingBeforeDrag && latestPrepared) {
-                                                    runCatching { mediaPlayerRef?.start() }
-                                                    isPlaying = true
+                                                wasPlayingBeforeScrub = wasPlayingBeforeDrag
+                                                resumeAfterSeek = true
+                                                seekExact(latestPos, throttleLive = false)
+                                                if (!seekInFlight) {
+                                                    resumeAfterSeek = false
+                                                    isScrubbing = false
+                                                    if (wasPlayingBeforeScrub && latestPrepared) {
+                                                        runCatching { mediaPlayerRef?.start() }
+                                                        isPlaying = true
+                                                    }
+                                                    wasPlayingBeforeScrub = false
                                                 }
                                             },
                                             onDragCancel = {
-                                                seekExact(latestPos, throttleLive = false)
                                                 dragMode = TimelineDragMode.NONE
-                                                isScrubbing = false
-                                                if (wasPlayingBeforeDrag && latestPrepared) {
-                                                    runCatching { mediaPlayerRef?.start() }
-                                                    isPlaying = true
+                                                wasPlayingBeforeScrub = wasPlayingBeforeDrag
+                                                resumeAfterSeek = true
+                                                seekExact(latestPos, throttleLive = false)
+                                                if (!seekInFlight) {
+                                                    resumeAfterSeek = false
+                                                    isScrubbing = false
+                                                    if (wasPlayingBeforeScrub && latestPrepared) {
+                                                        runCatching { mediaPlayerRef?.start() }
+                                                        isPlaying = true
+                                                    }
+                                                    wasPlayingBeforeScrub = false
                                                 }
                                             }
                                         )
@@ -1678,20 +1797,22 @@ fun VideoEditorDialog(
                                                 fontSize = 10.sp,
                                                 fontFamily = FontFamily.Monospace
                                             )
+                                            val maxDur = durationMs.toFloat().coerceAtLeast(1f)
+                                            val safeSliderStart = selected.startMs.toFloat().coerceIn(0f, maxDur)
+                                            val safeSliderEnd = selected.endMs.toFloat().coerceIn(safeSliderStart, maxDur)
                                             RangeSlider(
-                                                value = selected.startMs.toFloat().coerceIn(0f, durationMs.toFloat())..
-                                                    selected.endMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                                                value = safeSliderStart..safeSliderEnd,
                                                 onValueChange = { r ->
                                                     if (!maskSliderSnapshotPushed) {
                                                         pushUndoSnapshot()
                                                         maskSliderSnapshotPushed = true
                                                     }
-                                                    val ns = r.start.toLong().coerceAtLeast(0L)
-                                                    val ne = r.endInclusive.toLong().coerceAtLeast(ns + 200L).coerceAtMost(durationMs)
+                                                    val ns = r.start.toLong().coerceIn(0L, durationMs.coerceAtLeast(0L))
+                                                    val ne = r.endInclusive.toLong().coerceAtLeast(ns + 200L).coerceAtMost(durationMs.coerceAtLeast(ns))
                                                     masks = masks.map { if (it.id == selected.id) it.copy(startMs = ns, endMs = ne) else it }
                                                 },
                                                 onValueChangeFinished = { maskSliderSnapshotPushed = false },
-                                                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                                                valueRange = 0f..maxDur,
                                                 colors = SliderDefaults.colors(
                                                     thumbColor = StudioTheme.Amber,
                                                     activeTrackColor = StudioTheme.Amber,
@@ -1731,11 +1852,16 @@ fun VideoEditorDialog(
                                 ) {
                                     fun applyAspectPreset(targetAspect: Float?) {
                                         pushUndoSnapshot()
-                                        if (targetAspect == null || videoAspectRatio <= 0f) {
+                                        val effectiveAspect = when {
+                                            videoAspectRatio <= 0f -> 0f
+                                            (rotationDegrees % 180) != 0 -> 1f / videoAspectRatio
+                                            else -> videoAspectRatio
+                                        }
+                                        if (targetAspect == null || effectiveAspect <= 0f) {
                                             cropRect = NormalizedCropRect.FULL
                                             return
                                         }
-                                        val normRatio = targetAspect / videoAspectRatio
+                                        val normRatio = targetAspect / effectiveAspect
                                         if (normRatio < 1f) {
                                             val w = normRatio.coerceIn(0.2f, 1f)
                                             val pad = (1f - w) / 2f
@@ -1889,8 +2015,10 @@ fun VideoEditorDialog(
                             } else if (target is VideoEditorTarget.LocalFile) {
                                 fun runLocalExport(shareAfter: Boolean) {
                                     scope.launch {
-                                        runCatching { mediaPlayerRef?.pause() }
-                                        isPlaying = false
+                                        // Release hardware MediaPlayer decoder BEFORE Media3 Transformer starts (prevents Exynos codec exhaustion)
+                                        resumePositionMs = positionMs
+                                        shouldAutoPlayOnPrepare = false
+                                        releasePlayer()
                                         isExporting = true
                                         exportProgress = 0
                                         exportStatusText = "Rendering edited MP4 (Media3 H.264)..."
@@ -1917,12 +2045,15 @@ fun VideoEditorDialog(
                                         val exported = exportRes.getOrNull()
                                         if (exported != null && exported.outputFile.exists()) {
                                             exportStatusText = "Saving to Movies/Lookout..."
-                                            val savedGallery = LocalTimelapseEncoder.saveMp4ToGallery(
-                                                context,
-                                                exported.outputFile,
-                                                "Lookout_Edited_${System.currentTimeMillis()}"
-                                            )
+                                            val savedGallery = withContext(Dispatchers.IO) {
+                                                LocalTimelapseEncoder.saveMp4ToGallery(
+                                                    context,
+                                                    exported.outputFile,
+                                                    "Lookout_Edited_${System.currentTimeMillis()}"
+                                                )
+                                            }
                                             isExporting = false
+                                            playerSessionNonce++
                                             onLocalExported(exported.outputFile, shareAfter)
                                             onShowMessage(
                                                 if (savedGallery) "Edited MP4 saved to Movies/Lookout"
@@ -1930,6 +2061,7 @@ fun VideoEditorDialog(
                                             )
                                         } else {
                                             isExporting = false
+                                            playerSessionNonce++
                                             onShowMessage("Export failed: ${exportRes.exceptionOrNull()?.message ?: "unknown error"}")
                                         }
                                     }

@@ -31,8 +31,8 @@ object AuthBrowserLauncher {
 
         return try {
             val darkColors = CustomTabColorSchemeParams.Builder()
-                .setToolbarColor(0xFF101116.toInt())
-                .setNavigationBarColor(0xFF101116.toInt())
+                .setToolbarColor(0xFF0B0B0D.toInt())
+                .setNavigationBarColor(0xFF0B0B0D.toInt())
                 .build()
             val intent = CustomTabsIntent.Builder()
                 .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)

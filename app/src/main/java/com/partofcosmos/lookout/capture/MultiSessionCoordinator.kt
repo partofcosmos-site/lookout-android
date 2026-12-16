@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ProducerPhase { STOPPED, STANDBY, CAPTURING }
 
@@ -59,13 +60,14 @@ class SharedEncodedFrame(
  * without duplicating GPU readback or MediaProjection grants.
  */
 class MultiSessionCoordinator(
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val maxConcurrentSessions: Int = 4,
     private val onProducerPhaseChanged: (ProducerPhase) -> Unit = {},
 ) {
     private class Slot(
         val config: MultiSessionConfig,
         val frameChannel: Channel<SharedEncodedFrame>,
+        val droppedCounter: AtomicLong,
         var snapshot: MultiSessionSnapshot,
     )
 
@@ -78,92 +80,189 @@ class MultiSessionCoordinator(
     private val _producerPhase = MutableStateFlow(ProducerPhase.STOPPED)
     val producerPhase: StateFlow<ProducerPhase> = _producerPhase.asStateFlow()
 
-    suspend fun startSession(config: MultiSessionConfig): Result<Channel<SharedEncodedFrame>> = mutex.withLock {
-        if (slots.containsKey(config.id)) {
-            return Result.failure(IllegalStateException("Session ${config.id} already exists"))
+    suspend fun startSession(config: MultiSessionConfig): Result<Channel<SharedEncodedFrame>> {
+        var phaseToNotify: ProducerPhase? = null
+        val result: Result<Channel<SharedEncodedFrame>> = mutex.withLock {
+            if (slots.containsKey(config.id)) {
+                return@withLock Result.failure(IllegalStateException("Session ${config.id} already exists"))
+            }
+            if (!config.sessionToken.isNullOrBlank()) {
+                val duplicateToken = slots.values.any {
+                    !it.snapshot.phase.isTerminal() && it.snapshot.sessionToken == config.sessionToken
+                }
+                if (duplicateToken) {
+                    return@withLock Result.failure(
+                        IllegalStateException("Session token ${config.sessionToken} is already active")
+                    )
+                }
+            }
+            val activeCount = slots.values.count { !it.snapshot.phase.isTerminal() }
+            if (activeCount >= maxConcurrentSessions) {
+                return@withLock Result.failure(
+                    IllegalStateException("Concurrent session limit ($maxConcurrentSessions) reached")
+                )
+            }
+
+            val now = clockMs()
+            val droppedCounter = AtomicLong(0L)
+            val channel = Channel<SharedEncodedFrame>(
+                capacity = 4,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST,
+                onUndeliveredElement = { droppedCounter.incrementAndGet() },
+            )
+            val snapshot = MultiSessionSnapshot(
+                id = config.id,
+                title = config.title,
+                sessionToken = config.sessionToken,
+                projectLabel = config.projectLabel,
+                phase = MultiSessionPhase.Recording,
+                accumulatedActiveMs = 0L,
+                resumedAtMs = now,
+                capturedFrames = 0L,
+                droppedFrames = 0L,
+            )
+            slots[config.id] = Slot(config, channel, droppedCounter, snapshot)
+            publishLocked()
+            phaseToNotify = reconcileProducerLocked()
+            Result.success(channel)
         }
-        val activeCount = slots.values.count { !it.snapshot.phase.isTerminal() }
-        if (activeCount >= maxConcurrentSessions) {
-            return Result.failure(IllegalStateException("Concurrent session limit ($maxConcurrentSessions) reached"))
+        phaseToNotify?.let(onProducerPhaseChanged)
+        return result
+    }
+
+    suspend fun pauseSession(id: String) {
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (slot.snapshot.phase !is MultiSessionPhase.Recording) return@withLock null
+            val now = clockMs()
+            // Drain stale buffered frames so they are not retained in RAM or written on resume.
+            while (slot.frameChannel.tryReceive().isSuccess) {
+                // intentionally discarded
+            }
+            slot.snapshot = slot.snapshot.copy(
+                phase = MultiSessionPhase.Paused,
+                accumulatedActiveMs = slot.snapshot.elapsedMs(now),
+                resumedAtMs = null,
+                droppedFrames = slot.droppedCounter.get(),
+            )
+            publishLocked()
+            reconcileProducerLocked()
         }
-
-        val now = clockMs()
-        val channel = Channel<SharedEncodedFrame>(
-            capacity = 4,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        )
-        val snapshot = MultiSessionSnapshot(
-            id = config.id,
-            title = config.title,
-            sessionToken = config.sessionToken,
-            projectLabel = config.projectLabel,
-            phase = MultiSessionPhase.Recording,
-            accumulatedActiveMs = 0L,
-            resumedAtMs = now,
-            capturedFrames = 0L,
-            droppedFrames = 0L,
-        )
-        slots[config.id] = Slot(config, channel, snapshot)
-        publishLocked()
-        reconcileProducerLocked()
-        Result.success(channel)
+        phaseToNotify?.let(onProducerPhaseChanged)
     }
 
-    suspend fun pauseSession(id: String) = mutex.withLock {
-        val slot = slots[id] ?: return@withLock
-        if (slot.snapshot.phase !is MultiSessionPhase.Recording) return@withLock
-        val now = clockMs()
-        slot.snapshot = slot.snapshot.copy(
-            phase = MultiSessionPhase.Paused,
-            accumulatedActiveMs = slot.snapshot.elapsedMs(now),
-            resumedAtMs = null,
-        )
-        publishLocked()
-        reconcileProducerLocked()
+    suspend fun resumeSession(id: String) {
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (slot.snapshot.phase !is MultiSessionPhase.Paused) return@withLock null
+            slot.snapshot = slot.snapshot.copy(
+                phase = MultiSessionPhase.Recording,
+                resumedAtMs = clockMs(),
+            )
+            publishLocked()
+            reconcileProducerLocked()
+        }
+        phaseToNotify?.let(onProducerPhaseChanged)
     }
 
-    suspend fun resumeSession(id: String) = mutex.withLock {
-        val slot = slots[id] ?: return@withLock
-        if (slot.snapshot.phase !is MultiSessionPhase.Paused) return@withLock
-        slot.snapshot = slot.snapshot.copy(
-            phase = MultiSessionPhase.Recording,
-            resumedAtMs = clockMs(),
-        )
-        publishLocked()
-        reconcileProducerLocked()
+    suspend fun beginStopSession(id: String) {
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (slot.snapshot.phase.isTerminal() || slot.snapshot.phase is MultiSessionPhase.Stopping) {
+                return@withLock null
+            }
+            val now = clockMs()
+            slot.frameChannel.close()
+            slot.snapshot = slot.snapshot.copy(
+                phase = MultiSessionPhase.Stopping,
+                accumulatedActiveMs = slot.snapshot.elapsedMs(now),
+                resumedAtMs = null,
+                droppedFrames = slot.droppedCounter.get(),
+            )
+            publishLocked()
+            reconcileProducerLocked()
+        }
+        phaseToNotify?.let(onProducerPhaseChanged)
     }
 
-    suspend fun stopSession(id: String, finalArtifactPath: String? = null, publishedUrl: String? = null) = mutex.withLock {
-        val slot = slots[id] ?: return@withLock
-        if (slot.snapshot.phase.isTerminal()) return@withLock
-        val now = clockMs()
-        slot.frameChannel.close()
-        slot.snapshot = slot.snapshot.copy(
-            phase = MultiSessionPhase.Completed(finalArtifactPath, publishedUrl),
-            accumulatedActiveMs = slot.snapshot.elapsedMs(now),
-            resumedAtMs = null,
-        )
-        publishLocked()
-        reconcileProducerLocked()
+    suspend fun stopSession(id: String, finalArtifactPath: String? = null, publishedUrl: String? = null) {
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (slot.snapshot.phase.isTerminal()) return@withLock null
+            val now = clockMs()
+            slot.frameChannel.close()
+            slot.snapshot = slot.snapshot.copy(
+                phase = MultiSessionPhase.Completed(finalArtifactPath, publishedUrl),
+                accumulatedActiveMs = slot.snapshot.elapsedMs(now),
+                resumedAtMs = null,
+                droppedFrames = slot.droppedCounter.get(),
+            )
+            publishLocked()
+            reconcileProducerLocked()
+        }
+        phaseToNotify?.let(onProducerPhaseChanged)
+    }
+
+    suspend fun failSession(id: String, reason: String) {
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (slot.snapshot.phase.isTerminal()) return@withLock null
+            val now = clockMs()
+            slot.frameChannel.close()
+            while (slot.frameChannel.tryReceive().isSuccess) {
+                // discard remaining buffered frames on failure
+            }
+            slot.snapshot = slot.snapshot.copy(
+                phase = MultiSessionPhase.Failed(reason),
+                accumulatedActiveMs = slot.snapshot.elapsedMs(now),
+                resumedAtMs = null,
+                droppedFrames = slot.droppedCounter.get(),
+            )
+            publishLocked()
+            reconcileProducerLocked()
+        }
+        phaseToNotify?.let(onProducerPhaseChanged)
+    }
+
+    suspend fun removeSession(id: String): Boolean {
+        var removed = false
+        val phaseToNotify: ProducerPhase? = mutex.withLock {
+            val slot = slots[id] ?: return@withLock null
+            if (!slot.snapshot.phase.isTerminal()) return@withLock null
+            slots.remove(id)
+            removed = true
+            publishLocked()
+            reconcileProducerLocked()
+        }
+        phaseToNotify?.let(onProducerPhaseChanged)
+        return removed
     }
 
     suspend fun fanOutFrame(frame: SharedEncodedFrame): Int = mutex.withLock {
         var delivered = 0
+        var changed = false
         for (slot in slots.values) {
             if (slot.snapshot.phase !is MultiSessionPhase.Recording) continue
             val res = slot.frameChannel.trySend(frame)
             if (res.isSuccess) {
-                slot.snapshot = slot.snapshot.copy(capturedFrames = slot.snapshot.capturedFrames + 1L)
+                val drops = slot.droppedCounter.get()
+                slot.snapshot = slot.snapshot.copy(
+                    capturedFrames = slot.snapshot.capturedFrames + 1L,
+                    droppedFrames = drops,
+                )
                 delivered++
+                changed = true
             } else {
-                slot.snapshot = slot.snapshot.copy(droppedFrames = slot.snapshot.droppedFrames + 1L)
+                val drops = slot.droppedCounter.incrementAndGet()
+                slot.snapshot = slot.snapshot.copy(droppedFrames = drops)
+                changed = true
             }
         }
-        if (delivered > 0) publishLocked()
+        if (changed) publishLocked()
         delivered
     }
 
-    private fun reconcileProducerLocked() {
+    private fun reconcileProducerLocked(): ProducerPhase? {
         val hasRecording = slots.values.any { it.snapshot.phase is MultiSessionPhase.Recording }
         val hasPaused = slots.values.any { it.snapshot.phase is MultiSessionPhase.Paused }
         val target = when {
@@ -171,9 +270,11 @@ class MultiSessionCoordinator(
             hasPaused -> ProducerPhase.STANDBY
             else -> ProducerPhase.STOPPED
         }
-        if (_producerPhase.value != target) {
+        return if (_producerPhase.value != target) {
             _producerPhase.value = target
-            onProducerPhaseChanged(target)
+            target
+        } else {
+            null
         }
     }
 

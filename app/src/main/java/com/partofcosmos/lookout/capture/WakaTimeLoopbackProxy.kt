@@ -9,6 +9,7 @@ import com.partofcosmos.lookout.protocol.SecureTokenStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -17,6 +18,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -44,6 +46,12 @@ object WakaTimeLoopbackProxy {
     private var acceptJob: Job? = null
 
     @Volatile
+    private var drainJob: Job? = null
+
+    @Volatile
+    private var starting: Boolean = false
+
+    @Volatile
     var isRunning: Boolean = false
         private set
 
@@ -62,10 +70,10 @@ object WakaTimeLoopbackProxy {
 
     fun start(context: Context, scope: CoroutineScope, client: HackatimeClient) {
         synchronized(this) {
-            if (isRunning || acceptJob?.isActive == true) return
-            val appCtx = context.applicationContext
+            if (isRunning || starting || acceptJob?.isActive == true) return
+            val appCtx = context.applicationContext ?: context
             val localToken = getOrCreateLocalToken(appCtx)
-            isRunning = true
+            starting = true
             acceptJob = scope.launch(Dispatchers.IO) {
                 val srv = runCatching {
                     ServerSocket().apply {
@@ -75,6 +83,7 @@ object WakaTimeLoopbackProxy {
                 }.getOrNull()
                 if (srv == null) {
                     synchronized(this@WakaTimeLoopbackProxy) {
+                        starting = false
                         isRunning = false
                         serverSocket = null
                     }
@@ -82,16 +91,24 @@ object WakaTimeLoopbackProxy {
                     return@launch
                 }
                 synchronized(this@WakaTimeLoopbackProxy) {
-                    if (!isRunning) {
+                    if (!starting) {
                         runCatching { srv.close() }
                         return@launch
                     }
                     serverSocket = srv
+                    starting = false
+                    isRunning = true
                 }
                 HackatimeTracker.setProxyRunning(true)
                 try {
-                    while (isActive && !srv.isClosed) {
-                        val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                    while (isActive && isRunning && !srv.isClosed) {
+                        val sock = try {
+                            srv.accept()
+                        } catch (_: IOException) {
+                            if (!isRunning || !isActive || srv.isClosed) break
+                            delay(100L)
+                            continue
+                        }
                         activeSockets.add(sock)
                         launch(Dispatchers.IO) {
                             try {
@@ -106,6 +123,7 @@ object WakaTimeLoopbackProxy {
                     }
                 } finally {
                     synchronized(this@WakaTimeLoopbackProxy) {
+                        starting = false
                         isRunning = false
                         if (serverSocket === srv) {
                             serverSocket = null
@@ -120,12 +138,15 @@ object WakaTimeLoopbackProxy {
 
     fun stop() {
         synchronized(this) {
+            starting = false
             isRunning = false
             HackatimeTracker.setProxyRunning(false)
             runCatching { serverSocket?.close() }
             serverSocket = null
             acceptJob?.cancel()
             acceptJob = null
+            drainJob?.cancel()
+            drainJob = null
             activeSockets.forEach { sock -> runCatching { sock.close() } }
             activeSockets.clear()
         }
@@ -144,7 +165,7 @@ object WakaTimeLoopbackProxy {
             val headerBytes = readUntilHeadersEnd(input) ?: return
             val headerStr = String(headerBytes, Charsets.ISO_8859_1)
             val lines = headerStr.split("\r\n")
-            val reqLine = lines.firstOrNull()?.split(" ") ?: return
+            val reqLine = lines.firstOrNull()?.trim()?.split(Regex("\\s+")) ?: return
             if (reqLine.size < 2) return
             val method = reqLine[0].uppercase()
             val path = reqLine[1].substringBefore('?')
@@ -157,7 +178,7 @@ object WakaTimeLoopbackProxy {
                 }
             }
 
-            val allowedHosts = setOf("127.0.0.1:$PORT", "localhost:$PORT")
+            val allowedHosts = setOf("127.0.0.1:$PORT", "localhost:$PORT", "[::1]:$PORT")
             val hostHeader = headers["host"]?.lowercase()
             if (hostHeader == null || hostHeader !in allowedHosts) {
                 writeResponse(s, 403, "Forbidden", """{"error":"forbidden host"}""")
@@ -180,7 +201,16 @@ object WakaTimeLoopbackProxy {
                 return
             }
 
-            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+            val rawContentLength = headers["content-length"]
+            val contentLength = if (!isChunked && rawContentLength != null) {
+                rawContentLength.toIntOrNull() ?: run {
+                    writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""")
+                    return
+                }
+            } else {
+                0
+            }
             if (contentLength < 0) {
                 writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""")
                 return
@@ -190,7 +220,7 @@ object WakaTimeLoopbackProxy {
                 return
             }
 
-            if (headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+            if (headers["expect"]?.contains("100-continue", ignoreCase = true) == true) {
                 runCatching {
                     val os = s.getOutputStream()
                     os.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
@@ -198,7 +228,28 @@ object WakaTimeLoopbackProxy {
                 }
             }
 
-            val bodyBytes = if (contentLength > 0) readExact(input, contentLength) else ByteArray(0)
+            val bodyBytes = when {
+                isChunked -> {
+                    when (val chunked = readChunkedBody(input, MAX_BODY_BYTES)) {
+                        ChunkedReadResult.TooLarge -> {
+                            writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""")
+                            return
+                        }
+                        ChunkedReadResult.Malformed -> {
+                            writeResponse(s, 400, "Bad Request", """{"error":"malformed chunked body"}""")
+                            return
+                        }
+                        is ChunkedReadResult.Ok -> chunked.bytes
+                    }
+                }
+                contentLength > 0 -> {
+                    readExact(input, contentLength) ?: run {
+                        writeResponse(s, 400, "Bad Request", """{"error":"incomplete body"}""")
+                        return
+                    }
+                }
+                else -> ByteArray(0)
+            }
             val bodyStr = String(bodyBytes, Charsets.UTF_8).trim()
 
             when {
@@ -238,18 +289,89 @@ object WakaTimeLoopbackProxy {
                     if (realApiKey.isNotBlank()) {
                         val lastEditor = parsed.last().editor
                         val lastEntity = parsed.last().entity
-                        scope.launch(Dispatchers.IO) {
-                            runCatching {
-                                val drain = HackatimeHeartbeatQueue.drain(context, client, realApiKey)
-                                HackatimeTracker.onDrainResult(drain, lastEditor, lastEntity)
-                            }
-                        }
+                        scheduleAsyncDrain(scope, context, client, realApiKey, lastEditor, lastEntity)
                     }
                 }
 
                 else -> writeResponse(s, 404, "Not Found", """{"error":"unknown route"}""")
             }
         }
+    }
+
+    private fun scheduleAsyncDrain(
+        scope: CoroutineScope,
+        context: Context,
+        client: HackatimeClient,
+        apiKey: String,
+        lastEditor: String,
+        lastEntity: String
+    ) {
+        synchronized(this) {
+            if (drainJob?.isActive == true) return
+            drainJob = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val drain = HackatimeHeartbeatQueue.drain(context, client, apiKey)
+                    if (drain.syncedCount > 0) {
+                        HackatimeTracker.onDrainResult(drain, lastEditor, lastEntity)
+                    } else if (drain.lastError != null) {
+                        HackatimeTracker.onDrainResult(drain)
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class ChunkedReadResult {
+        data class Ok(val bytes: ByteArray) : ChunkedReadResult()
+        object TooLarge : ChunkedReadResult()
+        object Malformed : ChunkedReadResult()
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream, maxBytes: Int): ChunkedReadResult {
+        val out = ByteArrayOutputStream(1024)
+        while (true) {
+            val sizeLine = readCrLfLine(input) ?: return ChunkedReadResult.Malformed
+            val hexSize = sizeLine.substringBefore(';').trim()
+            if (hexSize.isEmpty()) return ChunkedReadResult.Malformed
+            val chunkSize = hexSize.toIntOrNull(16) ?: return ChunkedReadResult.Malformed
+            if (chunkSize < 0) return ChunkedReadResult.Malformed
+            if (chunkSize == 0) {
+                // Consume optional trailer headers until blank line
+                while (true) {
+                    val trailer = readCrLfLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                return ChunkedReadResult.Ok(out.toByteArray())
+            }
+            if (out.size() + chunkSize > maxBytes) {
+                return ChunkedReadResult.TooLarge
+            }
+            val chunk = readExact(input, chunkSize) ?: return ChunkedReadResult.Malformed
+            out.write(chunk)
+            // Consume trailing CRLF after chunk payload
+            val cr = input.read()
+            if (cr == '\r'.code) {
+                val lf = input.read()
+                if (lf != '\n'.code) return ChunkedReadResult.Malformed
+            } else if (cr != '\n'.code) {
+                return ChunkedReadResult.Malformed
+            }
+        }
+    }
+
+    private fun readCrLfLine(input: BufferedInputStream): String? {
+        val buf = ByteArrayOutputStream(64)
+        while (buf.size() < 4096) {
+            val b = input.read()
+            if (b == -1) return null
+            if (b == '\n'.code) {
+                val bytes = buf.toByteArray()
+                val len = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+                return String(bytes, 0, len, Charsets.ISO_8859_1)
+            }
+            buf.write(b)
+        }
+        return null
     }
 
     private fun verifyAuth(authHeader: String?, expectedToken: String): Boolean {
@@ -309,15 +431,15 @@ object WakaTimeLoopbackProxy {
         return null
     }
 
-    private fun readExact(input: BufferedInputStream, count: Int): ByteArray {
+    private fun readExact(input: BufferedInputStream, count: Int): ByteArray? {
         val buf = ByteArray(count)
         var offset = 0
         while (offset < count) {
             val n = input.read(buf, offset, count - offset)
-            if (n <= 0) break
+            if (n <= 0) return null
             offset += n
         }
-        return if (offset == count) buf else buf.copyOf(offset)
+        return buf
     }
 
     private fun writeResponse(sock: Socket, code: Int, reason: String, body: String) {

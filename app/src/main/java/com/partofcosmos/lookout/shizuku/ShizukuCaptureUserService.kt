@@ -87,21 +87,33 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
     }
 
     override fun resizeMirroring(width: Int, height: Int, densityDpi: Int) {
-        if (width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0) {
+            throw IllegalArgumentException("Invalid resize dimensions: ${width}x${height}")
+        }
         val safeDpi = densityDpi.coerceAtLeast(160)
         synchronized(lock) {
-            val vd = virtualDisplay ?: return
-            runCatching { vd.resize(width, height, safeDpi) }
-                .onFailure { Log.w(TAG, "resizeMirroring(${width}x${height}@$safeDpi) failed: ${it.message}") }
+            val vd = virtualDisplay ?: throw IllegalStateException("VirtualDisplay not active")
+            try {
+                vd.resize(width, height, safeDpi)
+            } catch (t: Throwable) {
+                Log.w(TAG, "resizeMirroring(${width}x${height}@$safeDpi) failed: ${t.message}")
+                throw IllegalStateException("resizeMirroring failed: ${t.message}")
+            }
         }
     }
 
     override fun setSurface(surface: Surface?) {
-        if (surface != null && !surface.isValid) return
+        if (surface != null && !surface.isValid) {
+            throw IllegalArgumentException("Invalid target surface")
+        }
         synchronized(lock) {
-            val vd = virtualDisplay ?: return
-            runCatching { vd.surface = surface }
-                .onFailure { Log.w(TAG, "setSurface failed: ${it.message}") }
+            val vd = virtualDisplay ?: throw IllegalStateException("VirtualDisplay not active")
+            try {
+                vd.surface = surface
+            } catch (t: Throwable) {
+                Log.w(TAG, "setSurface failed: ${t.message}")
+                throw IllegalStateException("setSurface failed: ${t.message}")
+            }
         }
     }
 

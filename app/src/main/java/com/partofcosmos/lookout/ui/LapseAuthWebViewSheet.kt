@@ -34,6 +34,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,8 +53,8 @@ import androidx.compose.ui.window.DialogProperties
 /**
  * Hardened in-app WebView fallback for Hack Club Lapse / Lookout PKCE pairing & session pages.
  * - MIXED_CONTENT_NEVER_ALLOW, allowFileAccess=false, allowContentAccess=false
- * - Multi-window OAuth popup routing, BackHandler, imePadding(), onRenderProcessGone guard,
- *   and full AndroidView.onRelease() detach + destroy cleanup
+ * - Multi-window OAuth popup routing, BackHandler, imePadding(), onRenderProcessGone recovery
+ *   via keyed WebView recreation, and full AndroidView.onRelease() detach + destroy cleanup
  * - Intercepts lookout://pair and lookout://session natively without losing Android user-gesture tokens
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -72,6 +74,8 @@ fun InAppWebSheet(
     var isLoading by remember(initialUrl) { mutableStateOf(true) }
     var canGoBack by remember(initialUrl) { mutableStateOf(false) }
     var loadError by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var rendererDied by remember(initialUrl) { mutableStateOf(false) }
+    var webViewNonce by remember(initialUrl) { mutableIntStateOf(0) }
     var handledCallback by remember(initialUrl) { mutableStateOf(false) }
     val webViewHolder = remember { arrayOfNulls<WebView>(1) }
 
@@ -90,7 +94,7 @@ fun InAppWebSheet(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = Color(0xFF0B0D12)
+            color = Color(0xFF0B0B0D)
         ) {
             Column(
                 modifier = Modifier
@@ -102,7 +106,7 @@ fun InAppWebSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF141720))
+                        .background(Color(0xFF121215))
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -112,7 +116,7 @@ fun InAppWebSheet(
                     }) {
                         Text(
                             text = if (canGoBack) "Back" else "Close",
-                            color = Color(0xFF9398AA),
+                            color = Color(0xFF9A9AA3),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -123,7 +127,7 @@ fun InAppWebSheet(
                     ) {
                         Text(
                             text = title,
-                            color = Color(0xFFF3F4F6),
+                            color = Color(0xFFF4F4F5),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -131,7 +135,7 @@ fun InAppWebSheet(
                         )
                         Text(
                             text = currentHost,
-                            color = Color(0xFF9398AA),
+                            color = Color(0xFF9A9AA3),
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -140,7 +144,7 @@ fun InAppWebSheet(
                     TextButton(onClick = { onOpenExternal(currentUrl.ifBlank { initialUrl }) }) {
                         Text(
                             text = "Browser",
-                            color = Color(0xFFEC3750),
+                            color = Color(0xFFF4F4F5),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -149,8 +153,8 @@ fun InAppWebSheet(
 
                 if (isLoading) {
                     LinearProgressIndicator(
-                        color = Color(0xFFEC3750),
-                        trackColor = Color(0xFF222530),
+                        color = Color(0xFFF4F4F5),
+                        trackColor = Color(0xFF1C1C21),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp)
@@ -169,181 +173,190 @@ fun InAppWebSheet(
                         Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = {
                             loadError = null
-                            webViewHolder[0]?.reload()
+                            if (rendererDied) {
+                                rendererDied = false
+                                isLoading = true
+                                webViewNonce++
+                            } else {
+                                webViewHolder[0]?.reload()
+                            }
                         }) {
                             Text("Retry", color = Color.White, fontSize = 12.sp)
                         }
                     }
                 }
 
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            webViewHolder[0] = this
-                            setBackgroundColor(android.graphics.Color.parseColor("#0B0D12"))
-                            val wv = this
-                            CookieManager.getInstance().apply {
-                                setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(wv, true)
-                            }
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                loadWithOverviewMode = true
-                                useWideViewPort = true
-                                allowFileAccess = false
-                                allowContentAccess = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                setSupportMultipleWindows(true)
-                                javaScriptCanOpenWindowsAutomatically = true
-                                userAgentString = userAgentString
-                                    .replace("; wv", "")
-                                    .replace("Version/4.0 ", "")
-                            }
-
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onCreateWindow(
-                                    view: WebView?,
-                                    isDialog: Boolean,
-                                    isUserGesture: Boolean,
-                                    resultMsg: Message?
-                                ): Boolean {
-                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                    transport.webView = this@apply
-                                    resultMsg.sendToTarget()
-                                    return true
+                key(webViewNonce, initialUrl) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                webViewHolder[0] = this
+                                setBackgroundColor(android.graphics.Color.parseColor("#0B0B0D"))
+                                val wv = this
+                                CookieManager.getInstance().apply {
+                                    setAcceptCookie(true)
+                                    setAcceptThirdPartyCookies(wv, true)
                                 }
-                            }
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    loadWithOverviewMode = true
+                                    useWideViewPort = true
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    setSupportMultipleWindows(true)
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                    userAgentString = userAgentString
+                                        .replace("; wv", "")
+                                        .replace("Version/4.0 ", "")
+                                }
 
-                            webViewClient = object : WebViewClient() {
-                                private fun handleUrl(raw: String): Boolean {
-                                    if (raw.startsWith("lookout://pair", ignoreCase = true)) {
-                                        if (!handledCallback) {
-                                            handledCallback = true
-                                            CookieManager.getInstance().flush()
-                                            onPairCallback(raw)
-                                        }
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onCreateWindow(
+                                        view: WebView?,
+                                        isDialog: Boolean,
+                                        isUserGesture: Boolean,
+                                        resultMsg: Message?
+                                    ): Boolean {
+                                        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                        transport.webView = this@apply
+                                        resultMsg.sendToTarget()
                                         return true
                                     }
-                                    if (raw.startsWith("lookout://session", ignoreCase = true) ||
-                                        raw.startsWith("lookout://record", ignoreCase = true)
-                                    ) {
-                                        if (!handledCallback) {
-                                            handledCallback = true
-                                            onSessionLink(raw)
-                                        }
-                                        return true
-                                    }
-                                    if (raw.startsWith("https://", ignoreCase = true) ||
-                                        raw.startsWith("http://127.0.0.1", ignoreCase = true) ||
-                                        raw.startsWith("http://localhost", ignoreCase = true)
-                                    ) {
-                                        return false
-                                    }
-                                    // Route slack://, mailto:, intent:// cleanly to OS instead of ERR_UNKNOWN_URL_SCHEME
-                                    if (raw.startsWith("mailto:", ignoreCase = true) ||
-                                        raw.startsWith("slack:", ignoreCase = true) ||
-                                        raw.startsWith("intent:", ignoreCase = true)
-                                    ) {
-                                        runCatching {
-                                            val intent = if (raw.startsWith("intent:", ignoreCase = true)) {
-                                                Intent.parseUri(raw, Intent.URI_INTENT_SCHEME).apply {
-                                                    component = null
-                                                    selector = null
-                                                    addCategory(Intent.CATEGORY_BROWSABLE)
-                                                    flags = flags and (
-                                                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                                                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-                                                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-                                                        ).inv()
-                                                }
-                                            } else {
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(raw))
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    private fun handleUrl(raw: String): Boolean {
+                                        if (raw.startsWith("lookout://pair", ignoreCase = true)) {
+                                            if (!handledCallback) {
+                                                handledCallback = true
+                                                CookieManager.getInstance().flush()
+                                                onPairCallback(raw)
                                             }
-                                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            ctx.startActivity(intent)
+                                            return true
                                         }
+                                        if (raw.startsWith("lookout://session", ignoreCase = true) ||
+                                            raw.startsWith("lookout://record", ignoreCase = true)
+                                        ) {
+                                            if (!handledCallback) {
+                                                handledCallback = true
+                                                onSessionLink(raw)
+                                            }
+                                            return true
+                                        }
+                                        if (raw.startsWith("https://", ignoreCase = true) ||
+                                            raw.startsWith("http://127.0.0.1", ignoreCase = true) ||
+                                            raw.startsWith("http://localhost", ignoreCase = true)
+                                        ) {
+                                            return false
+                                        }
+                                        // Route slack://, mailto:, intent:// cleanly to OS instead of ERR_UNKNOWN_URL_SCHEME
+                                        if (raw.startsWith("mailto:", ignoreCase = true) ||
+                                            raw.startsWith("slack:", ignoreCase = true) ||
+                                            raw.startsWith("intent:", ignoreCase = true)
+                                        ) {
+                                            runCatching {
+                                                val intent = if (raw.startsWith("intent:", ignoreCase = true)) {
+                                                    Intent.parseUri(raw, Intent.URI_INTENT_SCHEME).apply {
+                                                        component = null
+                                                        selector = null
+                                                        addCategory(Intent.CATEGORY_BROWSABLE)
+                                                        flags = flags and (
+                                                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                                                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                                            ).inv()
+                                                    }
+                                                } else {
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(raw))
+                                                }
+                                                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                ctx.startActivity(intent)
+                                            }
+                                            return true
+                                        }
+                                        return true // Block file://, content://, javascript:, data:
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val urlStr = request?.url?.toString() ?: return false
+                                        return handleUrl(urlStr)
+                                    }
+
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        isLoading = true
+                                        loadError = null
+                                        if (!url.isNullOrBlank()) {
+                                            currentUrl = url
+                                            runCatching { Uri.parse(url).host }
+                                                .getOrNull()
+                                                ?.takeIf { it.isNotBlank() }
+                                                ?.let { currentHost = it }
+                                        }
+                                        canGoBack = view?.canGoBack() == true
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        isLoading = false
+                                        canGoBack = view?.canGoBack() == true
+                                        CookieManager.getInstance().flush()
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            isLoading = false
+                                            loadError = error?.description?.toString() ?: "Page failed to load"
+                                        }
+                                    }
+
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        handler?.cancel()
+                                        isLoading = false
+                                        loadError = "TLS certificate verification failed"
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        isLoading = false
+                                        rendererDied = true
+                                        loadError = "Browser renderer stopped unexpectedly. Tap Retry or open in Browser."
                                         return true
                                     }
-                                    return true // Block file://, content://, javascript:, data:
                                 }
-
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?
-                                ): Boolean {
-                                    val urlStr = request?.url?.toString() ?: return false
-                                    return handleUrl(urlStr)
-                                }
-
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    isLoading = true
-                                    loadError = null
-                                    if (!url.isNullOrBlank()) {
-                                        currentUrl = url
-                                        runCatching { Uri.parse(url).host }
-                                            .getOrNull()
-                                            ?.takeIf { it.isNotBlank() }
-                                            ?.let { currentHost = it }
-                                    }
-                                    canGoBack = view?.canGoBack() == true
-                                }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    isLoading = false
-                                    canGoBack = view?.canGoBack() == true
-                                    CookieManager.getInstance().flush()
-                                }
-
-                                override fun onReceivedError(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                    error: WebResourceError?
-                                ) {
-                                    if (request?.isForMainFrame == true) {
-                                        isLoading = false
-                                        loadError = error?.description?.toString() ?: "Page failed to load"
-                                    }
-                                }
-
-                                override fun onReceivedSslError(
-                                    view: WebView?,
-                                    handler: SslErrorHandler?,
-                                    error: SslError?
-                                ) {
-                                    handler?.cancel()
-                                    isLoading = false
-                                    loadError = "TLS certificate verification failed"
-                                }
-
-                                override fun onRenderProcessGone(
-                                    view: WebView?,
-                                    detail: RenderProcessGoneDetail?
-                                ): Boolean {
-                                    isLoading = false
-                                    loadError = "Browser renderer stopped unexpectedly. Tap Retry or open in Browser."
-                                    return true
-                                }
+                                loadUrl(currentUrl.ifBlank { initialUrl })
                             }
-                            loadUrl(initialUrl)
+                        },
+                        onRelease = { wv ->
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.stopLoading()
+                            wv.webChromeClient = null
+                            wv.webViewClient = WebViewClient()
+                            wv.loadUrl("about:blank")
+                            wv.clearHistory()
+                            wv.removeAllViews()
+                            wv.destroy()
+                            if (webViewHolder[0] === wv) webViewHolder[0] = null
                         }
-                    },
-                    onRelease = { wv ->
-                        (wv.parent as? ViewGroup)?.removeView(wv)
-                        wv.stopLoading()
-                        wv.webChromeClient = null
-                        wv.webViewClient = WebViewClient()
-                        wv.loadUrl("about:blank")
-                        wv.clearHistory()
-                        wv.removeAllViews()
-                        wv.destroy()
-                        if (webViewHolder[0] === wv) webViewHolder[0] = null
-                    }
-                )
+                    )
+                }
             }
         }
     }

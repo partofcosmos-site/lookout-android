@@ -4,7 +4,6 @@ import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
-import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.foundation.background
@@ -44,12 +43,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -80,8 +79,8 @@ private object CalmTheme {
 /**
  * Built-in looping MP4 player powered by TextureView + MediaPlayer.
  * Eliminates SurfaceView z-order punch-through in dialogs, supports tap-to-play/pause,
- * throttled keyframe scrubbing with exact seek on release, preserves true video aspect ratio,
- * and loops cleanly.
+ * OnSeekCompleteListener-gated coalesced scrubbing with zero thumb bounce, preserves true
+ * video aspect ratio without layout jump, and loops cleanly.
  */
 @Composable
 fun InAppVideoPlayerDialog(
@@ -103,12 +102,17 @@ fun InAppVideoPlayerDialog(
     var activeSurfaceRef by remember(videoUri) { mutableStateOf<Surface?>(null) }
     var isPrepared by remember(videoUri) { mutableStateOf(false) }
     var isPlaying by remember(videoUri) { mutableStateOf(false) }
+    var shouldAutoPlayOnPrepare by remember(videoUri) { mutableStateOf(true) }
     var wasPlayingBeforePause by remember(videoUri) { mutableStateOf(false) }
     var wasPlayingBeforeScrub by remember(videoUri) { mutableStateOf(false) }
     var isScrubbing by remember(videoUri) { mutableStateOf(false) }
+    var seekInFlight by remember(videoUri) { mutableStateOf(false) }
+    var pendingSeekMs by remember(videoUri) { mutableStateOf<Int?>(null) }
+    var pendingSeekExact by remember(videoUri) { mutableStateOf(false) }
+    var resumeAfterSeek by remember(videoUri) { mutableStateOf(false) }
     var durationMs by remember(videoUri) { mutableIntStateOf(0) }
     var positionMs by remember(videoUri) { mutableIntStateOf(0) }
-    var lastLiveSeekWallMs by remember(videoUri) { mutableLongStateOf(0L) }
+    var resumePositionMs by remember(videoUri) { mutableIntStateOf(0) }
     var videoWidth by remember(videoUri) { mutableIntStateOf(0) }
     var videoHeight by remember(videoUri) { mutableIntStateOf(0) }
     var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
@@ -122,23 +126,41 @@ fun InAppVideoPlayerDialog(
         activeSurfaceRef = null
         isPrepared = false
         isPlaying = false
+        seekInFlight = false
+        pendingSeekMs = null
+        pendingSeekExact = false
+        resumeAfterSeek = false
+        isScrubbing = false
     }
 
-    fun seekToMs(ms: Int, liveScrub: Boolean = false) {
-        val mp = mediaPlayerRef ?: return
-        if (!isPrepared) return
+    fun dispatchSeek(mp: MediaPlayer, ms: Int, exact: Boolean) {
         val safe = ms.coerceIn(0, durationMs.coerceAtLeast(1))
-        val now = SystemClock.elapsedRealtime()
-        if (liveScrub && (now - lastLiveSeekWallMs) < 80L) return
-        lastLiveSeekWallMs = now
+        seekInFlight = true
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val mode = if (liveScrub) MediaPlayer.SEEK_PREVIOUS_SYNC else MediaPlayer.SEEK_CLOSEST
+                val useClosest = exact || durationMs <= 60_000
+                val mode = if (useClosest) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
                 mp.seekTo(safe.toLong(), mode)
             } else {
                 mp.seekTo(safe)
             }
+        }.onFailure {
+            seekInFlight = false
         }
+    }
+
+    fun seekToMs(ms: Int, liveScrub: Boolean = false) {
+        val safe = ms.coerceIn(0, durationMs.coerceAtLeast(1))
+        positionMs = safe
+        resumePositionMs = safe
+        val mp = mediaPlayerRef ?: return
+        if (!isPrepared) return
+        if (seekInFlight) {
+            pendingSeekMs = safe
+            pendingSeekExact = pendingSeekExact || !liveScrub
+            return
+        }
+        dispatchSeek(mp, safe, exact = !liveScrub)
     }
 
     fun togglePlayPause() {
@@ -148,9 +170,11 @@ fun InAppVideoPlayerDialog(
             if (mp.isPlaying) {
                 mp.pause()
                 isPlaying = false
+                shouldAutoPlayOnPrepare = false
             } else {
                 mp.start()
                 isPlaying = true
+                shouldAutoPlayOnPrepare = true
             }
         }
     }
@@ -165,6 +189,8 @@ fun InAppVideoPlayerDialog(
                 Lifecycle.Event.ON_PAUSE -> {
                     val active = isPlaying || (runCatching { mediaPlayerRef?.isPlaying == true }.getOrDefault(false))
                     wasPlayingBeforePause = active
+                    shouldAutoPlayOnPrepare = active
+                    resumePositionMs = positionMs
                     if (active) {
                         runCatching { mediaPlayerRef?.pause() }
                         isPlaying = false
@@ -186,10 +212,13 @@ fun InAppVideoPlayerDialog(
     LaunchedEffect(videoUri, isPrepared, isPlaying, isScrubbing) {
         while (isPrepared && isPlaying && !isScrubbing) {
             val mp = mediaPlayerRef
-            if (mp != null) {
+            if (mp != null && !seekInFlight) {
                 runCatching {
                     val cur = mp.currentPosition
-                    if (cur >= 0) positionMs = cur
+                    if (cur >= 0) {
+                        positionMs = cur
+                        resumePositionMs = cur
+                    }
                 }
             }
             delay(33L)
@@ -254,7 +283,7 @@ fun InAppVideoPlayerDialog(
 
             HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
 
-            // Video Viewport — True Fit Aspect Ratio (TextureView + Tap-to-Play/Pause)
+            // Video Viewport - True Fit Aspect Ratio (TextureView + Tap-to-Play/Pause)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -331,6 +360,27 @@ fun InAppVideoPlayerDialog(
                                                         videoAspectRatio = vw.toFloat() / vh.toFloat()
                                                     }
                                                 }
+                                                mp.setOnSeekCompleteListener { completedMp ->
+                                                    if (mediaPlayerRef !== completedMp) return@setOnSeekCompleteListener
+                                                    val nextMs = pendingSeekMs
+                                                    if (nextMs != null) {
+                                                        val nextExact = pendingSeekExact
+                                                        pendingSeekMs = null
+                                                        pendingSeekExact = false
+                                                        dispatchSeek(completedMp, nextMs, exact = nextExact)
+                                                    } else {
+                                                        seekInFlight = false
+                                                        if (resumeAfterSeek) {
+                                                            resumeAfterSeek = false
+                                                            isScrubbing = false
+                                                            if (wasPlayingBeforeScrub && isPrepared) {
+                                                                runCatching { completedMp.start() }
+                                                                isPlaying = true
+                                                            }
+                                                            wasPlayingBeforeScrub = false
+                                                        }
+                                                    }
+                                                }
                                                 mp.setOnPreparedListener { prepared ->
                                                     if (mediaPlayerRef !== prepared) return@setOnPreparedListener
                                                     if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
@@ -340,12 +390,17 @@ fun InAppVideoPlayerDialog(
                                                     }
                                                     durationMs = prepared.duration.coerceAtLeast(1)
                                                     isPrepared = true
-                                                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                                    val restoreMs = resumePositionMs.coerceIn(0, durationMs)
+                                                    if (restoreMs > 0) {
+                                                        positionMs = restoreMs
+                                                        dispatchSeek(prepared, restoreMs, exact = true)
+                                                    }
+                                                    if (shouldAutoPlayOnPrepare && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                                                         prepared.start()
                                                         isPlaying = true
                                                     } else {
                                                         isPlaying = false
-                                                        wasPlayingBeforePause = true
+                                                        wasPlayingBeforePause = shouldAutoPlayOnPrepare
                                                     }
                                                 }
                                                 mp.setOnErrorListener { _, what, extra ->
@@ -372,13 +427,13 @@ fun InAppVideoPlayerDialog(
                                 }
                             },
                             onRelease = { releasePlayer() },
-                            modifier = videoModifier
+                            modifier = videoModifier.alpha(if (isPrepared && videoAspectRatio > 0f) 1f else 0f)
                         )
                     }
 
                     if (!isPrepared) {
                         CircularProgressIndicator(color = CalmTheme.Crimson, strokeWidth = 2.5.dp)
-                    } else if (!isPlaying) {
+                    } else if (!isPlaying && !isScrubbing) {
                         Box(
                             modifier = Modifier
                                 .size(60.dp)
@@ -399,7 +454,7 @@ fun InAppVideoPlayerDialog(
 
             HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
 
-            // Transport & Export Bar (centered max-width on tablets)
+            // Transport & Export Bar (reserved height so viewport never jumps on prepare)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = CalmTheme.Surface
@@ -415,72 +470,78 @@ fun InAppVideoPlayerDialog(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (isPrepared && durationMs > 0) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        val controlsReady = isPrepared && durationMs > 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(if (controlsReady) 1f else 0f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = CalmTheme.SurfaceHigh,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clickable(enabled = controlsReady) { togglePlayPause() }
                             ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = CalmTheme.SurfaceHigh,
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clickable { togglePlayPause() }
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
-                                            contentDescription = if (isPlaying) "Pause" else "Play",
-                                            tint = CalmTheme.InkPrimary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        tint = CalmTheme.InkPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
-                                Text(
-                                    text = formatPlayerTime(positionMs),
-                                    color = CalmTheme.InkSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                                Slider(
-                                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
-                                    onValueChange = { target ->
-                                        if (!isScrubbing) {
-                                            isScrubbing = true
-                                            wasPlayingBeforeScrub = isPlaying
-                                            if (isPlaying) {
-                                                runCatching { mediaPlayerRef?.pause() }
-                                                isPlaying = false
-                                            }
+                            }
+                            Text(
+                                text = formatPlayerTime(positionMs),
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Slider(
+                                enabled = controlsReady,
+                                value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
+                                onValueChange = { target ->
+                                    if (!isScrubbing) {
+                                        isScrubbing = true
+                                        resumeAfterSeek = false
+                                        wasPlayingBeforeScrub = isPlaying
+                                        if (isPlaying) {
+                                            runCatching { mediaPlayerRef?.pause() }
+                                            isPlaying = false
                                         }
-                                        positionMs = target.toInt()
-                                        seekToMs(positionMs, liveScrub = true)
-                                    },
-                                    onValueChangeFinished = {
-                                        seekToMs(positionMs, liveScrub = false)
+                                    }
+                                    seekToMs(target.toInt(), liveScrub = true)
+                                },
+                                onValueChangeFinished = {
+                                    resumeAfterSeek = true
+                                    seekToMs(positionMs, liveScrub = false)
+                                    if (!seekInFlight) {
+                                        resumeAfterSeek = false
                                         isScrubbing = false
                                         if (wasPlayingBeforeScrub && isPrepared) {
                                             runCatching { mediaPlayerRef?.start() }
                                             isPlaying = true
                                         }
                                         wasPlayingBeforeScrub = false
-                                    },
-                                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = CalmTheme.Crimson,
-                                        activeTrackColor = CalmTheme.Crimson,
-                                        inactiveTrackColor = CalmTheme.SurfaceHigh
-                                    ),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = formatPlayerTime(durationMs),
-                                    color = CalmTheme.InkSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
+                                    }
+                                },
+                                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = CalmTheme.Crimson,
+                                    activeTrackColor = CalmTheme.Crimson,
+                                    inactiveTrackColor = CalmTheme.SurfaceHigh
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = formatPlayerTime(durationMs),
+                                color = CalmTheme.InkSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
 
                         val hasActionButtons = onPublishVideo != null ||

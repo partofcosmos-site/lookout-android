@@ -15,6 +15,7 @@ import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.Crop
@@ -96,8 +97,9 @@ data class LocalVideoExportResult(
 /**
  * Pure Kotlin + Jetpack Media3 1.11.1 hardware-accelerated video editor engine:
  * - Multi-segment trimming & middle-cut deletion via [EditedMediaItemSequence]
+ * - Clockwise [ScaleAndRotateTransformation] applied BEFORE redaction & crop so masks and crops align with the rotated frame
  * - Time-bounded regional mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
- * - Normalized [Crop] and clockwise [ScaleAndRotateTransformation] (applied after redaction so masks stay pixel-locked)
+ * - Normalized [Crop] in rotated frame space
  * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [EditedMediaItem.Builder.setFrameRate]
  * - Faststart (moov-at-front) H.264 MP4 output via [InAppMp4Muxer]
  * - Automatic retry without trim optimization if a device's hardware decoder/muxer rejects fast-trim keyframe alignment.
@@ -228,7 +230,7 @@ object LocalVideoEditorEngine {
         }
     }
 
-    @OptIn(UnstableApi::class)
+    @OptIn(UnstableApi::class, ExperimentalApi::class)
     private suspend fun runTransformerExport(
         context: Context,
         inputUri: Uri,
@@ -246,12 +248,7 @@ object LocalVideoEditorEngine {
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
 
-        var cumulativeOutMs = 0L
         val editedItems = keptSegments.map { seg ->
-            val segOutStartMs = cumulativeOutMs
-            val segOutDurationMs = (seg.durationMs / safeSpeed).toLong().coerceAtLeast(1L)
-            cumulativeOutMs += segOutDurationMs
-
             val clippedMediaItem = MediaItem.Builder()
                 .setUri(inputUri)
                 .setClippingConfiguration(
@@ -262,18 +259,18 @@ object LocalVideoEditorEngine {
                 )
                 .build()
 
-            // Offset redaction timestamps into the composition-relative output timeline for this segment
+            // Media3 passes item-local PTS starting at 0 for each clipped EditedMediaItem
             val segBoxes = redactions.mapNotNull { box ->
                 val overlapStart = maxOf(box.startMs, seg.startMs)
                 val overlapEnd = minOf(box.endMs, seg.endMs)
                 if (overlapEnd <= overlapStart) null
                 else {
-                    val outStartMs = segOutStartMs + ((overlapStart - seg.startMs) / safeSpeed).toLong()
-                    val outEndMs = maxOf(
-                        outStartMs + 33L,
-                        segOutStartMs + ((overlapEnd - seg.startMs) / safeSpeed).toLong()
+                    val localStartMs = ((overlapStart - seg.startMs) / safeSpeed).toLong()
+                    val localEndMs = maxOf(
+                        localStartMs + 33L,
+                        ((overlapEnd - seg.startMs) / safeSpeed).toLong()
                     )
-                    box.copy(startMs = outStartMs, endMs = outEndMs)
+                    box.copy(startMs = localStartMs, endMs = localEndMs)
                 }
             }
 
@@ -289,20 +286,21 @@ object LocalVideoEditorEngine {
                 builder.setFrameRate(30)
             }
 
+            // Apply rotation FIRST so masks and crop rects (drawn in rotated preview space) align 1:1
             val videoEffects = mutableListOf<Effect>()
-            if (segBoxes.isNotEmpty()) {
-                videoEffects.add(TimedRedactionGlEffect(segBoxes))
-            }
-            if (!crop.isFullFrame) {
-                val ndc = toMedia3CropNdc(crop)
-                videoEffects.add(Crop(ndc[0], ndc[1], ndc[2], ndc[3]))
-            }
             if (normRotation != 0) {
                 videoEffects.add(
                     ScaleAndRotateTransformation.Builder()
                         .setRotationDegrees(toMedia3CcwRotationDegrees(normRotation))
                         .build()
                 )
+            }
+            if (segBoxes.isNotEmpty()) {
+                videoEffects.add(TimedRedactionGlEffect(segBoxes))
+            }
+            if (!crop.isFullFrame) {
+                val ndc = toMedia3CropNdc(crop)
+                videoEffects.add(Crop(ndc[0], ndc[1], ndc[2], ndc[3]))
             }
             if (videoEffects.isNotEmpty()) {
                 builder.setEffects(Effects(emptyList(), videoEffects))

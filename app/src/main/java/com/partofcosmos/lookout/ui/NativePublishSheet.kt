@@ -51,6 +51,7 @@ import com.partofcosmos.lookout.protocol.LapsePanelClient
 import com.partofcosmos.lookout.protocol.LapsePublishResult
 import com.partofcosmos.lookout.protocol.LookoutApiClient
 import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -64,12 +65,20 @@ private val GraphiteInkPrimary = Color(0xFFF4F4F5)
 private val GraphiteInkSecondary = Color(0xFF9A9AA3)
 private val GraphiteInkMuted = Color(0xFF63636D)
 
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Throwable) {
+    Result.failure(e)
+}
+
 /**
  * 100% Native Publish-to-Lapse Dialog with:
  * - Self-healing 404 "no draft for that panel" recovery: stops ACTIVE/PAUSED sessions before
  *   triggering Lookout /compile, re-polls Lookout session metadata for newly resolved panel tokens,
- *   and waits until Lapse creates the draft.
- * - Parallel panelInfo + Hackatime projects fetch with explicit failure tracking.
+ *   skips polling for local or already-COMPLETED dead drafts, and waits until Lapse creates the draft.
+ * - Parallel panelInfo + Hackatime projects fetch with explicit loaded/failure tracking.
  * - Accurate existing-vs-new Hackatime project indicator with Neutral Graphite visual polish.
  * - Dismiss lock during submission so in-flight publishes are never aborted mid-request.
  */
@@ -88,12 +97,14 @@ fun NativePublishDialog(
     val scope = rememberCoroutineScope()
     val client = remember { LapsePanelClient() }
 
-    var activePanelToken by remember(panelToken) { mutableStateOf(panelToken) }
+    var activePanelToken by remember(panelToken) { mutableStateOf(panelToken.trim()) }
     var isLoading by remember(panelToken) { mutableStateOf(true) }
+    var panelLoaded by remember(panelToken) { mutableStateOf(false) }
     var loadingMessage by remember(panelToken) { mutableStateOf("Loading Hackatime projects...") }
     var isSubmitting by remember(panelToken) { mutableStateOf(false) }
     var loadError by remember(panelToken) { mutableStateOf<String?>(null) }
     var submitError by remember(panelToken) { mutableStateOf<String?>(null) }
+    var submitErrorCode by remember(panelToken) { mutableStateOf<Int?>(null) }
     var draftMissingPermanently by remember(panelToken) { mutableStateOf(false) }
     var reloadNonce by remember(panelToken) { mutableIntStateOf(0) }
 
@@ -118,11 +129,20 @@ fun NativePublishDialog(
 
     LaunchedEffect(panelToken, reloadNonce) {
         isLoading = true
+        panelLoaded = false
         loadingMessage = "Loading Hackatime projects..."
         loadError = null
         submitError = null
+        submitErrorCode = null
         draftMissingPermanently = false
-        var currentToken = activePanelToken
+        var currentToken = activePanelToken.trim()
+
+        if (currentToken.isBlank()) {
+            draftMissingPermanently = true
+            loadError = "Missing Lapse publish token for this recording."
+            isLoading = false
+            return@LaunchedEffect
+        }
 
         suspend fun loadPanel(tok: String) = coroutineScope {
             val infoDeferred = async { client.fetchPanelInfo(tok) }
@@ -130,75 +150,98 @@ fun NativePublishDialog(
             infoDeferred.await() to projsDeferred.await()
         }
 
-        var loaded = runCatching { loadPanel(currentToken) }
+        var loaded = runCatchingCancellable { loadPanel(currentToken) }
 
         // Auto-recover when Lapse returns 404 "no draft for that panel" (e.g. session stuck in Lookout edit-hold)
         if (loaded.isFailure &&
             isMissingDraftError(loaded.exceptionOrNull()) &&
             !sessionToken.isNullOrBlank() &&
+            !LookoutApiClient.isLocalToken(sessionToken) &&
             lookoutApi != null
         ) {
             loadingMessage = "Finalizing Lookout session for Lapse..."
-            val sessionInfo = runCatching { lookoutApi.getSession(sessionToken) }.getOrNull()
+            val sessionInfo = runCatchingCancellable { lookoutApi.getSession(sessionToken) }.getOrNull()
             if (sessionInfo != null) {
+                val initialTokenBeforeRefresh = currentToken
                 val refreshedTok = LapsePanelClient.extractPanelToken(sessionInfo.panelUrl)
                     ?: LapsePanelClient.extractPanelToken(sessionInfo.redirectUrl)
                 if (!refreshedTok.isNullOrBlank()) {
                     currentToken = refreshedTok
                     activePanelToken = refreshedTok
                 }
-                if (sessionInfo.status == SessionLifecycleStatus.ACTIVE ||
-                    sessionInfo.status == SessionLifecycleStatus.PAUSED
-                ) {
-                    val stopped = runCatching { lookoutApi.stopSession(sessionToken, edit = false) }.getOrNull()
-                    val stopTok = LapsePanelClient.extractPanelToken(stopped?.panelUrl)
-                        ?: LapsePanelClient.extractPanelToken(stopped?.redirectUrl)
-                    if (!stopTok.isNullOrBlank()) {
-                        currentToken = stopTok
-                        activePanelToken = stopTok
+
+                if (sessionInfo.status == SessionLifecycleStatus.COMPLETE) {
+                    // Already completed: only retry once if Lookout returned a newer panel token;
+                    // never sleep 20s polling a dead 404 panel.
+                    if (currentToken != initialTokenBeforeRefresh) {
+                        loaded = runCatchingCancellable { loadPanel(currentToken) }
                     }
-                    val comp = runCatching { lookoutApi.compileSession(sessionToken) }.getOrNull()
-                    val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
-                        ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
-                    if (!compTok.isNullOrBlank()) {
-                        currentToken = compTok
-                        activePanelToken = compTok
-                    }
-                } else if (sessionInfo.status == SessionLifecycleStatus.STOPPED) {
-                    val comp = runCatching { lookoutApi.compileSession(sessionToken) }.getOrNull()
-                    val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
-                        ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
-                    if (!compTok.isNullOrBlank()) {
-                        currentToken = compTok
-                        activePanelToken = compTok
-                    }
-                }
-                // Poll Lookout session metadata + Lapse panel up to 10 times (20s) while draft is created
-                for (attempt in 1..10) {
-                    delay(2_000L)
-                    loadingMessage = "Waiting for Lapse draft ($attempt/10)..."
-                    if (attempt % 2 == 1) {
-                        val polled = runCatching { lookoutApi.getSession(sessionToken) }.getOrNull()
-                        val polledTok = LapsePanelClient.extractPanelToken(polled?.panelUrl)
-                            ?: LapsePanelClient.extractPanelToken(polled?.redirectUrl)
-                        if (!polledTok.isNullOrBlank()) {
-                            currentToken = polledTok
-                            activePanelToken = polledTok
+                } else {
+                    if (sessionInfo.status == SessionLifecycleStatus.ACTIVE ||
+                        sessionInfo.status == SessionLifecycleStatus.PAUSED
+                    ) {
+                        val stopped = runCatchingCancellable { lookoutApi.stopSession(sessionToken, edit = false) }.getOrNull()
+                        val stopTok = LapsePanelClient.extractPanelToken(stopped?.panelUrl)
+                            ?: LapsePanelClient.extractPanelToken(stopped?.redirectUrl)
+                        if (!stopTok.isNullOrBlank()) {
+                            currentToken = stopTok
+                            activePanelToken = stopTok
+                        }
+                        val comp = runCatchingCancellable { lookoutApi.compileSession(sessionToken) }.getOrNull()
+                        val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
+                            ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
+                        if (!compTok.isNullOrBlank()) {
+                            currentToken = compTok
+                            activePanelToken = compTok
+                        }
+                    } else if (sessionInfo.status == SessionLifecycleStatus.STOPPED) {
+                        val comp = runCatchingCancellable { lookoutApi.compileSession(sessionToken) }.getOrNull()
+                        val compTok = LapsePanelClient.extractPanelToken(comp?.panelUrl)
+                            ?: LapsePanelClient.extractPanelToken(comp?.redirectUrl)
+                        if (!compTok.isNullOrBlank()) {
+                            currentToken = compTok
+                            activePanelToken = compTok
                         }
                     }
-                    val retryRes = runCatching { loadPanel(currentToken) }
-                    loaded = retryRes
-                    if (retryRes.isSuccess) break
+                    // Poll Lookout session metadata + Lapse panel up to 10 times (20s) while draft is created
+                    for (attempt in 1..10) {
+                        delay(2_000L)
+                        loadingMessage = "Waiting for Lapse draft ($attempt/10)..."
+                        var polledCompleted = false
+                        var tokenChanged = false
+                        if (attempt % 2 == 1) {
+                            val polled = runCatchingCancellable { lookoutApi.getSession(sessionToken) }.getOrNull()
+                            polledCompleted = polled?.status == SessionLifecycleStatus.COMPLETE
+                            val polledTok = LapsePanelClient.extractPanelToken(polled?.panelUrl)
+                                ?: LapsePanelClient.extractPanelToken(polled?.redirectUrl)
+                            if (!polledTok.isNullOrBlank() && polledTok != currentToken) {
+                                currentToken = polledTok
+                                activePanelToken = polledTok
+                                tokenChanged = true
+                            }
+                        }
+                        val retryRes = runCatchingCancellable { loadPanel(currentToken) }
+                        loaded = retryRes
+                        if (retryRes.isSuccess) break
+                        if (polledCompleted && !tokenChanged && isMissingDraftError(retryRes.exceptionOrNull())) {
+                            break
+                        }
+                    }
                 }
             }
         }
 
         loaded.onSuccess { (info, projsRes) ->
+            panelLoaded = true
             handle = info.handle
             hackatimeLinked = info.hackatimeLinked
             alreadySubmitted = info.alreadySubmitted
             if (title.isBlank() && !info.suggestedName.isNullOrBlank()) {
                 title = info.suggestedName
+                    .replace(Regex("[\\p{Cntrl}]+"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .take(60)
             }
             val projs = projsRes.getOrElse { emptyList() }
             projects = projs
@@ -209,6 +252,7 @@ fun NativePublishDialog(
                 selectedProject = matched ?: configured.ifBlank { projs.firstOrNull().orEmpty() }
             }
         }.onFailure { err ->
+            panelLoaded = false
             val msg = err.message ?: "Failed to load Lapse publish panel"
             if (isMissingDraftError(err)) {
                 draftMissingPermanently = true
@@ -353,11 +397,30 @@ fun NativePublishDialog(
                         }
                     }
 
+                    val cleanTitle = remember(title) {
+                        title
+                            .replace(Regex("[\\p{Cntrl}]+"), " ")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                    }
+                    val titleTooShort = title.isNotEmpty() && cleanTitle.length < 2
+
                     OutlinedTextField(
                         value = title,
-                        onValueChange = { if (it.length <= 60) title = it },
+                        onValueChange = { raw ->
+                            val sanitized = raw.replace("\r", "").replace("\n", " ")
+                            if (sanitized.length <= 60) {
+                                title = sanitized
+                                submitError = null
+                                submitErrorCode = null
+                            }
+                        },
                         label = { Text("Timelapse Title (${title.length}/60)", color = GraphiteInkSecondary, fontSize = 12.sp) },
                         placeholder = { Text("Building Lookout Android", color = GraphiteInkMuted) },
+                        supportingText = if (titleTooShort) {
+                            { Text("Enter at least 2 characters", color = Color(0xFFFBBF24), fontSize = 11.sp) }
+                        } else null,
+                        isError = titleTooShort,
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -373,8 +436,14 @@ fun NativePublishDialog(
 
                     OutlinedTextField(
                         value = description,
-                        onValueChange = { if (it.length <= 280) description = it },
-                        label = { Text("Description (optional · ${description.length}/280)", color = GraphiteInkSecondary, fontSize = 12.sp) },
+                        onValueChange = {
+                            if (it.length <= 280) {
+                                description = it
+                                submitError = null
+                                submitErrorCode = null
+                            }
+                        },
+                        label = { Text("Description (optional \u00B7 ${description.length}/280)", color = GraphiteInkSecondary, fontSize = 12.sp) },
                         maxLines = 3,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -390,7 +459,7 @@ fun NativePublishDialog(
 
                     val normalizedProject = remember(selectedProject) {
                         selectedProject
-                            .replace(Regex("[\\p{Cntrl}]+"), "")
+                            .replace(Regex("[\\p{Cntrl}]+"), " ")
                             .replace(Regex("\\s+"), " ")
                             .trim()
                     }
@@ -401,7 +470,7 @@ fun NativePublishDialog(
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Hackatime Project", color = GraphiteInkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        if (hackatimeLinked && projects.isNotEmpty()) {
+                        if (panelLoaded && hackatimeLinked && projects.isNotEmpty()) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(projects) { proj ->
                                     val selected = matchedExisting.equals(proj, ignoreCase = true)
@@ -414,7 +483,11 @@ fun NativePublishDialog(
                                                 color = if (selected) GraphiteInkPrimary else GraphiteHairline,
                                                 shape = RoundedCornerShape(999.dp)
                                             )
-                                            .clickable { selectedProject = proj }
+                                            .clickable {
+                                                selectedProject = proj
+                                                submitError = null
+                                                submitErrorCode = null
+                                            }
                                             .padding(horizontal = 13.dp, vertical = 7.dp)
                                     ) {
                                         Text(
@@ -427,10 +500,17 @@ fun NativePublishDialog(
                                 }
                             }
                         }
-                        if (hackatimeLinked) {
+                        if (panelLoaded && hackatimeLinked) {
                             OutlinedTextField(
                                 value = selectedProject,
-                                onValueChange = { if (it.length <= 128) selectedProject = it },
+                                onValueChange = { raw ->
+                                    val sanitized = raw.replace("\r", "").replace("\n", " ")
+                                    if (sanitized.length <= 128) {
+                                        selectedProject = sanitized
+                                        submitError = null
+                                        submitErrorCode = null
+                                    }
+                                },
                                 placeholder = { Text("Tap existing project above or type a new name", color = GraphiteInkMuted, fontSize = 12.sp) },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
@@ -446,8 +526,14 @@ fun NativePublishDialog(
                             )
                         }
 
-                        // Explicit existing vs. new project indicator
+                        // Explicit existing vs. new project indicator (never mislabels failed panel loads as unlinked)
                         val (badgeBg, badgeBorder, badgeTextColor, badgeCopy) = when {
+                            !panelLoaded -> Quad(
+                                Color(0x14FFFFFF),
+                                GraphiteHairline,
+                                GraphiteInkSecondary,
+                                "Panel details unavailable \u00B7 tap Retry above"
+                            )
                             !hackatimeLinked -> Quad(
                                 Color(0x14FFFFFF),
                                 GraphiteHairline,
@@ -499,7 +585,7 @@ fun NativePublishDialog(
                                     fontWeight = FontWeight.Medium,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (hackatimeLinked && projectsLoadFailed) {
+                                if (panelLoaded && hackatimeLinked && projectsLoadFailed) {
                                     TextButton(
                                         enabled = !isRetryingProjects && !isSubmitting,
                                         onClick = {
@@ -554,10 +640,15 @@ fun NativePublishDialog(
                         }
                     }
 
-                    val finalProject = if (hackatimeLinked) {
+                    val finalProject = if (panelLoaded && hackatimeLinked) {
                         (matchedExisting ?: normalizedProject).takeIf { it.isNotBlank() }
                     } else null
-                    val canSubmit = !isSubmitting && !draftMissingPermanently && title.trim().length >= 2
+                    val canSubmit = !isSubmitting &&
+                        !draftMissingPermanently &&
+                        panelLoaded &&
+                        activePanelToken.isNotBlank() &&
+                        loadError == null &&
+                        cleanTitle.length >= 2
 
                     submitError?.let { err ->
                         Surface(
@@ -571,17 +662,19 @@ fun NativePublishDialog(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(err, color = Color(0xFFFF8A80), fontSize = 12.sp)
-                                if (finalProject != null && matchedExisting == null) {
+                                val isProjectValidationErr = submitErrorCode == 400 || submitErrorCode == 422
+                                if (isProjectValidationErr && finalProject != null && matchedExisting == null) {
                                     TextButton(
                                         enabled = canSubmit,
                                         onClick = {
                                             scope.launch {
                                                 isSubmitting = true
                                                 submitError = null
-                                                runCatching {
+                                                submitErrorCode = null
+                                                runCatchingCancellable {
                                                     client.publishTimelapse(
                                                         panelToken = activePanelToken,
-                                                        name = title.trim(),
+                                                        name = cleanTitle,
                                                         description = description.trim(),
                                                         visibility = visibility,
                                                         hackatimeProject = null
@@ -590,6 +683,7 @@ fun NativePublishDialog(
                                                     publishResult = res
                                                     onPublished(res)
                                                 }.onFailure { e2 ->
+                                                    submitErrorCode = (e2 as? HttpStatusException)?.code
                                                     submitError = e2.message ?: "Publish failed"
                                                 }
                                                 isSubmitting = false
@@ -611,10 +705,11 @@ fun NativePublishDialog(
                             scope.launch {
                                 isSubmitting = true
                                 submitError = null
-                                runCatching {
+                                submitErrorCode = null
+                                runCatchingCancellable {
                                     client.publishTimelapse(
                                         panelToken = activePanelToken,
-                                        name = title.trim(),
+                                        name = cleanTitle,
                                         description = description.trim(),
                                         visibility = visibility,
                                         hackatimeProject = finalProject
@@ -623,6 +718,7 @@ fun NativePublishDialog(
                                     publishResult = res
                                     onPublished(res)
                                 }.onFailure { err ->
+                                    submitErrorCode = (err as? HttpStatusException)?.code
                                     submitError = err.message ?: "Publish failed"
                                 }
                                 isSubmitting = false

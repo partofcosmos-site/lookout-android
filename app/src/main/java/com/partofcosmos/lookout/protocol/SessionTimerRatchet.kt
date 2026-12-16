@@ -91,10 +91,11 @@ class SessionTimerRatchet(
     @Synchronized
     fun onServerTrackedSeconds(serverTrackedSeconds: Int, nowMs: Long = clockMs()) {
         if (serverTrackedSeconds > baseSeconds) {
-            val prevDisplay = if (active) getDisplaySeconds(nowMs) else baseSeconds
+            val effectiveNow = holdNowMs ?: nowMs
+            val prevDisplay = if (active) getDisplaySeconds(effectiveNow) else baseSeconds
             baseSeconds = serverTrackedSeconds
             val overshootSec = (prevDisplay - serverTrackedSeconds).coerceIn(0, slackSeconds)
-            lastSyncMs = nowMs - overshootSec * 1_000L
+            lastSyncMs = effectiveNow - overshootSec * 1_000L
             highestDisplaySeconds = max(highestDisplaySeconds, serverTrackedSeconds + overshootSec)
         }
     }

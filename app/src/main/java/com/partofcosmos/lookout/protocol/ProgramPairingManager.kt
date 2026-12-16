@@ -3,6 +3,7 @@ package com.partofcosmos.lookout.protocol
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -64,7 +65,7 @@ class ProgramPairingManager(
     private val baseUrl: String = LookoutApiClient.DEFAULT_BASE_URL,
     private val http: OkHttpClient = sharedHttp
 ) {
-    private val appContext: Context? = context?.applicationContext
+    private val appContext: Context? = context?.applicationContext ?: context
 
     private val prefs by lazy {
         requireNotNull(appContext) { "Context required for persistent pairing store" }
@@ -225,7 +226,7 @@ class ProgramPairingManager(
 
         try {
             val sessionToken = http.newCall(req).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
+                if (resp.code == 401) {
                     unlinkLocal(program.name)
                     return@withContext InstantStartResult.NeedsRePair("Session expired \u2014 please reconnect")
                 }
@@ -237,12 +238,13 @@ class ProgramPairingManager(
                 json.optString("sessionToken").trim()
             }
 
-            if (LookoutApiClient.extractToken(sessionToken) == null) {
-                return@withContext InstantStartResult.Failed("Program returned an invalid session token")
-            }
+            val cleanToken = LookoutApiClient.extractToken(sessionToken)
+                ?: return@withContext InstantStartResult.Failed("Program returned an invalid session token")
 
-            val info = apiClient.getSession(sessionToken)
-            InstantStartResult.Started(sessionToken, info)
+            val info = apiClient.getSession(cleanToken)
+            InstantStartResult.Started(cleanToken, info)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             InstantStartResult.Failed(t.message ?: "Instant start failed")
         }

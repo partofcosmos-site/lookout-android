@@ -22,6 +22,14 @@ object CodingAppRegistry {
     private const val KEY_TRACKED_PACKAGES = "tracked_packages"
     private const val KEY_TRACK_ALL_APPS = "track_all_apps"
 
+    private val prefsLock = Any()
+
+    @Volatile
+    private var cachedTrackedPackages: Set<String>? = null
+
+    @Volatile
+    private var cachedTrackAllApps: Boolean? = null
+
     val KNOWN_APPS: List<KnownCodingApp> = listOf(
         KnownCodingApp(
             packageName = "com.termux",
@@ -123,31 +131,52 @@ object CodingAppRegistry {
         KNOWN_APPS.mapTo(LinkedHashSet()) { it.packageName }
 
     private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun findKnownApp(packageName: String): KnownCodingApp? = knownByPackage[packageName]
 
     fun getTrackedPackages(context: Context): Set<String> {
-        val sp = prefs(context)
-        if (!sp.contains(KEY_TRACKED_PACKAGES)) {
-            return defaultTrackedPackages.toSet()
+        cachedTrackedPackages?.let { return it }
+        return synchronized(prefsLock) {
+            cachedTrackedPackages?.let { return@synchronized it }
+            val sp = prefs(context)
+            val loaded = if (!sp.contains(KEY_TRACKED_PACKAGES)) {
+                defaultTrackedPackages.toSet()
+            } else {
+                sp.getStringSet(KEY_TRACKED_PACKAGES, emptySet()).orEmpty().toSet()
+            }
+            cachedTrackedPackages = loaded
+            loaded
         }
-        return sp.getStringSet(KEY_TRACKED_PACKAGES, emptySet()).orEmpty().toSet()
     }
 
     fun setPackageTracked(context: Context, pkg: String, tracked: Boolean) {
         val cleanPkg = pkg.trim()
         if (cleanPkg.isEmpty()) return
-        val updated = getTrackedPackages(context).toMutableSet()
-        if (tracked) updated.add(cleanPkg) else updated.remove(cleanPkg)
-        prefs(context).edit().putStringSet(KEY_TRACKED_PACKAGES, updated).apply()
+        synchronized(prefsLock) {
+            val updated = getTrackedPackages(context).toMutableSet()
+            if (tracked) updated.add(cleanPkg) else updated.remove(cleanPkg)
+            val frozen = updated.toSet()
+            cachedTrackedPackages = frozen
+            prefs(context).edit().putStringSet(KEY_TRACKED_PACKAGES, frozen).apply()
+        }
     }
 
-    fun isTrackAllAppsEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_TRACK_ALL_APPS, false)
+    fun isTrackAllAppsEnabled(context: Context): Boolean {
+        cachedTrackAllApps?.let { return it }
+        return synchronized(prefsLock) {
+            cachedTrackAllApps?.let { return@synchronized it }
+            val loaded = prefs(context).getBoolean(KEY_TRACK_ALL_APPS, false)
+            cachedTrackAllApps = loaded
+            loaded
+        }
+    }
 
     fun setTrackAllAppsEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_TRACK_ALL_APPS, enabled).apply()
+        synchronized(prefsLock) {
+            cachedTrackAllApps = enabled
+            prefs(context).edit().putBoolean(KEY_TRACK_ALL_APPS, enabled).apply()
+        }
     }
 
     fun isPackageTracked(context: Context, pkg: String): Boolean =

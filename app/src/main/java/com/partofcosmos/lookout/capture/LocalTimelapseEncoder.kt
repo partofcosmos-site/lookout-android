@@ -42,13 +42,16 @@ data class EncodedTimelapseResult(
 /**
  * Pure on-device H.264 MP4 stitcher & Official Lookout Clips Mode encoder using MediaCodec + MediaMuxer.
  * - Serializes hardware MediaCodec encodes behind a single-permit Semaphore to prevent codec exhaustion / OOM.
- * - Sets KEY_MAX_B_FRAMES = 0 (API 29+) and AVCProfileBaseline (< API 29) so deterministic PTS never scrambles.
- * - Decodes JPEGs with power-of-two inSampleSize + RGB_565 to cut peak Bitmap RAM.
+ * - Sets KEY_MAX_B_FRAMES = 0 (API 29+) so deterministic PTS never scrambles on Exynos/Snapdragon B-frame reordering.
+ * - Uses 5ms bounded per-frame drain and resets EOS retry counter on progress so Exynos C2 never drops frames.
+ * - Decodes JPEGs with power-of-two inSampleSize + ARGB_8888 (memory-safe without RGB_565 dark-UI banding).
  * - Uses atomic `.tmp` -> final rename for session MP4s so mid-encode crashes never corrupt `timelapse.mp4`.
  */
 object LocalTimelapseEncoder {
 
     private const val BG_COLOR: Int = 0xFF06090B.toInt()
+    private const val PER_FRAME_DRAIN_TIMEOUT_US: Long = 5_000L
+    private const val EOS_DRAIN_TIMEOUT_US: Long = 10_000L
     private val encodeSemaphore = Semaphore(permits = 1)
 
     fun chooseAdaptiveFps(frameCount: Int): Int = when {
@@ -82,7 +85,7 @@ object LocalTimelapseEncoder {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val opts = BitmapFactory.Options().apply {
             inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
@@ -93,7 +96,7 @@ object LocalTimelapseEncoder {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val opts = BitmapFactory.Options().apply {
             inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
@@ -114,7 +117,7 @@ object LocalTimelapseEncoder {
     }
 
     private fun moveAtomically(src: File, dst: File): Boolean {
-        return runCatching {
+        val atomicMoved = runCatching {
             Files.move(
                 src.toPath(),
                 dst.toPath(),
@@ -122,13 +125,35 @@ object LocalTimelapseEncoder {
                 StandardCopyOption.ATOMIC_MOVE
             )
             true
-        }.getOrElse {
-            if (src.renameTo(dst)) {
-                true
-            } else {
-                dst.delete()
-                src.renameTo(dst)
-            }
+        }.getOrDefault(false)
+        if (atomicMoved) return true
+
+        val replaceMoved = runCatching {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+            true
+        }.getOrDefault(false)
+        if (replaceMoved) return true
+
+        if (src.renameTo(dst)) return true
+
+        // Safe backup-and-swap fallback: never delete existing dst without a backup to restore on failure.
+        val parent = dst.parentFile ?: return false
+        val backup = File(parent, "${dst.name}.bak")
+        val hadDst = dst.exists()
+        if (hadDst) {
+            if (backup.exists()) backup.delete()
+            if (!dst.renameTo(backup)) return false
+        }
+        return if (src.renameTo(dst)) {
+            if (backup.exists()) runCatching { backup.delete() }
+            true
+        } else {
+            if (hadDst && backup.exists()) runCatching { backup.renameTo(dst) }
+            false
         }
     }
 
@@ -183,8 +208,6 @@ object LocalTimelapseEncoder {
                 setInteger(MediaFormat.KEY_PRIORITY, 1) // non-realtime best-effort DVFS (low thermal on Exynos)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                } else {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 }
                 if (Build.VERSION.SDK_INT >= 35) {
                     setInteger(MediaFormat.KEY_IMPORTANCE, 1)
@@ -216,8 +239,9 @@ object LocalTimelapseEncoder {
 
                 fun drainEncoder(endOfStream: Boolean) {
                     if (endOfStream) enc.signalEndOfInputStream()
-                    val timeoutUs = if (endOfStream) 10_000L else 0L
+                    val timeoutUs = if (endOfStream) EOS_DRAIN_TIMEOUT_US else PER_FRAME_DRAIN_TIMEOUT_US
                     var eosRetries = 0
+                    var frameDrainSteps = 0
                     while (true) {
                         val outIndex = enc.dequeueOutputBuffer(bufferInfo, timeoutUs)
                         when {
@@ -226,6 +250,7 @@ object LocalTimelapseEncoder {
                                 if (++eosRetries > 200) break
                             }
                             outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                eosRetries = 0
                                 if (!muxerStarted) {
                                     trackIndex = mx.addTrack(enc.outputFormat)
                                     mx.start()
@@ -233,6 +258,7 @@ object LocalTimelapseEncoder {
                                 }
                             }
                             outIndex >= 0 -> {
+                                eosRetries = 0
                                 val encoded = enc.getOutputBuffer(outIndex)
                                 if (encoded != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
                                     encoded.position(bufferInfo.offset)
@@ -248,6 +274,7 @@ object LocalTimelapseEncoder {
                                 }
                                 enc.releaseOutputBuffer(outIndex, false)
                                 if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                                if (!endOfStream && ++frameDrainSteps >= 16) break
                             }
                         }
                     }
@@ -281,7 +308,11 @@ object LocalTimelapseEncoder {
                     }
                 }
 
-                if (submittedFrames > 0) drainEncoder(endOfStream = true)
+                if (submittedFrames > 0) {
+                    // Brief pre-EOS drain so Exynos C2 acquires the final Surface buffer before EOS arrives.
+                    drainEncoder(endOfStream = false)
+                    drainEncoder(endOfStream = true)
+                }
                 // Strict teardown order (StopCodecAfterSurfaceRemovalCrashMediaServerQuirk): muxer -> codec -> inputSurface
                 if (muxerStarted) {
                     muxerStarted = false
@@ -365,8 +396,6 @@ object LocalTimelapseEncoder {
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                } else {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 }
                 if (Build.VERSION.SDK_INT >= 35) {
                     setInteger(MediaFormat.KEY_IMPORTANCE, 1)
@@ -398,8 +427,9 @@ object LocalTimelapseEncoder {
 
                 fun drainEncoder(endOfStream: Boolean) {
                     if (endOfStream) enc.signalEndOfInputStream()
-                    val timeoutUs = if (endOfStream) 10_000L else 0L
+                    val timeoutUs = if (endOfStream) EOS_DRAIN_TIMEOUT_US else PER_FRAME_DRAIN_TIMEOUT_US
                     var eosRetries = 0
+                    var frameDrainSteps = 0
                     while (true) {
                         val outIndex = enc.dequeueOutputBuffer(bufferInfo, timeoutUs)
                         when {
@@ -408,6 +438,7 @@ object LocalTimelapseEncoder {
                                 if (++eosRetries > 200) break
                             }
                             outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                eosRetries = 0
                                 if (!muxerStarted) {
                                     trackIndex = mx.addTrack(enc.outputFormat)
                                     mx.start()
@@ -415,6 +446,7 @@ object LocalTimelapseEncoder {
                                 }
                             }
                             outIndex >= 0 -> {
+                                eosRetries = 0
                                 val encoded = enc.getOutputBuffer(outIndex)
                                 if (encoded != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
                                     encoded.position(bufferInfo.offset)
@@ -430,6 +462,7 @@ object LocalTimelapseEncoder {
                                 }
                                 enc.releaseOutputBuffer(outIndex, false)
                                 if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                                if (!endOfStream && ++frameDrainSteps >= 16) break
                             }
                         }
                     }
@@ -467,6 +500,8 @@ object LocalTimelapseEncoder {
                 }
 
                 if (submittedFrames > 0) {
+                    // Brief pre-EOS drain so Exynos C2 acquires the final Surface buffer before EOS arrives.
+                    drainEncoder(endOfStream = false)
                     drainEncoder(endOfStream = true)
                 }
 
@@ -501,6 +536,10 @@ object LocalTimelapseEncoder {
                     width = videoW,
                     height = videoH
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
             } finally {
                 if (muxerStarted) {
                     muxerStarted = false

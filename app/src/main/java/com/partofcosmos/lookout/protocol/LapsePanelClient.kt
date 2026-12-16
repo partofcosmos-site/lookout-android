@@ -43,74 +43,86 @@ class LapsePanelClient(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     suspend fun fetchPanelInfo(panelToken: String): LapsePanelInfo = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${apiBase.trimEnd('/')}/lookout/panel/$panelToken")
-            .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
-            .get()
-            .build()
-        http.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val msg = extractErrorMessage(body, "Panel load failed (HTTP ${resp.code})")
-                throw HttpStatusException(resp.code, msg)
+        val cleanToken = panelToken.trim()
+        if (cleanToken.isEmpty()) {
+            throw HttpStatusException(400, "Missing Lapse panel token")
+        }
+        withGetRetry {
+            val req = Request.Builder()
+                .url("${apiBase.trimEnd('/')}/lookout/panel/$cleanToken")
+                .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val msg = extractErrorMessage(body, "Panel load failed (HTTP ${resp.code})")
+                    throw HttpStatusException(resp.code, msg)
+                }
+                val json = runCatching { JSONObject(body) }.getOrElse {
+                    throw IOException("Invalid panel response from Lapse")
+                }
+                val sub = json.opt("submitted")
+                val submitted = when (sub) {
+                    null, JSONObject.NULL -> false
+                    is Boolean -> sub
+                    is String -> sub.isNotBlank() &&
+                        !sub.equals("false", ignoreCase = true) &&
+                        !sub.equals("null", ignoreCase = true)
+                    else -> true
+                }
+                LapsePanelInfo(
+                    draftId = json.optCleanString("draftId").orEmpty(),
+                    handle = json.optCleanString("handle").orEmpty(),
+                    hackatimeLinked = json.optBoolean("hackatimeLinked", false),
+                    suggestedName = json.optCleanString("suggestedName"),
+                    alreadySubmitted = submitted
+                )
             }
-            val json = runCatching { JSONObject(body) }.getOrElse {
-                throw IOException("Invalid panel response from Lapse")
-            }
-            val sub = json.opt("submitted")
-            val submitted = when (sub) {
-                null, JSONObject.NULL -> false
-                is Boolean -> sub
-                is String -> sub.isNotBlank() &&
-                    !sub.equals("false", ignoreCase = true) &&
-                    !sub.equals("null", ignoreCase = true)
-                else -> true
-            }
-            LapsePanelInfo(
-                draftId = json.optString("draftId"),
-                handle = json.optString("handle"),
-                hackatimeLinked = json.optBoolean("hackatimeLinked", false),
-                suggestedName = json.optString("suggestedName").takeIf { it.isNotBlank() && it != "null" },
-                alreadySubmitted = submitted
-            )
         }
     }
 
     suspend fun fetchHackatimeProjectsResult(panelToken: String): Result<List<String>> =
         withContext(Dispatchers.IO) {
+            val cleanToken = panelToken.trim()
+            if (cleanToken.isEmpty()) {
+                return@withContext Result.failure(HttpStatusException(400, "Missing Lapse panel token"))
+            }
             try {
-                val req = Request.Builder()
-                    .url("${apiBase.trimEnd('/')}/lookout/panel/$panelToken/hackatime-projects")
-                    .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
-                    .get()
-                    .build()
-                http.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        val msg = extractErrorMessage(body, "Failed to load Hackatime projects (HTTP ${resp.code})")
-                        return@withContext Result.failure(HttpStatusException(resp.code, msg))
-                    }
-                    val trimmed = body.trim()
-                    val arr: JSONArray = when {
-                        trimmed.startsWith("[") -> JSONArray(trimmed)
-                        trimmed.isEmpty() -> JSONArray()
-                        else -> JSONObject(trimmed).optJSONArray("projects") ?: JSONArray()
-                    }
-                    val list = buildList {
-                        for (i in 0 until arr.length()) {
-                            val item = arr.opt(i)
-                            val name = when (item) {
-                                is String -> item.trim()
-                                is JSONObject -> item.optString("name")
-                                    .ifBlank { item.optString("title") }
-                                    .trim()
-                                else -> ""
+                val projects = withGetRetry {
+                    val req = Request.Builder()
+                        .url("${apiBase.trimEnd('/')}/lookout/panel/$cleanToken/hackatime-projects")
+                        .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
+                        .get()
+                        .build()
+                    http.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val msg = extractErrorMessage(body, "Failed to load Hackatime projects (HTTP ${resp.code})")
+                            throw HttpStatusException(resp.code, msg)
+                        }
+                        val trimmed = body.trim()
+                        val arr: JSONArray = when {
+                            trimmed.startsWith("[") -> JSONArray(trimmed)
+                            trimmed.isEmpty() -> JSONArray()
+                            else -> JSONObject(trimmed).optJSONArray("projects") ?: JSONArray()
+                        }
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val item = arr.opt(i)
+                                val name = when (item) {
+                                    is String -> item.trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+                                    is JSONObject -> item.optCleanString("name")
+                                        ?: item.optCleanString("title")
+                                        ?: ""
+                                    else -> ""
+                                }
+                                if (name.isNotBlank()) add(name)
                             }
-                            if (name.isNotBlank()) add(name)
                         }
                     }
-                    Result.success(list)
                 }
+                Result.success(projects)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -128,16 +140,30 @@ class LapsePanelClient(
         visibility: String,
         hackatimeProject: String?
     ): LapsePublishResult = withContext(Dispatchers.IO) {
+        val cleanToken = panelToken.trim()
+        if (cleanToken.isEmpty()) {
+            throw HttpStatusException(400, "Missing Lapse panel token")
+        }
+        val cleanName = name
+            .replace(Regex("[\\p{Cntrl}]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(60)
+        val cleanProject = hackatimeProject
+            ?.replace(Regex("[\\p{Cntrl}]+"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.take(128)
         val payload = JSONObject().apply {
-            put("name", name.trim().take(60))
+            put("name", cleanName)
             put("description", description.trim().take(280))
             put("visibility", if (visibility.equals("PUBLIC", ignoreCase = true)) "PUBLIC" else "UNLISTED")
-            if (!hackatimeProject.isNullOrBlank()) {
-                put("hackatimeProject", hackatimeProject.trim().take(128))
+            if (!cleanProject.isNullOrBlank()) {
+                put("hackatimeProject", cleanProject)
             }
         }
         val req = Request.Builder()
-            .url("${apiBase.trimEnd('/')}/lookout/panel/$panelToken")
+            .url("${apiBase.trimEnd('/')}/lookout/panel/$cleanToken")
             .header("X-Lookout-Client", LookoutApiClient.DEFAULT_CLIENT_INFO)
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
@@ -161,8 +187,8 @@ class LapsePanelClient(
                     }
                     return@withContext LapsePublishResult(
                         published = json.optBoolean("published", false),
-                        timelapseId = json.optString("timelapseId").takeIf { it.isNotBlank() && it != "null" },
-                        url = json.optString("url").takeIf { it.isNotBlank() && it != "null" }
+                        timelapseId = json.optCleanString("timelapseId"),
+                        url = json.optCleanString("url")
                     )
                 }
             } catch (e: CancellationException) {
@@ -182,15 +208,68 @@ class LapsePanelClient(
         throw (lastErr ?: IOException("Publish failed"))
     }
 
+    private suspend fun <T> withGetRetry(block: suspend () -> T): T {
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HttpStatusException) {
+                if (attempt == 1 && e.code in RETRYABLE_HTTP_CODES) {
+                    lastErr = e
+                    delay(800L)
+                } else {
+                    throw e
+                }
+            } catch (e: IOException) {
+                if (attempt == 1) {
+                    lastErr = e
+                    delay(800L)
+                } else {
+                    throw e
+                }
+            }
+        }
+        throw (lastErr ?: IOException("Request failed"))
+    }
+
+    private fun JSONObject.optCleanString(key: String): String? {
+        if (isNull(key)) return null
+        val raw = opt(key)
+        if (raw == null || raw === JSONObject.NULL) return null
+        val s = raw.toString().trim()
+        return s.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+    }
+
+    private fun extractErrorFromJson(node: Any?): String? = when (node) {
+        null, JSONObject.NULL -> null
+        is String -> node.trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        is JSONObject -> {
+            listOf("message", "error", "detail", "reason", "errors")
+                .firstNotNullOfOrNull { key ->
+                    if (node.has(key) && !node.isNull(key)) extractErrorFromJson(node.opt(key)) else null
+                }
+        }
+        is JSONArray -> {
+            (0 until node.length()).firstNotNullOfOrNull { idx ->
+                extractErrorFromJson(node.opt(idx))
+            }
+        }
+        else -> null
+    }
+
     private fun extractErrorMessage(body: String, fallback: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return fallback
         val parsed = runCatching {
-            val j = JSONObject(body)
-            listOf("error", "message", "detail")
-                .map { j.optString(it).trim() }
-                .firstOrNull { it.isNotBlank() && it != "null" }
-                .orEmpty()
-        }.getOrNull().orEmpty()
-        return parsed.ifBlank { fallback }
+            when {
+                trimmed.startsWith("{") -> extractErrorFromJson(JSONObject(trimmed))
+                trimmed.startsWith("[") -> extractErrorFromJson(JSONArray(trimmed))
+                else -> null
+            }
+        }.getOrNull()
+        return parsed?.takeIf { it.isNotBlank() } ?: fallback
     }
 
     companion object {

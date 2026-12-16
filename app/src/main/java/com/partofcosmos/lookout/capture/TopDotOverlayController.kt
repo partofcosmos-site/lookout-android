@@ -273,6 +273,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     @Volatile
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
     private var currentConfig: OverlayConfig = loadConfig(context)
+    private var cachedThemeStyle: OverlayThemeStyle? = null
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -411,6 +412,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
         expandedTimerView = null
         pauseResumeBtn = null
         stopBtn = null
+        cachedThemeStyle = null
         isExpanded = false
         if (!preserveLifecycle) {
             userManuallyCollapsed = false
@@ -715,7 +717,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     private fun attachView() {
-        val style = themeStyle(currentConfig.theme)
+        val style = themeStyle(currentConfig.theme).also { cachedThemeStyle = it }
         val scale = currentConfig.size.scale
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedX = prefs.getInt(KEY_OFFSET_X, 0)
@@ -986,7 +988,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     private fun renderState(state: RecorderUiState) {
-        val style = themeStyle(currentConfig.theme)
+        val style = cachedThemeStyle ?: themeStyle(currentConfig.theme).also { cachedThemeStyle = it }
         val active = state.status == SessionLifecycleStatus.ACTIVE
         val paused = state.status == SessionLifecycleStatus.PAUSED
         val dotColor = when {

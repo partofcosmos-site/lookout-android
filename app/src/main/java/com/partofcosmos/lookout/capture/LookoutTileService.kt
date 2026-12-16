@@ -1,5 +1,6 @@
 package com.partofcosmos.lookout.capture
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -25,6 +26,7 @@ class LookoutTileService : TileService() {
     private var tileScope: CoroutineScope? = null
     private var lastTileState: Int = -1
     private var lastTileStatus: SessionLifecycleStatus? = null
+    private var lastTileLabel: String? = null
     private var lastTileSubtitle: String? = null
 
     override fun onStartListening() {
@@ -32,6 +34,7 @@ class LookoutTileService : TileService() {
         tileScope?.cancel()
         lastTileState = -1
         lastTileStatus = null
+        lastTileLabel = null
         lastTileSubtitle = null
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         tileScope = scope
@@ -49,6 +52,7 @@ class LookoutTileService : TileService() {
         super.onStopListening()
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val s = LookoutCaptureService.state.value
@@ -66,7 +70,7 @@ class LookoutTileService : TileService() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val pi = PendingIntent.getActivity(
                         this,
-                        4042,
+                        0,
                         launch,
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                     )
@@ -87,6 +91,7 @@ class LookoutTileService : TileService() {
             runCatching {
                 val intent = Intent(this, LookoutCaptureService::class.java).apply {
                     this.action = action
+                    putExtra(LookoutCaptureService.EXTRA_STARTED_AS_FGS, true)
                 }
                 ContextCompat.startForegroundService(this, intent)
             }
@@ -118,12 +123,14 @@ class LookoutTileService : TileService() {
         }
         if (desiredState == lastTileState &&
             s.status == lastTileStatus &&
+            desiredLabel == lastTileLabel &&
             desiredSubtitle == lastTileSubtitle
         ) {
             return
         }
         lastTileState = desiredState
         lastTileStatus = s.status
+        lastTileLabel = desiredLabel
         lastTileSubtitle = desiredSubtitle
 
         tile.state = desiredState

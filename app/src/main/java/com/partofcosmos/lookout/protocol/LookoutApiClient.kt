@@ -25,13 +25,7 @@ class LookoutApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val clientInfo: String = DEFAULT_CLIENT_INFO,
     val clockOffset: ClockOffset = ClockOffset(),
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val http: OkHttpClient = sharedHttpClient
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val jpegMediaType = "image/jpeg".toMediaType()
@@ -349,8 +343,8 @@ class LookoutApiClient(
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val capturedAt = o.optString("capturedAt")
-                val screenshotId = o.optString("screenshotId")
+                val capturedAt = optCleanString(o, "capturedAt").orEmpty()
+                val screenshotId = optCleanString(o, "screenshotId").orEmpty()
                 if (capturedAt.isNotBlank()) {
                     add(VideoUnit(capturedAt = capturedAt, screenshotId = screenshotId, frameCount = o.optInt("frameCount", 1)))
                 }
@@ -363,8 +357,8 @@ class LookoutApiClient(
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val start = o.optString("start")
-                val end = o.optString("end")
+                val start = optCleanString(o, "start").orEmpty()
+                val end = optCleanString(o, "end").orEmpty()
                 if (start.isNotBlank() && end.isNotBlank()) {
                     add(CutInterval(start = start, end = end))
                 }
@@ -377,12 +371,12 @@ class LookoutApiClient(
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id").ifBlank { "mask-$i" }
+                val id = optCleanString(o, "id") ?: "mask-$i"
                 add(
                     MaskRegion(
                         id = id,
-                        start = o.optString("start"),
-                        end = o.optString("end"),
+                        start = optCleanString(o, "start").orEmpty(),
+                        end = optCleanString(o, "end").orEmpty(),
                         startSec = o.optDouble("startSec", 0.0),
                         endSec = o.optDouble("endSec", 0.0),
                         x = o.optDouble("x", 0.0),
@@ -407,7 +401,7 @@ class LookoutApiClient(
 
     private fun parseSessionInfo(json: JSONObject, defaultStatus: String = "idle"): SessionInfo {
         return SessionInfo(
-            status = SessionLifecycleStatus.fromRaw(json.optString("status", defaultStatus)),
+            status = SessionLifecycleStatus.fromRaw(optCleanString(json, "status") ?: defaultStatus),
             trackedSeconds = json.optInt("trackedSeconds", 0),
             screenshotCount = json.optInt("screenshotCount", 0),
             totalActiveSeconds = json.optInt("totalActiveSeconds", 0),
@@ -423,7 +417,11 @@ class LookoutApiClient(
     }
 
     private fun optCleanString(json: JSONObject, key: String): String? {
-        return json.optString(key).takeIf { it.isNotBlank() && it != "null" }
+        if (json.isNull(key)) return null
+        val raw = json.opt(key)
+        if (raw == null || raw === JSONObject.NULL) return null
+        val s = raw.toString().trim()
+        return s.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 
     private fun extractErrorDetail(bodyStr: String): String? {
@@ -432,8 +430,8 @@ class LookoutApiClient(
         val fromJson = runCatching {
             val j = JSONObject(trimmed)
             listOf("error", "message", "detail")
-                .map { j.optString(it).trim() }
-                .firstOrNull { it.isNotBlank() && it != "null" }
+                .mapNotNull { optCleanString(j, it) }
+                .firstOrNull()
         }.getOrNull()
         if (!fromJson.isNullOrBlank()) return fromJson
         // Avoid dumping raw HTML pages into UI errors
@@ -499,8 +497,8 @@ class LookoutApiClient(
                 if (attempt >= maxAttempts) break
                 delay(backoff)
                 backoff *= 2
-            } catch (t: Throwable) {
-                lastError = t
+            } catch (e: Exception) {
+                lastError = e
                 attempt++
                 if (attempt >= maxAttempts) break
                 delay(backoff)
@@ -518,6 +516,17 @@ class LookoutApiClient(
         val DEFAULT_CLIENT_INFO: String = "Lookout Android/${BuildConfig.VERSION_NAME} (Android)"
         const val LOCAL_TOKEN_PREFIX = "local-"
         const val MAX_CLIP_BYTES = 8 * 1024 * 1024 // 8 MiB official server cap
+
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .callTimeout(45, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
 
         fun isLocalToken(token: String?): Boolean =
             !token.isNullOrBlank() && token.startsWith(LOCAL_TOKEN_PREFIX)

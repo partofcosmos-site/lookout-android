@@ -159,6 +159,7 @@ class HackatimeClient(
                 val accepted = mutableSetOf<Int>()
                 val rejected = mutableSetOf<Int>()
                 var itemAuthFailed = false
+                var resultMessage = "OK"
                 val parsed = runCatching { JSONObject(body).optJSONArray("responses") }.getOrNull()
                 if (parsed != null && parsed.length() == batch.size) {
                     for (i in 0 until parsed.length()) {
@@ -170,13 +171,24 @@ class HackatimeClient(
                             itemCode == 400 || itemCode == 422 -> rejected.add(i)
                         }
                     }
+                    if (itemAuthFailed) {
+                        resultMessage = "Invalid Hackatime API key"
+                    }
                 } else {
                     val trimmed = body.trim()
-                    val isValidJsonOrEmpty = trimmed.isEmpty() ||
-                        runCatching { JSONObject(trimmed); true }.getOrDefault(false) ||
-                        runCatching { JSONArray(trimmed); true }.getOrDefault(false)
-                    if (isValidJsonOrEmpty) {
-                        for (i in batch.indices) accepted.add(i)
+                    val jsonObj = runCatching { JSONObject(trimmed) }.getOrNull()
+                    val hasJsonError = jsonObj != null && hasTruthyErrorField(jsonObj)
+                    if (hasJsonError) {
+                        resultMessage = extractMessage(body, resp.code)
+                    } else {
+                        val isValidJsonOrEmpty = trimmed.isEmpty() ||
+                            jsonObj != null ||
+                            runCatching { JSONArray(trimmed); true }.getOrDefault(false)
+                        if (isValidJsonOrEmpty) {
+                            for (i in batch.indices) accepted.add(i)
+                        } else {
+                            resultMessage = extractMessage(body, resp.code)
+                        }
                     }
                 }
                 return@withContext BulkHeartbeatResult(
@@ -184,7 +196,7 @@ class HackatimeClient(
                     rejectedPermanentIndices = rejected,
                     authFailed = itemAuthFailed,
                     httpCode = resp.code,
-                    message = if (itemAuthFailed) "Invalid Hackatime API key" else "OK"
+                    message = resultMessage
                 )
             }
             // Permanent 4xx batch error
@@ -196,6 +208,29 @@ class HackatimeClient(
                 message = extractMessage(body, resp.code)
             )
         }
+    }
+
+    private fun hasTruthyErrorField(json: JSONObject): Boolean {
+        if (json.has("error") && !json.isNull("error")) {
+            val raw = json.opt("error")
+            return when (raw) {
+                is Boolean -> raw
+                is String -> raw.isNotBlank() && !raw.equals("false", ignoreCase = true)
+                is JSONObject -> raw.length() > 0
+                is JSONArray -> raw.length() > 0
+                else -> true
+            }
+        }
+        if (json.has("errors") && !json.isNull("errors")) {
+            val raw = json.opt("errors")
+            return when (raw) {
+                is JSONArray -> raw.length() > 0
+                is JSONObject -> raw.length() > 0
+                is String -> raw.isNotBlank()
+                else -> true
+            }
+        }
+        return false
     }
 
     private fun extractMessage(body: String, httpCode: Int): String {
@@ -245,14 +280,16 @@ class HackatimeClient(
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         fun getApiKey(context: Context): String {
-            cachedApiKey?.let { return it }
+            cachedApiKey?.takeIf { it.isNotEmpty() }?.let { return it }
             val resolved = SecureTokenStore.migrateFromPlaintext(
                 context = context,
                 legacyPrefsName = PREFS_NAME,
                 legacyKey = KEY_API_KEY,
                 secureKey = SECURE_KEY_API_KEY
             )?.trim().orEmpty()
-            cachedApiKey = resolved
+            if (resolved.isNotEmpty()) {
+                cachedApiKey = resolved
+            }
             return resolved
         }
 
@@ -260,10 +297,11 @@ class HackatimeClient(
             val clean = extractApiKeyFromPaste(key)
             if (clean.isEmpty()) {
                 SecureTokenStore.remove(context, SECURE_KEY_API_KEY)
+                cachedApiKey = null
             } else {
                 SecureTokenStore.putString(context, SECURE_KEY_API_KEY, clean)
+                cachedApiKey = clean
             }
-            cachedApiKey = clean
             prefs(context).edit().remove(KEY_API_KEY).apply()
         }
 
