@@ -63,6 +63,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -150,8 +154,8 @@ class LookoutCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var displayListener: DisplayManager.DisplayListener? = null
-    private var currentCaptureW: Int = 0
-    private var currentCaptureH: Int = 0
+    @Volatile private var currentCaptureW: Int = 0
+    @Volatile private var currentCaptureH: Int = 0
     private var currentCaptureDpi: Int = 0
     private var reusableCaptureBitmap: Bitmap? = null
     private var reusableCropBitmap: Bitmap? = null
@@ -174,11 +178,166 @@ class LookoutCaptureService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val lifecycleMutex = Mutex()
+    private val transitionEpoch = AtomicLong(0L)
+    @Volatile private var pendingServerPauseCoalesced: Boolean = false
+    private val lifecycleChannel = Channel<LifecycleCmd>(Channel.UNLIMITED)
     private var loopJob: Job? = null
     private var tickerJob: Job? = null
     private var compilePollJob: Job? = null
-    private var activeToken: String? = null
+    @Volatile private var activeToken: String? = null
     private var topDotOverlay: TopDotOverlayController? = null
+
+    private sealed class LifecycleCmd {
+        data class Pause(
+            val token: String,
+            val epoch: Long,
+            val snapshotFrame: CapturedFrame?,
+            val fromSourceLoss: Boolean
+        ) : LifecycleCmd()
+        data class Resume(
+            val token: String,
+            val epoch: Long,
+            val alreadyOptimistic: Boolean
+        ) : LifecycleCmd()
+        data class Stop(
+            val token: String,
+            val epoch: Long,
+            val openEditHold: Boolean,
+            val wasPaused: Boolean,
+            val snapshotFrame: CapturedFrame?
+        ) : LifecycleCmd()
+        data class Discard(val epoch: Long) : LifecycleCmd()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+        startLifecycleActor()
+    }
+
+    private fun startLifecycleActor() {
+        scope.launch {
+            for (cmd in lifecycleChannel) {
+                runCatching {
+                    when (cmd) {
+                        is LifecycleCmd.Pause -> processPauseSync(cmd)
+                        is LifecycleCmd.Resume -> processResumeSync(cmd)
+                        is LifecycleCmd.Stop -> stopActiveSession(
+                            openEditHold = cmd.openEditHold,
+                            wasPaused = cmd.wasPaused,
+                            snapshotFrame = cmd.snapshotFrame
+                        )
+                        is LifecycleCmd.Discard -> discardActiveSession()
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    Log.w(TAG, "Lifecycle actor error for $cmd", err)
+                }
+            }
+        }
+    }
+
+    internal fun dispatchInstantLifecycleCommand(action: String): Boolean {
+        val token = activeToken ?: return false
+        val isLocal = LookoutApiClient.isLocalToken(token)
+        when (action) {
+            ACTION_PAUSE -> {
+                if (_state.value.status != SessionLifecycleStatus.ACTIVE) return true
+                val epoch = transitionEpoch.incrementAndGet()
+                pendingServerPauseCoalesced = false
+                ratchet.onSessionInactive(dropInterpolatedRemainder = false)
+                tickerJob?.cancel()
+                tickerJob = null
+                loopJob?.cancel()
+                releaseWakeLock()
+                val snapshot = lastValidScreenFrame
+                val secs = ratchet.getDisplaySeconds()
+                _state.update {
+                    it.copy(
+                        status = SessionLifecycleStatus.PAUSED,
+                        trackedSeconds = if (isLocal) secs else it.trackedSeconds,
+                        displaySeconds = secs,
+                        nextCaptureRemainingSec = 0,
+                        lastError = null
+                    )
+                }
+                notifyQuickSettingsTile()
+                val label = if (isLocal) "Local Paused" else "Paused"
+                updateNotification("$label · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                syncTopDotIfChanged(_state.value, force = true)
+                lifecycleChannel.trySend(LifecycleCmd.Pause(token, epoch, snapshot, fromSourceLoss = false))
+                return true
+            }
+            ACTION_RESUME -> {
+                if (_state.value.status != SessionLifecycleStatus.PAUSED) return true
+                isUiHidden = false
+                val epoch = transitionEpoch.incrementAndGet()
+                val sourceReady = activeMode == CaptureMode.CAMERA || usingShizukuMirror || mediaProjection != null
+                if (sourceReady) {
+                    acquireWakeLock()
+                    ratchet.startTicking()
+                    val secs = ratchet.getDisplaySeconds()
+                    _state.update {
+                        it.copy(
+                            status = SessionLifecycleStatus.ACTIVE,
+                            displaySeconds = secs,
+                            lastError = null
+                        )
+                    }
+                    notifyQuickSettingsTile()
+                    val label = if (isLocal) "Local Studio" else "Recording"
+                    updateNotification("$label · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                    syncTopDotIfChanged(_state.value, force = true)
+                }
+                lifecycleChannel.trySend(LifecycleCmd.Resume(token, epoch, alreadyOptimistic = sourceReady))
+                return true
+            }
+            ACTION_STOP, ACTION_STOP_AND_EDIT -> {
+                val curStatus = _state.value.status
+                if (curStatus == SessionLifecycleStatus.COMPILING ||
+                    curStatus == SessionLifecycleStatus.COMPLETE ||
+                    curStatus == SessionLifecycleStatus.STOPPED
+                ) return true
+                val wasPaused = curStatus == SessionLifecycleStatus.PAUSED
+                val epoch = transitionEpoch.incrementAndGet()
+                clearLmkRecoveryCheckpoint()
+                ratchet.beginHold()
+                tickerJob?.cancel()
+                tickerJob = null
+                loopJob?.cancel()
+                val snapshot = lastValidScreenFrame
+                _state.update {
+                    it.copy(
+                        status = SessionLifecycleStatus.COMPILING,
+                        nextCaptureRemainingSec = 0
+                    )
+                }
+                notifyQuickSettingsTile()
+                updateNotification("Finalizing timelapse...", isPaused = true)
+                syncTopDotIfChanged(_state.value, force = true)
+                lifecycleChannel.trySend(
+                    LifecycleCmd.Stop(
+                        token = token,
+                        epoch = epoch,
+                        openEditHold = (action == ACTION_STOP_AND_EDIT),
+                        wasPaused = wasPaused,
+                        snapshotFrame = snapshot
+                    )
+                )
+                return true
+            }
+            ACTION_DISCARD -> {
+                val epoch = transitionEpoch.incrementAndGet()
+                clearLmkRecoveryCheckpoint()
+                tickerJob?.cancel()
+                tickerJob = null
+                loopJob?.cancel()
+                lifecycleChannel.trySend(LifecycleCmd.Discard(epoch))
+                return true
+            }
+            else -> return false
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -198,7 +357,7 @@ class LookoutCaptureService : Service() {
         trackedSeconds: Int = _state.value.trackedSeconds,
         clipsMode: Boolean = _state.value.clipsMode,
         useShizuku: Boolean = usingShizukuMirror,
-        commitSync: Boolean = true
+        commitSync: Boolean = false
     ) {
         runCatching {
             val editor = getSharedPreferences(PREFS_LMK_RECOVERY, MODE_PRIVATE).edit()
@@ -223,7 +382,7 @@ class LookoutCaptureService : Service() {
                 .remove(KEY_LMK_TRACKED_SECONDS)
                 .remove(KEY_LMK_CLIPS_MODE)
                 .remove(KEY_LMK_SHIZUKU)
-                .commit()
+                .apply()
         }
     }
 
@@ -368,29 +527,39 @@ class LookoutCaptureService : Service() {
             }
             ACTION_PAUSE -> {
                 ensureForegroundIfStartedAsFgs("Pausing session...")
-                scope.launch { pauseActiveSession() }
+                if (!dispatchInstantLifecycleCommand(ACTION_PAUSE)) {
+                    scope.launch { pauseActiveSession() }
+                }
             }
             ACTION_RESUME -> {
                 ensureForegroundIfStartedAsFgs("Resuming session...")
                 isUiHidden = false
-                scope.launch { resumeActiveSession() }
+                if (!dispatchInstantLifecycleCommand(ACTION_RESUME)) {
+                    scope.launch { resumeActiveSession() }
+                }
             }
             ACTION_STOP -> {
                 ensureForegroundIfStartedAsFgs("Stopping session...")
                 clearLmkRecoveryCheckpoint()
-                scope.launch { stopActiveSession(openEditHold = false) }
+                if (!dispatchInstantLifecycleCommand(ACTION_STOP)) {
+                    scope.launch { stopActiveSession(openEditHold = false) }
+                }
                 return START_NOT_STICKY
             }
             ACTION_STOP_AND_EDIT -> {
                 ensureForegroundIfStartedAsFgs("Stopping session...")
                 clearLmkRecoveryCheckpoint()
-                scope.launch { stopActiveSession(openEditHold = true) }
+                if (!dispatchInstantLifecycleCommand(ACTION_STOP_AND_EDIT)) {
+                    scope.launch { stopActiveSession(openEditHold = true) }
+                }
                 return START_NOT_STICKY
             }
             ACTION_DISCARD -> {
                 ensureForegroundIfStartedAsFgs("Discarding session...")
                 clearLmkRecoveryCheckpoint()
-                scope.launch { discardActiveSession() }
+                if (!dispatchInstantLifecycleCommand(ACTION_DISCARD)) {
+                    scope.launch { discardActiveSession() }
+                }
                 return START_NOT_STICKY
             }
             ACTION_SYNC_TOP_DOT -> {
@@ -1793,6 +1962,129 @@ class LookoutCaptureService : Service() {
         }
     }
 
+    private suspend fun processPauseSync(cmd: LifecycleCmd.Pause) = lifecycleMutex.withLock {
+        val token = cmd.token
+        val isLocal = LookoutApiClient.isLocalToken(token)
+        loopJob?.cancelAndJoin()
+        loopJob = null
+        tickerJob?.cancelAndJoin()
+        tickerJob = null
+        if (isLocal) return@withLock
+
+        // Rapid Pause -> Resume coalescing: if user already resumed on the same token,
+        // skip both /pause and /resume so the server stays seamlessly ACTIVE (zero 409s).
+        if (transitionEpoch.get() != cmd.epoch && _state.value.status == SessionLifecycleStatus.ACTIVE && activeToken == token) {
+            pendingServerPauseCoalesced = true
+            return@withLock
+        }
+
+        try {
+            if (!cmd.fromSourceLoss && cmd.snapshotFrame != null && transitionEpoch.get() == cmd.epoch) {
+                withTimeoutOrNull(4_000L) {
+                    runCatching {
+                        val flushed = api.uploadFrameEndToEnd(token, cmd.snapshotFrame, isFinal = true)
+                        ratchet.onServerTrackedSeconds(flushed.trackedSeconds)
+                    }
+                }
+            }
+            if (transitionEpoch.get() != cmd.epoch && _state.value.status == SessionLifecycleStatus.ACTIVE && activeToken == token) {
+                pendingServerPauseCoalesced = true
+                return@withLock
+            }
+            val info = api.pauseSession(token)
+            ratchet.onServerTrackedSeconds(info.trackedSeconds)
+            if (transitionEpoch.get() == cmd.epoch) {
+                val secs = ratchet.getDisplaySeconds()
+                _state.update {
+                    it.copy(
+                        trackedSeconds = maxOf(it.trackedSeconds, info.trackedSeconds),
+                        displaySeconds = secs,
+                        lastError = null
+                    )
+                }
+                updateNotification("Paused · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            if (transitionEpoch.get() == cmd.epoch) {
+                val secs = ratchet.getDisplaySeconds()
+                _state.update { it.copy(displaySeconds = secs, lastError = t.message) }
+                updateNotification("Paused (offline) · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+            }
+        }
+    }
+
+    private suspend fun processResumeSync(cmd: LifecycleCmd.Resume) = lifecycleMutex.withLock {
+        if (transitionEpoch.get() != cmd.epoch) return@withLock
+        val token = activeToken ?: return@withLock
+        if (token != cmd.token) return@withLock
+
+        if (activeMode == CaptureMode.SCREEN && !usingShizukuMirror && mediaProjection == null) {
+            if (!tryFailoverToShizukuMirror()) {
+                _state.update {
+                    it.copy(
+                        status = SessionLifecycleStatus.PAUSED,
+                        lastError = "Screen projection expired. Enable Shizuku and tap Resume, or tap Record to re-grant."
+                    )
+                }
+                notifyQuickSettingsTile()
+                return@withLock
+            }
+        }
+
+        val isLocal = LookoutApiClient.isLocalToken(token)
+        val coalesced = pendingServerPauseCoalesced
+        pendingServerPauseCoalesced = false
+
+        try {
+            if (!isLocal && !coalesced) {
+                val info = api.resumeSession(token)
+                ratchet.onServerTrackedSeconds(info.trackedSeconds)
+                if (transitionEpoch.get() == cmd.epoch) {
+                    _state.update { it.copy(trackedSeconds = maxOf(it.trackedSeconds, info.trackedSeconds), lastError = null) }
+                }
+            }
+            if (transitionEpoch.get() != cmd.epoch) return@withLock
+            if (!cmd.alreadyOptimistic) {
+                acquireWakeLock()
+                ratchet.startTicking()
+                val secs = ratchet.getDisplaySeconds()
+                _state.update {
+                    it.copy(
+                        status = SessionLifecycleStatus.ACTIVE,
+                        displaySeconds = secs,
+                        lastError = null
+                    )
+                }
+                notifyQuickSettingsTile()
+                val label = if (isLocal) "Local Studio" else "Recording"
+                updateNotification("$label · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = false)
+                syncTopDotIfChanged(_state.value, force = true)
+            }
+            startTicker()
+            startCaptureLoop(token, initialWarmupMs = 200L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            if (transitionEpoch.get() == cmd.epoch) {
+                releaseWakeLock()
+                ratchet.onSessionInactive(dropInterpolatedRemainder = false)
+                val secs = ratchet.getDisplaySeconds()
+                _state.update {
+                    it.copy(
+                        status = SessionLifecycleStatus.PAUSED,
+                        displaySeconds = secs,
+                        lastError = t.message
+                    )
+                }
+                notifyQuickSettingsTile()
+                updateNotification("Paused · ${SessionTimerRatchet.formatDuration(secs)}", isPaused = true)
+                syncTopDotIfChanged(_state.value, force = true)
+            }
+        }
+    }
+
     private suspend fun pauseActiveSession(fromSourceLoss: Boolean = false) = lifecycleMutex.withLock {
         val token = activeToken ?: run {
             if (isInForeground) {
@@ -1933,7 +2225,7 @@ class LookoutCaptureService : Service() {
         }
     }
 
-    private suspend fun stopActiveSession(openEditHold: Boolean = false) {
+    private suspend fun stopActiveSession(openEditHold: Boolean = false, wasPaused: Boolean = false, snapshotFrame: CapturedFrame? = null) {
         var cloudPollToken: String? = null
         var cloudPollInitial: com.partofcosmos.lookout.protocol.SessionInfo? = null
 
@@ -1962,46 +2254,46 @@ class LookoutCaptureService : Service() {
             notifyQuickSettingsTile()
             syncTopDotIfChanged(_state.value, force = true)
             try {
-                // Grab one final frame before releasing VirtualDisplay (bounded by 12s flush budget)
-                withTimeoutOrNull(FLUSH_BUDGET_MS) {
-                    grabValidFrameWithRetry()?.let { frame ->
-                        val newCount = _state.value.screenshotCount + 1
-                        val savedPath = persistFrameToDisk(token, newCount, frame.jpegBytes)
-                        _state.update { cur ->
-                            cur.copy(
-                                screenshotCount = newCount,
-                                latestPreviewJpeg = if (isUiHidden) null else frame.jpegBytes,
-                                latestFrameWidth = frame.width,
-                                latestFrameHeight = frame.height,
-                                latestFramePath = savedPath,
-                                recentFrames = if (isUiHidden) emptyList() else (listOf(frame.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
-                            )
-                        }
-                        if (!isLocal) {
-                            runCatching { api.uploadFrameEndToEnd(token, frame, isFinal = true) }
+                // Skip grabbing a new frame when already paused (prevents post-pause capture & 409s)
+                if (!wasPaused) {
+                    withTimeoutOrNull(4_000L) {
+                        val frame = snapshotFrame ?: grabValidFrameWithRetry()
+                        frame?.let { f ->
+                            val newCount = _state.value.screenshotCount + 1
+                            val savedPath = persistFrameToDisk(token, newCount, f.jpegBytes)
+                            _state.update { cur ->
+                                cur.copy(
+                                    screenshotCount = newCount,
+                                    latestPreviewJpeg = if (isUiHidden) null else f.jpegBytes,
+                                    latestFrameWidth = f.width,
+                                    latestFrameHeight = f.height,
+                                    latestFramePath = savedPath,
+                                    recentFrames = if (isUiHidden) emptyList() else (listOf(f.jpegBytes) + cur.recentFrames).take(MAX_FILMSTRIP_FRAMES)
+                                )
+                            }
+                            if (!isLocal) {
+                                runCatching { api.uploadFrameEndToEnd(token, f, isFinal = true) }
+                            }
                         }
                     }
                 }
 
                 teardownCaptureResources(releaseWakeLock = false)
 
-                // Stitch an on-device MP4 immediately so Watch MP4 ALWAYS works cleanly!
-                updateNotification("Rendering local MP4...", isPaused = true)
-                val encoded = runCatching {
-                    LocalTimelapseEncoder.encodeSessionToMp4(sessionDirFor(token))
-                }.getOrNull()
-
-                if (encoded != null) {
-                    _state.update {
-                        it.copy(
-                            localMp4Path = encoded.mp4File.absolutePath,
-                            encodedDurationSec = encoded.durationSec,
-                            encodedFps = encoded.fps
-                        )
-                    }
-                }
-
+                updateNotification("Finalizing timelapse...", isPaused = true)
                 if (isLocal) {
+                    val encoded = runCatching {
+                        LocalTimelapseEncoder.encodeSessionToMp4(sessionDirFor(token))
+                    }.getOrNull()
+                    if (encoded != null) {
+                        _state.update {
+                            it.copy(
+                                localMp4Path = encoded.mp4File.absolutePath,
+                                encodedDurationSec = encoded.durationSec,
+                                encodedFps = encoded.fps
+                            )
+                        }
+                    }
                     ratchet.onSessionInactive()
                     val secs = ratchet.getDisplaySeconds()
                     _state.update {
@@ -2017,7 +2309,27 @@ class LookoutCaptureService : Service() {
                     }
                     notifyQuickSettingsTile()
                 } else {
-                    val stopInfo = api.stopSession(token, edit = openEditHold)
+                    // Run local MP4 stitch and cloud /stop in parallel to halve Stop-to-Ready wait
+                    val (encoded, stopInfo) = coroutineScope {
+                        val encDeferred = async(Dispatchers.IO) {
+                            runCatching { LocalTimelapseEncoder.encodeSessionToMp4(sessionDirFor(token)) }.getOrNull()
+                        }
+                        val stopDeferred = async(Dispatchers.IO) {
+                            api.stopSession(token, edit = openEditHold)
+                        }
+                        val sInfo = stopDeferred.await()
+                        val enc = encDeferred.await()
+                        enc to sInfo
+                    }
+                    if (encoded != null) {
+                        _state.update {
+                            it.copy(
+                                localMp4Path = encoded.mp4File.absolutePath,
+                                encodedDurationSec = encoded.durationSec,
+                                encodedFps = encoded.fps
+                            )
+                        }
+                    }
                     ratchet.onSessionInactive(stopInfo.trackedSeconds)
                     val holdingForEdit = openEditHold && !stopInfo.editHoldUntil.isNullOrBlank()
                     val needsPoll = !holdingForEdit &&
@@ -2212,6 +2524,8 @@ class LookoutCaptureService : Service() {
         isInForeground = false
         notifyQuickSettingsTile()
         teardownCaptureResources(releaseWakeLock = true)
+        if (activeInstance === this) activeInstance = null
+        lifecycleChannel.close()
         scope.cancel()
         super.onDestroy()
     }
@@ -2464,8 +2778,14 @@ class LookoutCaptureService : Service() {
             }
         }
 
+        @Volatile
+        private var activeInstance: LookoutCaptureService? = null
+
         fun clearPublishedSessionFrames(context: Context, token: String, publishedUrl: String?) {
-            SessionStorage.deleteFramesOnly(context, token)
+            val appCtx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { SessionStorage.deleteFramesOnly(appCtx, token) }
+            }
             _state.update { cur ->
                 if (cur.token == token) {
                     cur.copy(
@@ -2499,6 +2819,10 @@ class LookoutCaptureService : Service() {
         }
 
         fun sendCommand(context: Context, action: String) {
+            val live = activeInstance
+            if (live != null && live.dispatchInstantLifecycleCommand(action)) {
+                return
+            }
             val intent = Intent(context, LookoutCaptureService::class.java).apply {
                 this.action = action
             }

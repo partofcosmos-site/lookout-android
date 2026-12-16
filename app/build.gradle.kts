@@ -12,8 +12,8 @@ android {
         applicationId = "com.partofcosmos.lookout"
         minSdk = 26
         targetSdk = 36
-        versionCode = 41
-        versionName = "4.3.0"
+        versionCode = 42
+        versionName = "4.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -106,4 +106,36 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
+}
+
+tasks.register("verifyNoActiveLookoutRecording") {
+    doLast {
+        if (project.findProperty("forceLookoutInstall") == "true") return@doLast
+        val adb = android.adbExecutable.absolutePath
+        val targetSerial = System.getenv("ANDROID_SERIAL")
+        val serials = if (!targetSerial.isNullOrBlank()) listOf(targetSerial) else {
+            runCatching {
+                ProcessBuilder(adb, "devices").start().inputStream.bufferedReader().readLines()
+                    .mapNotNull { Regex("^(\\S+)\\s+device(\\s|$)").find(it)?.groupValues?.get(1) }
+            }.getOrDefault(emptyList())
+        }
+        for (s in serials) {
+            val out = runCatching {
+                ProcessBuilder(adb, "-s", s, "shell", "dumpsys", "activity", "services", "com.partofcosmos.lookout")
+                    .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
+            }.getOrDefault("")
+            if (out.contains("LookoutCaptureService") && out.contains("isForeground=true")) {
+                throw GradleException(
+                    "BLOCKED: Active/paused Lookout recording detected on $s. " +
+                    "Stop the recording, target another device via ANDROID_SERIAL, or pass -PforceLookoutInstall=true."
+                )
+            }
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("install") && (name.endsWith("Debug") || name.endsWith("Release"))) {
+        dependsOn("verifyNoActiveLookoutRecording")
+    }
 }

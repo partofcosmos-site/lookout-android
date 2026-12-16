@@ -4,11 +4,17 @@ import com.partofcosmos.lookout.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import okhttp3.ConnectionPool
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -101,7 +107,7 @@ class LookoutApiClient(
             .put(bytes.toRequestBody(contentType))
             .build()
         withContext(Dispatchers.IO) {
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).awaitResponse().use { resp ->
                 val errBody = if (!resp.isSuccessful) resp.body?.string()?.take(200).orEmpty() else ""
                 if (resp.code == 409) throw SessionConflictException("R2 upload rejected (409)")
                 if (!resp.isSuccessful) {
@@ -439,12 +445,28 @@ class LookoutApiClient(
         return trimmed.take(160)
     }
 
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    runCatching { response.close() }
+                }
+            }
+        })
+    }
+
     private suspend fun <T> executeJson(
         req: Request,
         sentAtMs: Long = System.currentTimeMillis(),
         parser: (JSONObject) -> T
     ): T = withContext(Dispatchers.IO) {
-        http.newCall(req).execute().use { resp ->
+        http.newCall(req).awaitResponse().use { resp ->
             val recvAtMs = System.currentTimeMillis()
             clockOffset.observeHttpDate(resp.header("Date"), sentAtMs, recvAtMs)
             val bodyStr = resp.body?.string().orEmpty()

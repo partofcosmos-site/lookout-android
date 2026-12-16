@@ -1,0 +1,5 @@
+v4.4.0:
+- Instant (<15ms) Pause, Resume, and Stop across the main Record screen, Floating Recording Bar, notification, and Quick Settings tile via in-process dispatch + cancellable OkHttp + FIFO sync actor.
+- Rapid Pause-to-Resume coalescing prevents duplicate server calls and 409 conflicts; Stop runs local MP4 encoding and cloud stop in parallel.
+- Active-recording update protection: in-app updater automatically downloads and defers APK installation until your recording finishes, and Gradle/ADB deploy guards refuse to interrupt a live session.
+- Eliminated 1 Hz SharedPreferences/Binder IPC overhead on the Floating Recording Bar, removed main-thread SharedPreferences.commit() stalls, and fixed 0-frame ghost rows in Recent Sessions.

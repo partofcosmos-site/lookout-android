@@ -36,7 +36,7 @@ An unofficial, 100% FOSS native Android client for Hack Club Lookout, Lapse, and
 - Android mobile browsers do not support `MediaDevices.getDisplayMedia()`, so browser screen timelapses do not work on Android, and background camera tabs get suspended when you switch apps or lock the screen.
 - Lookout Android brings native **Lookout Clips Mode (6 frames/min H.264 MP4)**, **Shizuku capture** (runs alongside native Android screen recorders), **Camera2 timelapses**, **on-device Media3 editing**, and **Hackatime + local WakaTime loopback tracking** to Android 10-17.
 
-## Features (v4.3.0)
+## Features (v4.4.0)
 
 - **Unified Neutral Graphite UI & Adaptive Tablet Layout**: Consistent dark studio interface across phone and tablet screens (Navigation Rail, 2-column Record/Apps/Library/Settings views, real MP4/frame thumbnails, and zero-jank async startup).
 - **Lookout Clips Mode (6 fpm)**: Captures 1 frame every 10s, encodes single-IDR H.264 MP4 clips (up to 18 frames / 8 MiB), uploads to Cloudflare R2 (`video/mp4`), and confirms with Fastify-compatible payloads (`final: true` flush on pause/stop).

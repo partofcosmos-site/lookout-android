@@ -19,6 +19,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.transition.AutoTransition
 import android.transition.TransitionManager
@@ -251,6 +252,9 @@ private data class OverlayThemeStyle(
  * status bar or camera cutout.
  */
 class TopDotOverlayController private constructor(private val context: Context) {
+    private var lastActionTapMs: Long = 0L
+    private var cachedEnabled: Boolean = true
+    private var configLoadedOnce: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -302,8 +306,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
         lastState = state
         runOnMain {
             val latest = lastState
-            currentConfig = loadConfig(context)
-            if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
+            if (!configLoadedOnce) {
+                currentConfig = loadConfig(context)
+                cachedEnabled = isEnabled(context)
+                configLoadedOnce = true
+            }
+            if (!cachedEnabled || (rootView == null && !Settings.canDrawOverlays(context))) {
                 hideInternal()
                 return@runOnMain
             }
@@ -333,6 +341,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     fun applyConfig(context: Context, config: OverlayConfig) {
+        currentConfig = config
+        cachedEnabled = isEnabled(context)
+        configLoadedOnce = true
         saveConfig(context, config)
         runOnMain {
             currentConfig = config
@@ -860,6 +871,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
             iconColor = style.iconPrimary,
             desc = "Rec"
         ) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastActionTapMs < 150L) return@makeIconButton
+            lastActionTapMs = nowMs
             when (lastState.status) {
                 SessionLifecycleStatus.ACTIVE -> {
                     Log.d(TAG, "Clicked Pause -> sending ACTION_PAUSE")
@@ -887,6 +901,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
             iconColor = Color.WHITE,
             desc = "Stop"
         ) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastActionTapMs < 150L) return@makeIconButton
+            lastActionTapMs = nowMs
             Log.d(TAG, "Clicked Stop -> sending ACTION_STOP")
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
             setExpanded(false, animate = true)

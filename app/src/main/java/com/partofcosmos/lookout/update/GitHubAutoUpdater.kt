@@ -11,6 +11,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import com.partofcosmos.lookout.capture.LookoutCaptureService
+import com.partofcosmos.lookout.protocol.SessionLifecycleStatus
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -70,7 +72,54 @@ class GitHubAutoUpdater(
         }
     }
 
-    suspend fun downloadAndTriggerInstall(context: Context, update: ReleaseUpdate): File =
+    sealed class InstallTriggerResult {
+        data class Launched(val apkFile: File) : InstallTriggerResult()
+        data class Deferred(val apkFile: File, val versionTag: String, val reason: String) : InstallTriggerResult()
+        data class NeedsPermission(val apkFile: File) : InstallTriggerResult()
+    }
+
+    data class PendingUpdate(
+        val versionTag: String,
+        val apkPath: String,
+        val stagedAtMs: Long
+    )
+
+    fun isCaptureActiveOrPaused(): Boolean {
+        val st = LookoutCaptureService.state.value.status
+        return st == SessionLifecycleStatus.ACTIVE || st == SessionLifecycleStatus.PAUSED
+    }
+
+    fun savePendingUpdate(context: Context, pending: PendingUpdate) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_PENDING_UPDATE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PENDING_TAG, pending.versionTag)
+            .putString(KEY_PENDING_PATH, pending.apkPath)
+            .putLong(KEY_PENDING_AT, pending.stagedAtMs)
+            .apply()
+    }
+
+    fun readPendingUpdate(context: Context): PendingUpdate? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_PENDING_UPDATE, Context.MODE_PRIVATE)
+        val tag = prefs.getString(KEY_PENDING_TAG, null) ?: return null
+        val path = prefs.getString(KEY_PENDING_PATH, null) ?: return null
+        val file = File(path)
+        if (!file.exists()) {
+            clearPendingUpdate(context)
+            return null
+        }
+        return PendingUpdate(tag, path, prefs.getLong(KEY_PENDING_AT, 0L))
+    }
+
+    fun clearPendingUpdate(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_PENDING_UPDATE, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
+
+    suspend fun downloadUpdate(context: Context, update: ReleaseUpdate): File =
         withContext(Dispatchers.IO) {
             val uri = Uri.parse(update.apkDownloadUrl)
             val host = uri.host?.lowercase().orEmpty()
@@ -116,30 +165,53 @@ class GitHubAutoUpdater(
             }
 
             pruneOldApks(outDir, keepFileName = apkFile.name)
-
-            val contentUri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                apkFile
-            )
-            withContext(Dispatchers.Main.immediate) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-                    val permIntent = Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${context.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(permIntent) }
-                } else {
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(contentUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    runCatching { context.startActivity(installIntent) }
-                }
-            }
             apkFile
         }
+
+    suspend fun triggerInstallIfSafe(
+        context: Context,
+        apkFile: File,
+        versionTag: String
+    ): InstallTriggerResult {
+        if (!apkFile.exists()) throw IOException("Staged APK missing: ${apkFile.name}")
+        if (isCaptureActiveOrPaused()) {
+            savePendingUpdate(context, PendingUpdate(versionTag, apkFile.absolutePath, System.currentTimeMillis()))
+            return InstallTriggerResult.Deferred(
+                apkFile = apkFile,
+                versionTag = versionTag,
+                reason = "Update $versionTag downloaded and deferred until your active recording stops."
+            )
+        }
+        clearPendingUpdate(context)
+        val contentUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            apkFile
+        )
+        return withContext(Dispatchers.Main.immediate) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(permIntent) }
+                InstallTriggerResult.NeedsPermission(apkFile)
+            } else {
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { context.startActivity(installIntent) }
+                InstallTriggerResult.Launched(apkFile)
+            }
+        }
+    }
+
+    suspend fun downloadAndTriggerInstall(context: Context, update: ReleaseUpdate): InstallTriggerResult {
+        val apkFile = downloadUpdate(context, update)
+        return triggerInstallIfSafe(context, apkFile, update.versionTag)
+    }
 
     private fun pruneOldApks(outDir: File, keepFileName: String) {
         outDir.listFiles()?.forEach { f ->
@@ -154,6 +226,10 @@ class GitHubAutoUpdater(
     }
 
     companion object {
+        private const val PREFS_PENDING_UPDATE = "lookout_pending_update"
+        private const val KEY_PENDING_TAG = "pending_version_tag"
+        private const val KEY_PENDING_PATH = "pending_apk_path"
+        private const val KEY_PENDING_AT = "pending_staged_at_ms"
         const val DEFAULT_REPO = "partofcosmos-site/lookout-android"
 
         fun isNewerVersion(current: String, candidate: String): Boolean {

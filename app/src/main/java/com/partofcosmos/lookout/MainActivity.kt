@@ -485,10 +485,26 @@ private fun LookoutAppRoot(
     val primaryProgram = programs.firstOrNull { it.isLinkable } ?: FALLBACK_LAPSE
     val isLinked = linkedPrograms.any { it.program == primaryProgram.name }
     val isLiveOrPaused = state.status == SessionLifecycleStatus.ACTIVE || state.status == SessionLifecycleStatus.PAUSED
+    var lastControlTapMs by remember { mutableStateOf(0L) }
 
     fun showToast(msg: String) {
         toastState = msg to System.nanoTime()
     }
+
+    LaunchedEffect(state.status) {
+        val isIdleOrDone = state.status == SessionLifecycleStatus.IDLE ||
+            state.status == SessionLifecycleStatus.COMPLETE ||
+            state.status == SessionLifecycleStatus.STOPPED
+        if (isIdleOrDone) {
+            val pending = withContext(Dispatchers.IO) { updater.readPendingUpdate(context) }
+            if (pending != null) {
+                showToast("Recording finished - launching deferred update ${pending.versionTag}")
+                runCatching { updater.triggerInstallIfSafe(context, File(pending.apkPath), pending.versionTag) }
+            }
+        }
+    }
+
+    
 
     fun watchSavedSession(s: SavedSession) {
         val v = s.videoUrl ?: return
@@ -1336,9 +1352,11 @@ private fun LookoutAppRoot(
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         handleShizukuTap()
                     },
-                    recentSessions = savedSessions
-                        .filter { it.screenshotCount > 0 || !it.videoUrl.isNullOrBlank() }
-                        .take(3),
+                    recentSessions = remember(savedSessions) {
+                        savedSessions
+                            .filter { it.screenshotCount > 0 }
+                            .take(3)
+                    },
                     recordThumbCache = recordThumbCache,
                     libraryThumbCache = libraryThumbCache,
                     onWatchSession = ::watchSavedSession,
@@ -1356,16 +1374,25 @@ private fun LookoutAppRoot(
                         if (recordToCloud) startCloudSession() else startLocalSession()
                     },
                     onPauseResume = {
-                        val action = if (state.status == SessionLifecycleStatus.PAUSED) {
-                            LookoutCaptureService.ACTION_RESUME
-                        } else {
-                            LookoutCaptureService.ACTION_PAUSE
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastControlTapMs >= 150L) {
+                            lastControlTapMs = now
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val action = if (state.status == SessionLifecycleStatus.PAUSED) {
+                                LookoutCaptureService.ACTION_RESUME
+                            } else {
+                                LookoutCaptureService.ACTION_PAUSE
+                            }
+                            LookoutCaptureService.sendCommand(context, action)
                         }
-                        LookoutCaptureService.sendCommand(context, action)
                     },
                     onStop = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastControlTapMs >= 150L) {
+                            lastControlTapMs = now
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
+                        }
                     },
                     onStopAndEdit = {
                         pendingEditToken = state.token
@@ -1589,6 +1616,15 @@ private fun LookoutAppRoot(
                         scope.launch {
                             isUpdating = true
                             runCatching { updater.downloadAndTriggerInstall(context, upd) }
+                                .onSuccess { res ->
+                                    when (res) {
+                                        is GitHubAutoUpdater.InstallTriggerResult.Deferred ->
+                                            showToast("Downloaded ${res.versionTag} — will install after recording stops")
+                                        is GitHubAutoUpdater.InstallTriggerResult.NeedsPermission ->
+                                            showToast("Allow 'Install unknown apps' to finish updating")
+                                        is GitHubAutoUpdater.InstallTriggerResult.Launched -> Unit
+                                    }
+                                }
                                 .onFailure { showToast("Download failed") }
                             isUpdating = false
                         }
@@ -4073,8 +4109,18 @@ private fun SettingsScreen(
                             Text("FOSS \u00B7 GitHub Releases", color = CalmTheme.InkSecondary, fontSize = 12.sp)
                         }
                         if (availableUpdate != null) {
+                            val recordingBusy = LookoutCaptureService.state.value.status == SessionLifecycleStatus.ACTIVE ||
+                                LookoutCaptureService.state.value.status == SessionLifecycleStatus.PAUSED
                             TextButton(enabled = !isUpdating, onClick = { onInstallUpdate(availableUpdate) }) {
-                                Text(if (isUpdating) "Downloading..." else "Install ${availableUpdate.versionTag}", color = CalmTheme.Mint, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    when {
+                                        isUpdating -> "Downloading..."
+                                        recordingBusy -> "Defer ${availableUpdate.versionTag}"
+                                        else -> "Install ${availableUpdate.versionTag}"
+                                    },
+                                    color = CalmTheme.Mint,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         } else {
                             TextButton(onClick = onCheckUpdates) {

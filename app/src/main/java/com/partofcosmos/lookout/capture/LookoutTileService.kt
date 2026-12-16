@@ -58,10 +58,10 @@ class LookoutTileService : TileService() {
         val s = LookoutCaptureService.state.value
         when (s.status) {
             SessionLifecycleStatus.ACTIVE -> {
-                sendCommandSafe(LookoutCaptureService.ACTION_PAUSE)
+                LookoutCaptureService.sendCommand(this, LookoutCaptureService.ACTION_PAUSE)
             }
             SessionLifecycleStatus.PAUSED -> {
-                sendCommandSafe(LookoutCaptureService.ACTION_RESUME)
+                LookoutCaptureService.sendCommand(this, LookoutCaptureService.ACTION_RESUME)
             }
             else -> {
                 launchMainActivityAndCollapse()
