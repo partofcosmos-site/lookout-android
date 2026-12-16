@@ -1,8 +1,9 @@
-# Lookout Android ProGuard rules
--keep class com.partofcosmos.lookout.shizuku.ShizukuCaptureUserService {
-    public <init>();
-    public <init>(android.content.Context);
-}
+# Lookout Android ProGuard / R8 rules
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
+
+# Keep Shizuku UserService (instantiated via reflection in remote UID 2000 process) and its full AIDL interface
+-keep class com.partofcosmos.lookout.shizuku.ShizukuCaptureUserService { *; }
+-keep class com.partofcosmos.lookout.shizuku.IShizukuCaptureService { *; }
 -keep class com.partofcosmos.lookout.shizuku.IShizukuCaptureService$** { *; }
 -keep class org.lsposed.hiddenapibypass.** { *; }
 

@@ -58,7 +58,7 @@ class HackatimeClient(
             val grandTotal = JSONObject(body)
                 .optJSONObject("data")
                 ?.optJSONObject("grand_total")
-            val text = grandTotal?.optString("text").orEmpty().ifBlank { "0 secs" }
+            val text = grandTotal?.optNonNullString("text").orEmpty().ifBlank { "0 secs" }
             val totalSeconds = grandTotal?.optDouble("total_seconds", 0.0)?.toLong()?.coerceAtLeast(0L) ?: 0L
             HackatimeTodayStats(text = text, totalSeconds = totalSeconds)
         }
@@ -210,6 +210,9 @@ class HackatimeClient(
         }
     }
 
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (has(key) && !isNull(key)) optString(key, "").trim() else ""
+
     private fun hasTruthyErrorField(json: JSONObject): Boolean {
         if (json.has("error") && !json.isNull("error")) {
             val raw = json.opt("error")
@@ -236,9 +239,21 @@ class HackatimeClient(
     private fun extractMessage(body: String, httpCode: Int): String {
         val parsed = runCatching {
             val json = JSONObject(body)
-            json.optString("error").ifBlank { json.optString("message") }
+            json.optNonNullString("error").ifBlank { json.optNonNullString("message") }
         }.getOrNull().orEmpty().trim()
-        return parsed.ifBlank { body.trim().take(160) }.ifBlank { "HTTP $httpCode" }
+        if (parsed.isNotBlank()) return parsed
+
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return "HTTP $httpCode"
+        if (trimmed.startsWith("<!", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true) ||
+            trimmed.contains("</html>", ignoreCase = true) ||
+            trimmed.contains("<body", ignoreCase = true)
+        ) {
+            val title = HTML_TITLE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            return if (title.isNotBlank()) "HTTP $httpCode ($title)" else "HTTP $httpCode"
+        }
+        return trimmed.take(160)
     }
 
     companion object {
@@ -250,11 +265,14 @@ class HackatimeClient(
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PROXY_ENABLED = "loopback_proxy_enabled"
 
+        private val HTML_TITLE_REGEX = Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
+
         private val sharedHttp: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(25, TimeUnit.SECONDS)
                 .build()
         }
 

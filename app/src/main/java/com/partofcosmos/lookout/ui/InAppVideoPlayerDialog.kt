@@ -1,6 +1,8 @@
 package com.partofcosmos.lookout.ui
 
+import android.content.Context
 import android.graphics.SurfaceTexture
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -63,24 +65,28 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 
-private object CalmTheme {
-    val Canvas = Color(0xFF101116)
-    val Surface = Color(0xFF181A22)
-    val SurfaceHigh = Color(0xFF222530)
-    val Divider = Color(0xFF242733)
-    val InkPrimary = Color(0xFFF3F4F6)
-    val InkSecondary = Color(0xFF9398AA)
-    val Crimson = Color(0xFFEC3750)
-    val Mint = Color(0xFF22C55E)
+private object ObsidianPlayerTheme {
+    val Canvas = Color(0xFF0B0B0D)
+    val Surface = Color(0xFF131316)
+    val Elevated = Color(0xFF1B1B1F)
+    val Border = Color(0xFF2A2A32)
+    val InkPrimary = Color(0xFFF4F4F6)
+    val InkMuted = Color(0xFF9A9AA3)
+    val Crimson = Color(0xFFE5484D)
+    val Emerald = Color(0xFF34D399)
 }
 
 /**
  * Built-in looping MP4 player powered by TextureView + MediaPlayer.
- * Eliminates SurfaceView z-order punch-through in dialogs, supports tap-to-play/pause,
- * OnSeekCompleteListener-gated coalesced scrubbing with zero thumb bounce, preserves true
- * video aspect ratio without layout jump, and loops cleanly.
+ * Uses Neutral Graphite Obsidian styling, FD/URL direct data sources (zero ContentResolver main-thread stall),
+ * portrait rotation metadata correction, OnSeekComplete-gated scrubbing with a 1.5s Exynos deadlock watchdog,
+ * and safe HTTPS completion looping.
  */
 @Composable
 fun InAppVideoPlayerDialog(
@@ -97,16 +103,23 @@ fun InAppVideoPlayerDialog(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val isRemoteHttp = remember(videoUri) {
+        val scheme = videoUri.scheme?.lowercase()
+        scheme == "http" || scheme == "https"
+    }
 
     var mediaPlayerRef by remember(videoUri) { mutableStateOf<MediaPlayer?>(null) }
     var activeSurfaceRef by remember(videoUri) { mutableStateOf<Surface?>(null) }
     var isPrepared by remember(videoUri) { mutableStateOf(false) }
+    var isBuffering by remember(videoUri) { mutableStateOf(false) }
     var isPlaying by remember(videoUri) { mutableStateOf(false) }
     var shouldAutoPlayOnPrepare by remember(videoUri) { mutableStateOf(true) }
     var wasPlayingBeforePause by remember(videoUri) { mutableStateOf(false) }
     var wasPlayingBeforeScrub by remember(videoUri) { mutableStateOf(false) }
     var isScrubbing by remember(videoUri) { mutableStateOf(false) }
     var seekInFlight by remember(videoUri) { mutableStateOf(false) }
+    var seekGeneration by remember(videoUri) { mutableIntStateOf(0) }
+    var lastDispatchedSeekMs by remember(videoUri) { mutableIntStateOf(-1) }
     var pendingSeekMs by remember(videoUri) { mutableStateOf<Int?>(null) }
     var pendingSeekExact by remember(videoUri) { mutableStateOf(false) }
     var resumeAfterSeek by remember(videoUri) { mutableStateOf(false) }
@@ -116,17 +129,89 @@ fun InAppVideoPlayerDialog(
     var videoWidth by remember(videoUri) { mutableIntStateOf(0) }
     var videoHeight by remember(videoUri) { mutableIntStateOf(0) }
     var videoAspectRatio by remember(videoUri) { mutableFloatStateOf(0f) }
+    var metaRotation by remember(videoUri) { mutableIntStateOf(0) }
+    var metaRawWidth by remember(videoUri) { mutableIntStateOf(0) }
+    var metaRawHeight by remember(videoUri) { mutableIntStateOf(0) }
     var errorMsg by remember(videoUri) { mutableStateOf<String?>(null) }
 
+    fun applyVideoDimensions(vw: Int, vh: Int) {
+        if (vw <= 0 || vh <= 0) return
+        val needsSwap = (metaRotation % 180) != 0 && (
+            (metaRawWidth > 0 && metaRawHeight > 0 && vw == metaRawWidth && vh == metaRawHeight) ||
+                (metaRawWidth == 0 && vw > vh)
+            )
+        val dispW = if (needsSwap) vh else vw
+        val dispH = if (needsSwap) vw else vh
+        videoWidth = dispW
+        videoHeight = dispH
+        videoAspectRatio = dispW.toFloat() / dispH.toFloat()
+    }
+
+    // Read portrait rotation metadata off the main thread for local MP4s
+    LaunchedEffect(videoUri) {
+        if (isRemoteHttp) return@LaunchedEffect
+        val result = withContext(Dispatchers.IO) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                val scheme = videoUri.scheme?.lowercase()
+                val localPath = if (scheme == "file") videoUri.path else if (scheme == null) videoUri.toString() else null
+                if (!localPath.isNullOrBlank() && File(localPath).exists()) {
+                    retriever.setDataSource(localPath)
+                } else {
+                    retriever.setDataSource(context, videoUri)
+                }
+                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                val rw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val rh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                Triple(rot, rw, rh)
+            } catch (_: Throwable) {
+                Triple(0, 0, 0)
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+        metaRotation = result.first
+        metaRawWidth = result.second
+        metaRawHeight = result.third
+        if (result.second > 0 && result.third > 0) {
+            val curW = if (videoWidth > 0) videoWidth else result.second
+            val curH = if (videoHeight > 0) videoHeight else result.third
+            applyVideoDimensions(curW, curH)
+        }
+    }
+
+    fun pausePlayback() {
+        val mp = mediaPlayerRef
+        if (mp != null && isPrepared) {
+            runCatching {
+                if (mp.isPlaying) mp.pause()
+            }
+        }
+        isPlaying = false
+        shouldAutoPlayOnPrepare = false
+    }
+
     fun releasePlayer() {
-        runCatching { mediaPlayerRef?.stop() }
-        runCatching { mediaPlayerRef?.release() }
+        mediaPlayerRef?.let { mp ->
+            // Clear all listeners BEFORE reset/release to prevent "mediaplayer went away with unhandled events"
+            runCatching { mp.setOnPreparedListener(null) }
+            runCatching { mp.setOnSeekCompleteListener(null) }
+            runCatching { mp.setOnCompletionListener(null) }
+            runCatching { mp.setOnErrorListener(null) }
+            runCatching { mp.setOnVideoSizeChangedListener(null) }
+            runCatching { mp.setOnInfoListener(null) }
+            runCatching { mp.stop() }
+            runCatching { mp.reset() }
+            runCatching { mp.release() }
+        }
         mediaPlayerRef = null
         runCatching { activeSurfaceRef?.release() }
         activeSurfaceRef = null
         isPrepared = false
+        isBuffering = false
         isPlaying = false
         seekInFlight = false
+        lastDispatchedSeekMs = -1
         pendingSeekMs = null
         pendingSeekExact = false
         resumeAfterSeek = false
@@ -136,6 +221,8 @@ fun InAppVideoPlayerDialog(
     fun dispatchSeek(mp: MediaPlayer, ms: Int, exact: Boolean) {
         val safe = ms.coerceIn(0, durationMs.coerceAtLeast(1))
         seekInFlight = true
+        seekGeneration++
+        lastDispatchedSeekMs = safe
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val useClosest = exact || durationMs <= 60_000
@@ -156,6 +243,8 @@ fun InAppVideoPlayerDialog(
         val mp = mediaPlayerRef ?: return
         if (!isPrepared) return
         if (seekInFlight) {
+            // Avoid queuing a redundant identical seek that Samsung Exynos may no-op without firing OnSeekComplete
+            if (!liveScrub && pendingSeekMs == null && lastDispatchedSeekMs == safe) return
             pendingSeekMs = safe
             pendingSeekExact = pendingSeekExact || !liveScrub
             return
@@ -175,6 +264,37 @@ fun InAppVideoPlayerDialog(
                 mp.start()
                 isPlaying = true
                 shouldAutoPlayOnPrepare = true
+            }
+        }
+    }
+
+    // 1.5s Exynos seek-complete deadlock watchdog
+    LaunchedEffect(videoUri, seekInFlight, seekGeneration) {
+        if (!seekInFlight) return@LaunchedEffect
+        delay(1_500L)
+        if (seekInFlight) {
+            val mp = mediaPlayerRef
+            val nextMs = pendingSeekMs
+            if (mp != null && isPrepared && nextMs != null) {
+                val nextExact = pendingSeekExact
+                pendingSeekMs = null
+                pendingSeekExact = false
+                dispatchSeek(mp, nextMs, exact = nextExact)
+            } else {
+                seekInFlight = false
+                pendingSeekMs = null
+                pendingSeekExact = false
+                if (resumeAfterSeek) {
+                    resumeAfterSeek = false
+                    isScrubbing = false
+                    if (wasPlayingBeforeScrub && isPrepared) {
+                        runCatching { mediaPlayerRef?.start() }
+                        isPlaying = true
+                    }
+                    wasPlayingBeforeScrub = false
+                } else {
+                    isScrubbing = false
+                }
             }
         }
     }
@@ -226,21 +346,23 @@ fun InAppVideoPlayerDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            releasePlayer()
+            onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(CalmTheme.Canvas)
+                .background(ObsidianPlayerTheme.Canvas)
                 .statusBarsPadding()
-                .navigationBarsPadding()
         ) {
             // Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CalmTheme.Surface)
+                    .background(ObsidianPlayerTheme.Surface)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -248,7 +370,7 @@ fun InAppVideoPlayerDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
-                        color = CalmTheme.InkPrimary,
+                        color = ObsidianPlayerTheme.InkPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp,
                         maxLines = 1,
@@ -257,7 +379,7 @@ fun InAppVideoPlayerDialog(
                     val resTag = if (videoWidth > 0 && videoHeight > 0) " \u00B7 ${videoWidth}\u00D7${videoHeight}" else ""
                     Text(
                         text = "$subtitle$resTag",
-                        color = CalmTheme.InkSecondary,
+                        color = ObsidianPlayerTheme.InkMuted,
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -272,16 +394,21 @@ fun InAppVideoPlayerDialog(
                                 onEditVideo()
                             }
                         ) {
-                            Text("Edit", color = CalmTheme.Crimson, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text("Edit", color = ObsidianPlayerTheme.Crimson, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
                     }
-                    TextButton(onClick = onDismiss) {
-                        Text("Close", color = CalmTheme.InkSecondary, fontSize = 13.sp)
+                    TextButton(
+                        onClick = {
+                            releasePlayer()
+                            onDismiss()
+                        }
+                    ) {
+                        Text("Close", color = ObsidianPlayerTheme.InkMuted, fontSize = 13.sp)
                     }
                 }
             }
 
-            HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
+            HorizontalDivider(thickness = 1.dp, color = ObsidianPlayerTheme.Border)
 
             // Video Viewport - True Fit Aspect Ratio (TextureView + Tap-to-Play/Pause)
             BoxWithConstraints(
@@ -303,21 +430,24 @@ fun InAppVideoPlayerDialog(
                     ) {
                         Text(
                             text = "Unable to play video inline",
-                            color = CalmTheme.InkPrimary,
+                            color = ObsidianPlayerTheme.InkPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
                         Text(
                             text = errorMsg.orEmpty(),
-                            color = CalmTheme.InkSecondary,
+                            color = ObsidianPlayerTheme.InkMuted,
                             fontSize = 12.sp
                         )
                         if (onOpenExternal != null) {
                             Button(
-                                onClick = onOpenExternal,
+                                onClick = {
+                                    pausePlayback()
+                                    onOpenExternal()
+                                },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = CalmTheme.Crimson,
+                                    containerColor = ObsidianPlayerTheme.Crimson,
                                     contentColor = Color.White
                                 )
                             ) {
@@ -351,13 +481,30 @@ fun InAppVideoPlayerDialog(
                                             mediaPlayerRef = mp
                                             runCatching {
                                                 mp.setSurface(surface)
-                                                mp.setDataSource(context, videoUri)
-                                                mp.isLooping = true
+                                                setSafeMediaPlayerDataSource(mp, context, videoUri)
+                                                // Avoid mp.isLooping on remote HTTPS streams (prevents Exynos loop-boundary stalls)
+                                                mp.isLooping = !isRemoteHttp
                                                 mp.setOnVideoSizeChangedListener { _, vw, vh ->
-                                                    if (vw > 0 && vh > 0) {
-                                                        videoWidth = vw
-                                                        videoHeight = vh
-                                                        videoAspectRatio = vw.toFloat() / vh.toFloat()
+                                                    applyVideoDimensions(vw, vh)
+                                                }
+                                                mp.setOnInfoListener { _, what, _ ->
+                                                    when (what) {
+                                                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> isBuffering = true
+                                                        MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                                                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> isBuffering = false
+                                                    }
+                                                    false
+                                                }
+                                                mp.setOnCompletionListener { completedMp ->
+                                                    if (mediaPlayerRef !== completedMp) return@setOnCompletionListener
+                                                    if (isRemoteHttp && !isScrubbing && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                                        runCatching {
+                                                            positionMs = 0
+                                                            resumePositionMs = 0
+                                                            completedMp.seekTo(0)
+                                                            completedMp.start()
+                                                            isPlaying = true
+                                                        }
                                                     }
                                                 }
                                                 mp.setOnSeekCompleteListener { completedMp ->
@@ -383,13 +530,10 @@ fun InAppVideoPlayerDialog(
                                                 }
                                                 mp.setOnPreparedListener { prepared ->
                                                     if (mediaPlayerRef !== prepared) return@setOnPreparedListener
-                                                    if (prepared.videoWidth > 0 && prepared.videoHeight > 0) {
-                                                        videoWidth = prepared.videoWidth
-                                                        videoHeight = prepared.videoHeight
-                                                        videoAspectRatio = prepared.videoWidth.toFloat() / prepared.videoHeight.toFloat()
-                                                    }
+                                                    applyVideoDimensions(prepared.videoWidth, prepared.videoHeight)
                                                     durationMs = prepared.duration.coerceAtLeast(1)
                                                     isPrepared = true
+                                                    isBuffering = false
                                                     val restoreMs = resumePositionMs.coerceIn(0, durationMs)
                                                     if (restoreMs > 0) {
                                                         positionMs = restoreMs
@@ -427,24 +571,24 @@ fun InAppVideoPlayerDialog(
                                 }
                             },
                             onRelease = { releasePlayer() },
-                            modifier = videoModifier.alpha(if (isPrepared && videoAspectRatio > 0f) 1f else 0f)
+                            modifier = videoModifier.alpha(if (isPrepared) 1f else 0f)
                         )
                     }
 
-                    if (!isPrepared) {
-                        CircularProgressIndicator(color = CalmTheme.Crimson, strokeWidth = 2.5.dp)
+                    if (!isPrepared || isBuffering) {
+                        CircularProgressIndicator(color = ObsidianPlayerTheme.Crimson, strokeWidth = 2.5.dp)
                     } else if (!isPlaying && !isScrubbing) {
                         Box(
                             modifier = Modifier
                                 .size(60.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xB30D0E14)),
+                                .background(Color(0xB30B0B0D)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = LookoutIcons.Play,
                                 contentDescription = "Play",
-                                tint = Color.White,
+                                tint = ObsidianPlayerTheme.InkPrimary,
                                 modifier = Modifier.size(28.dp)
                             )
                         }
@@ -452,15 +596,17 @@ fun InAppVideoPlayerDialog(
                 }
             }
 
-            HorizontalDivider(thickness = 1.dp, color = CalmTheme.Divider)
+            HorizontalDivider(thickness = 1.dp, color = ObsidianPlayerTheme.Border)
 
             // Transport & Export Bar (reserved height so viewport never jumps on prepare)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                color = CalmTheme.Surface
+                color = ObsidianPlayerTheme.Surface
             ) {
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -480,7 +626,7 @@ fun InAppVideoPlayerDialog(
                         ) {
                             Surface(
                                 shape = CircleShape,
-                                color = CalmTheme.SurfaceHigh,
+                                color = ObsidianPlayerTheme.Elevated,
                                 modifier = Modifier
                                     .size(36.dp)
                                     .clickable(enabled = controlsReady) { togglePlayPause() }
@@ -489,14 +635,14 @@ fun InAppVideoPlayerDialog(
                                     Icon(
                                         imageVector = if (isPlaying) LookoutIcons.Pause else LookoutIcons.Play,
                                         contentDescription = if (isPlaying) "Pause" else "Play",
-                                        tint = CalmTheme.InkPrimary,
+                                        tint = ObsidianPlayerTheme.InkPrimary,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
                             Text(
                                 text = formatPlayerTime(positionMs),
-                                color = CalmTheme.InkSecondary,
+                                color = ObsidianPlayerTheme.InkMuted,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -530,15 +676,15 @@ fun InAppVideoPlayerDialog(
                                 },
                                 valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
                                 colors = SliderDefaults.colors(
-                                    thumbColor = CalmTheme.Crimson,
-                                    activeTrackColor = CalmTheme.Crimson,
-                                    inactiveTrackColor = CalmTheme.SurfaceHigh
+                                    thumbColor = ObsidianPlayerTheme.Crimson,
+                                    activeTrackColor = ObsidianPlayerTheme.Crimson,
+                                    inactiveTrackColor = ObsidianPlayerTheme.Elevated
                                 ),
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
                                 text = formatPlayerTime(durationMs),
-                                color = CalmTheme.InkSecondary,
+                                color = ObsidianPlayerTheme.InkMuted,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -556,10 +702,13 @@ fun InAppVideoPlayerDialog(
                             ) {
                                 if (onPublishVideo != null) {
                                     Button(
-                                        onClick = onPublishVideo,
+                                        onClick = {
+                                            pausePlayback()
+                                            onPublishVideo()
+                                        },
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = CalmTheme.Crimson,
+                                            containerColor = ObsidianPlayerTheme.Crimson,
                                             contentColor = Color.White
                                         ),
                                         modifier = Modifier
@@ -575,8 +724,8 @@ fun InAppVideoPlayerDialog(
                                         onClick = onSaveToGallery,
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = CalmTheme.Mint,
-                                            contentColor = CalmTheme.Canvas
+                                            containerColor = ObsidianPlayerTheme.Emerald,
+                                            contentColor = ObsidianPlayerTheme.Canvas
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
@@ -588,11 +737,14 @@ fun InAppVideoPlayerDialog(
 
                                 if (onShareVideo != null) {
                                     Button(
-                                        onClick = onShareVideo,
+                                        onClick = {
+                                            pausePlayback()
+                                            onShareVideo()
+                                        },
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = CalmTheme.SurfaceHigh,
-                                            contentColor = CalmTheme.InkPrimary
+                                            containerColor = ObsidianPlayerTheme.Elevated,
+                                            contentColor = ObsidianPlayerTheme.InkPrimary
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
@@ -601,7 +753,7 @@ fun InAppVideoPlayerDialog(
                                         Icon(
                                             LookoutIcons.Share,
                                             contentDescription = null,
-                                            tint = CalmTheme.InkPrimary,
+                                            tint = ObsidianPlayerTheme.InkPrimary,
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Spacer(Modifier.width(5.dp))
@@ -609,11 +761,14 @@ fun InAppVideoPlayerDialog(
                                     }
                                 } else if (onOpenExternal != null) {
                                     Button(
-                                        onClick = onOpenExternal,
+                                        onClick = {
+                                            pausePlayback()
+                                            onOpenExternal()
+                                        },
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = CalmTheme.SurfaceHigh,
-                                            contentColor = CalmTheme.InkPrimary
+                                            containerColor = ObsidianPlayerTheme.Elevated,
+                                            contentColor = ObsidianPlayerTheme.InkPrimary
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
@@ -627,6 +782,28 @@ fun InAppVideoPlayerDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+private fun setSafeMediaPlayerDataSource(mp: MediaPlayer, context: Context, uri: Uri) {
+    val scheme = uri.scheme?.lowercase()
+    when {
+        scheme == "http" || scheme == "https" -> {
+            // Avoid MediaPlayer.setDataSource(context, httpUri) which probes ContentResolver on the UI thread
+            mp.setDataSource(uri.toString())
+        }
+        scheme == "file" || scheme == null -> {
+            val path = if (scheme == "file") uri.path else uri.toString()
+            val file = path?.let { File(it) }
+            if (file != null && file.exists()) {
+                FileInputStream(file).use { fis -> mp.setDataSource(fis.fd) }
+            } else {
+                mp.setDataSource(context, uri)
+            }
+        }
+        else -> {
+            mp.setDataSource(context, uri)
         }
     }
 }

@@ -76,6 +76,8 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
                         displayId,
                         surface
                     ) as? VirtualDisplay
+                }.onFailure { err ->
+                    Log.w(TAG, "Static DisplayManager.createVirtualDisplay failed on API ${Build.VERSION.SDK_INT}: ${err.message}", err)
                 }.getOrNull() ?: createShellBoundVirtualDisplay(width, height, surface)
                 virtualDisplay = vd
                 vd != null
@@ -137,8 +139,21 @@ class ShizukuCaptureUserService : IShizukuCaptureService.Stub {
      * so wrap the Shizuku UID 2000 context with packageName="com.android.shell" and strictly omit
      * VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (which triggers Samsung One UI 8/9 back-gesture lockouts).
      */
+    private fun resolveFallbackContext(): Context? {
+        hostContext?.let { return it }
+        return runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val app = atClass.getMethod("currentApplication").invoke(null) as? Context
+            app ?: (atClass.getMethod("currentActivityThread").invoke(null)?.let { thread ->
+                atClass.getMethod("getSystemContext").invoke(thread) as? Context
+            })
+        }.onFailure { err ->
+            Log.w(TAG, "ActivityThread fallback context unavailable: ${err.message}")
+        }.getOrNull()
+    }
+
     private fun createShellBoundVirtualDisplay(width: Int, height: Int, surface: Surface): VirtualDisplay? {
-        val base = hostContext ?: return null
+        val base = resolveFallbackContext() ?: return null
         return runCatching {
             val shellCtx = runCatching {
                 base.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)

@@ -19,41 +19,46 @@ data class SavedSession(
 )
 
 class SessionHistoryStore(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val lock = Any()
 
-    fun list(): List<SavedSession> {
+    fun list(): List<SavedSession> = synchronized(lock) { listLocked() }
+
+    private fun listLocked(): List<SavedSession> {
         val raw = prefs.getString(KEY_SESSIONS, null) ?: return emptyList()
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val parsed = runCatching {
                     val o = arr.getJSONObject(i)
-                    add(
-                        SavedSession(
-                            token = o.getString("token"),
-                            programName = o.optString("programName").ifBlank { "Lookout" },
-                            status = SessionLifecycleStatus.fromRaw(o.optString("status")),
-                            trackedSeconds = o.optInt("trackedSeconds", 0),
-                            screenshotCount = o.optInt("screenshotCount", 0),
-                            videoUrl = o.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" },
-                            redirectUrl = o.optString("redirectUrl").takeIf { it.isNotBlank() && it != "null" },
-                            panelUrl = o.optString("panelUrl").takeIf { it.isNotBlank() && it != "null" },
-                            publishedUrl = o.optString("publishedUrl").takeIf { it.isNotBlank() && it != "null" },
-                            publishedAtMs = if (o.has("publishedAtMs") && !o.isNull("publishedAtMs")) o.optLong("publishedAtMs") else null,
-                            updatedAtMs = o.optLong("updatedAtMs", 0L)
-                        )
+                    val token = o.optString("token")
+                    if (token.isBlank()) return@runCatching null
+                    SavedSession(
+                        token = token,
+                        programName = o.optString("programName").ifBlank { "Lookout" },
+                        status = SessionLifecycleStatus.fromRaw(o.optString("status")),
+                        trackedSeconds = o.optInt("trackedSeconds", 0),
+                        screenshotCount = o.optInt("screenshotCount", 0),
+                        videoUrl = o.optString("videoUrl").takeIf { it.isNotBlank() && it != "null" },
+                        redirectUrl = o.optString("redirectUrl").takeIf { it.isNotBlank() && it != "null" },
+                        panelUrl = o.optString("panelUrl").takeIf { it.isNotBlank() && it != "null" },
+                        publishedUrl = o.optString("publishedUrl").takeIf { it.isNotBlank() && it != "null" },
+                        publishedAtMs = if (o.has("publishedAtMs") && !o.isNull("publishedAtMs")) o.optLong("publishedAtMs") else null,
+                        updatedAtMs = o.optLong("updatedAtMs", 0L)
                     )
-                }
-            }.sortedByDescending { it.updatedAtMs }
-        }.getOrDefault(emptyList())
+                }.getOrNull()
+                if (parsed != null) add(parsed)
+            }
+        }.sortedByDescending { it.updatedAtMs }
     }
 
     fun upsert(
         token: String,
         programName: String = "Lapse",
         info: SessionInfo
-    ): List<SavedSession> {
-        val existing = list().firstOrNull { it.token == token }
+    ): List<SavedSession> = synchronized(lock) {
+        val current = listLocked()
+        val existing = current.firstOrNull { it.token == token }
         val entry = SavedSession(
             token = token,
             programName = existing?.programName ?: programName,
@@ -67,13 +72,13 @@ class SessionHistoryStore(context: Context) {
             publishedAtMs = existing?.publishedAtMs,
             updatedAtMs = System.currentTimeMillis()
         )
-        val merged = (listOf(entry) + list().filterNot { it.token == token }).take(MAX_SESSIONS)
-        saveAll(merged)
-        return merged
+        val merged = (listOf(entry) + current.filterNot { it.token == token }).take(MAX_SESSIONS)
+        saveAllLocked(merged)
+        merged
     }
 
-    fun markPublished(token: String, publishedUrl: String?): List<SavedSession> {
-        val current = list()
+    fun markPublished(token: String, publishedUrl: String?): List<SavedSession> = synchronized(lock) {
+        val current = listLocked()
         val now = System.currentTimeMillis()
         val updated = current.map { s ->
             if (s.token == token) {
@@ -84,27 +89,27 @@ class SessionHistoryStore(context: Context) {
                     updatedAtMs = now
                 )
             } else s
-        }
-        saveAll(updated)
-        return updated
+        }.sortedByDescending { it.updatedAtMs }
+        saveAllLocked(updated)
+        updated
     }
 
-    fun updateVideoUrl(token: String, videoUrl: String): List<SavedSession> {
+    fun updateVideoUrl(token: String, videoUrl: String): List<SavedSession> = synchronized(lock) {
         val now = System.currentTimeMillis()
-        val updated = list().map { s ->
+        val updated = listLocked().map { s ->
             if (s.token == token) s.copy(videoUrl = videoUrl, updatedAtMs = now) else s
-        }
-        saveAll(updated)
-        return updated
+        }.sortedByDescending { it.updatedAtMs }
+        saveAllLocked(updated)
+        updated
     }
 
-    fun remove(token: String): List<SavedSession> {
-        val updated = list().filterNot { it.token == token }
-        saveAll(updated)
-        return updated
+    fun remove(token: String): List<SavedSession> = synchronized(lock) {
+        val updated = listLocked().filterNot { it.token == token }
+        saveAllLocked(updated)
+        updated
     }
 
-    private fun saveAll(sessions: List<SavedSession>) {
+    private fun saveAllLocked(sessions: List<SavedSession>) {
         val arr = JSONArray()
         sessions.forEach { s ->
             arr.put(

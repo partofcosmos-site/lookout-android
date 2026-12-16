@@ -19,6 +19,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -50,12 +51,21 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
+private val ObsidianCanvas = Color(0xFF0B0B0D)
+private val ObsidianSurface = Color(0xFF131316)
+private val ObsidianElevated = Color(0xFF1B1B1F)
+private val ObsidianBorder = Color(0xFF2A2A32)
+private val ObsidianCrimson = Color(0xFFE5484D)
+private val ObsidianInkPrimary = Color(0xFFF4F4F6)
+private val ObsidianInkSecondary = Color(0xFF9A9AA3)
+
 /**
  * Hardened in-app WebView fallback for Hack Club Lapse / Lookout PKCE pairing & session pages.
  * - MIXED_CONTENT_NEVER_ALLOW, allowFileAccess=false, allowContentAccess=false
  * - Multi-window OAuth popup routing, BackHandler, imePadding(), onRenderProcessGone recovery
  *   via keyed WebView recreation, and full AndroidView.onRelease() detach + destroy cleanup
- * - Intercepts lookout://pair and lookout://session natively without losing Android user-gesture tokens
+ * - Intercepts lookout://pair, lookout:///pair, and lookout://session natively without losing
+ *   Android user-gesture tokens
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -94,7 +104,7 @@ fun InAppWebSheet(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = Color(0xFF0B0B0D)
+            color = ObsidianCanvas
         ) {
             Column(
                 modifier = Modifier
@@ -106,7 +116,7 @@ fun InAppWebSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFF121215))
+                        .background(ObsidianSurface)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -116,7 +126,7 @@ fun InAppWebSheet(
                     }) {
                         Text(
                             text = if (canGoBack) "Back" else "Close",
-                            color = Color(0xFF9A9AA3),
+                            color = ObsidianInkSecondary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -127,7 +137,7 @@ fun InAppWebSheet(
                     ) {
                         Text(
                             text = title,
-                            color = Color(0xFFF4F4F5),
+                            color = ObsidianInkPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -135,7 +145,7 @@ fun InAppWebSheet(
                         )
                         Text(
                             text = currentHost,
-                            color = Color(0xFF9A9AA3),
+                            color = ObsidianInkSecondary,
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -144,17 +154,23 @@ fun InAppWebSheet(
                     TextButton(onClick = { onOpenExternal(currentUrl.ifBlank { initialUrl }) }) {
                         Text(
                             text = "Browser",
-                            color = Color(0xFFF4F4F5),
+                            color = ObsidianInkPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(ObsidianBorder)
+                )
 
                 if (isLoading) {
                     LinearProgressIndicator(
-                        color = Color(0xFFF4F4F5),
-                        trackColor = Color(0xFF1C1C21),
+                        color = ObsidianInkPrimary,
+                        trackColor = ObsidianElevated,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2.dp)
@@ -165,12 +181,12 @@ fun InAppWebSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFF2B1218))
+                            .background(ObsidianCrimson.copy(alpha = 0.18f))
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(err, color = Color(0xFFFF8A8E), fontSize = 12.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = {
                             loadError = null
                             if (rendererDied) {
@@ -181,7 +197,7 @@ fun InAppWebSheet(
                                 webViewHolder[0]?.reload()
                             }
                         }) {
-                            Text("Retry", color = Color.White, fontSize = 12.sp)
+                            Text("Retry", color = ObsidianInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -231,7 +247,9 @@ fun InAppWebSheet(
 
                                 webViewClient = object : WebViewClient() {
                                     private fun handleUrl(raw: String): Boolean {
-                                        if (raw.startsWith("lookout://pair", ignoreCase = true)) {
+                                        if (raw.startsWith("lookout://pair", ignoreCase = true) ||
+                                            raw.startsWith("lookout:///pair", ignoreCase = true)
+                                        ) {
                                             if (!handledCallback) {
                                                 handledCallback = true
                                                 CookieManager.getInstance().flush()

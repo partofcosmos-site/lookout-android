@@ -17,7 +17,9 @@ enum class SessionLifecycleStatus(val raw: String) {
 
     companion object {
         fun fromRaw(raw: String?): SessionLifecycleStatus {
-            return entries.firstOrNull { it.raw.equals(raw, ignoreCase = true) } ?: IDLE
+            val normalized = raw?.trim()?.lowercase() ?: return IDLE
+            if (normalized == "completed") return COMPLETE
+            return entries.firstOrNull { it.raw == normalized } ?: IDLE
         }
     }
 }
@@ -59,7 +61,26 @@ data class CapturedFrame(
     val width: Int,
     val height: Int,
     val capturedAtIso: String
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as CapturedFrame
+        if (!jpegBytes.contentEquals(other.jpegBytes)) return false
+        if (width != other.width) return false
+        if (height != other.height) return false
+        if (capturedAtIso != other.capturedAtIso) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = jpegBytes.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + capturedAtIso.hashCode()
+        return result
+    }
+}
 
 data class EncodedClip(
     val mp4Bytes: ByteArray,
@@ -67,7 +88,28 @@ data class EncodedClip(
     val height: Int,
     val frameCount: Int,
     val capturedAtIso: String
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as EncodedClip
+        if (!mp4Bytes.contentEquals(other.mp4Bytes)) return false
+        if (width != other.width) return false
+        if (height != other.height) return false
+        if (frameCount != other.frameCount) return false
+        if (capturedAtIso != other.capturedAtIso) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = mp4Bytes.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + frameCount
+        result = 31 * result + capturedAtIso.hashCode()
+        return result
+    }
+}
 
 // Official hackclub/lookout pre-publication editor models (GET /units, POST /editing, PUT /cuts, POST /compile)
 

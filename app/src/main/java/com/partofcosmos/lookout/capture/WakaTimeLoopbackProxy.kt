@@ -38,6 +38,7 @@ object WakaTimeLoopbackProxy {
     private const val TOKEN_KEY = "wakatime_loopback_token_v1"
     private const val MAX_BODY_BYTES = 262_144
     private const val MAX_CONCURRENT_CLIENTS = 8
+    private const val SOCKET_TIMEOUT_MS = 5_000
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -47,6 +48,18 @@ object WakaTimeLoopbackProxy {
 
     @Volatile
     private var drainJob: Job? = null
+
+    @Volatile
+    private var pendingRedrain: Boolean = false
+
+    @Volatile
+    private var pendingEditor: String? = null
+
+    @Volatile
+    private var pendingEntity: String? = null
+
+    @Volatile
+    private var cachedLocalToken: String? = null
 
     @Volatile
     private var starting: Boolean = false
@@ -60,11 +73,23 @@ object WakaTimeLoopbackProxy {
 
     fun getOrCreateLocalToken(context: Context): String {
         val existing = SecureTokenStore.getString(context, TOKEN_KEY)
-        if (!existing.isNullOrBlank()) return existing
+        if (!existing.isNullOrBlank()) {
+            cachedLocalToken = existing
+            return existing
+        }
+        cachedLocalToken?.takeIf { it.isNotBlank() }?.let { cached ->
+            SecureTokenStore.putString(context, TOKEN_KEY, cached)
+            return cached
+        }
         val bytes = ByteArray(24)
         SecureRandom().nextBytes(bytes)
         val created = "lk_" + Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        SecureTokenStore.putString(context, TOKEN_KEY, created)
+        val persisted: Any = SecureTokenStore.putString(context, TOKEN_KEY, created)
+        cachedLocalToken = created
+        if (persisted == false) {
+            // Keystore temporarily unavailable; keep in-memory token so proxy auth stays consistent
+            // and retry persistence on the next getOrCreateLocalToken call.
+        }
         return created
     }
 
@@ -109,6 +134,7 @@ object WakaTimeLoopbackProxy {
                             delay(100L)
                             continue
                         }
+                        runCatching { sock.soTimeout = SOCKET_TIMEOUT_MS }
                         activeSockets.add(sock)
                         launch(Dispatchers.IO) {
                             try {
@@ -140,6 +166,7 @@ object WakaTimeLoopbackProxy {
         synchronized(this) {
             starting = false
             isRunning = false
+            pendingRedrain = false
             HackatimeTracker.setProxyRunning(false)
             runCatching { serverSocket?.close() }
             serverSocket = null
@@ -160,7 +187,7 @@ object WakaTimeLoopbackProxy {
         scope: CoroutineScope
     ) {
         sock.use { s ->
-            s.soTimeout = 5_000
+            s.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(s.getInputStream())
             val headerBytes = readUntilHeadersEnd(input) ?: return
             val headerStr = String(headerBytes, Charsets.ISO_8859_1)
@@ -177,27 +204,28 @@ object WakaTimeLoopbackProxy {
                     headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
                 }
             }
+            val corsOrigin = resolveCorsOrigin(headers["origin"])
 
             val allowedHosts = setOf("127.0.0.1:$PORT", "localhost:$PORT", "[::1]:$PORT")
             val hostHeader = headers["host"]?.lowercase()
             if (hostHeader == null || hostHeader !in allowedHosts) {
-                writeResponse(s, 403, "Forbidden", """{"error":"forbidden host"}""")
+                writeResponse(s, 403, "Forbidden", """{"error":"forbidden host"}""", corsOrigin)
                 return
             }
 
             if (method == "OPTIONS") {
-                writeResponse(s, 204, "No Content", "")
+                writeResponse(s, 204, "No Content", "", corsOrigin)
                 return
             }
 
             if (method == "GET" && path == "/health") {
                 val q = HackatimeHeartbeatQueue.count(context)
-                writeResponse(s, 200, "OK", """{"ok":true,"port":$PORT,"queued":$q}""")
+                writeResponse(s, 200, "OK", """{"ok":true,"port":$PORT,"queued":$q}""", corsOrigin)
                 return
             }
 
             if (!verifyAuth(headers["authorization"], expectedToken)) {
-                writeResponse(s, 401, "Unauthorized", """{"error":"invalid local proxy token"}""")
+                writeResponse(s, 401, "Unauthorized", """{"error":"invalid local proxy token"}""", corsOrigin)
                 return
             }
 
@@ -205,18 +233,18 @@ object WakaTimeLoopbackProxy {
             val rawContentLength = headers["content-length"]
             val contentLength = if (!isChunked && rawContentLength != null) {
                 rawContentLength.toIntOrNull() ?: run {
-                    writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""")
+                    writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""", corsOrigin)
                     return
                 }
             } else {
                 0
             }
             if (contentLength < 0) {
-                writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""")
+                writeResponse(s, 400, "Bad Request", """{"error":"invalid content-length"}""", corsOrigin)
                 return
             }
             if (contentLength > MAX_BODY_BYTES) {
-                writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""")
+                writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""", corsOrigin)
                 return
             }
 
@@ -232,11 +260,11 @@ object WakaTimeLoopbackProxy {
                 isChunked -> {
                     when (val chunked = readChunkedBody(input, MAX_BODY_BYTES)) {
                         ChunkedReadResult.TooLarge -> {
-                            writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""")
+                            writeResponse(s, 413, "Payload Too Large", """{"error":"body too large"}""", corsOrigin)
                             return
                         }
                         ChunkedReadResult.Malformed -> {
-                            writeResponse(s, 400, "Bad Request", """{"error":"malformed chunked body"}""")
+                            writeResponse(s, 400, "Bad Request", """{"error":"malformed chunked body"}""", corsOrigin)
                             return
                         }
                         is ChunkedReadResult.Ok -> chunked.bytes
@@ -244,7 +272,7 @@ object WakaTimeLoopbackProxy {
                 }
                 contentLength > 0 -> {
                     readExact(input, contentLength) ?: run {
-                        writeResponse(s, 400, "Bad Request", """{"error":"incomplete body"}""")
+                        writeResponse(s, 400, "Bad Request", """{"error":"incomplete body"}""", corsOrigin)
                         return
                     }
                 }
@@ -264,14 +292,14 @@ object WakaTimeLoopbackProxy {
                             JSONObject().put("text", text).put("total_seconds", secs)
                         )
                     )
-                    writeResponse(s, 200, "OK", json.toString())
+                    writeResponse(s, 200, "OK", json.toString(), corsOrigin)
                 }
 
                 method == "POST" && (path.endsWith("/heartbeats") || path.endsWith("/heartbeats.bulk")) -> {
                     val fallbackProject = HackatimeClient.getProject(context).ifBlank { "lookout-android" }
                     val parsed = parseHeartbeats(bodyStr, fallbackProject)
                     if (parsed.isEmpty()) {
-                        writeResponse(s, 400, "Bad Request", """{"error":"no heartbeats"}""")
+                        writeResponse(s, 400, "Bad Request", """{"error":"no heartbeats"}""", corsOrigin)
                         return
                     }
                     val qSize = HackatimeHeartbeatQueue.enqueue(context, parsed)
@@ -283,7 +311,7 @@ object WakaTimeLoopbackProxy {
                     }
                     val code = if (path.endsWith(".bulk")) 201 else 202
                     val statusText = if (code == 201) "Created" else "Accepted"
-                    writeResponse(s, code, statusText, JSONObject().put("responses", respArr).toString())
+                    writeResponse(s, code, statusText, JSONObject().put("responses", respArr).toString(), corsOrigin)
 
                     val realApiKey = HackatimeClient.getApiKey(context)
                     if (realApiKey.isNotBlank()) {
@@ -293,7 +321,7 @@ object WakaTimeLoopbackProxy {
                     }
                 }
 
-                else -> writeResponse(s, 404, "Not Found", """{"error":"unknown route"}""")
+                else -> writeResponse(s, 404, "Not Found", """{"error":"unknown route"}""", corsOrigin)
             }
         }
     }
@@ -307,18 +335,48 @@ object WakaTimeLoopbackProxy {
         lastEntity: String
     ) {
         synchronized(this) {
-            if (drainJob?.isActive == true) return
+            pendingEditor = lastEditor
+            pendingEntity = lastEntity
+            if (drainJob?.isActive == true) {
+                pendingRedrain = true
+                return
+            }
+            pendingRedrain = false
             drainJob = scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val drain = HackatimeHeartbeatQueue.drain(context, client, apiKey)
-                    if (drain.syncedCount > 0) {
-                        HackatimeTracker.onDrainResult(drain, lastEditor, lastEntity)
-                    } else if (drain.lastError != null) {
-                        HackatimeTracker.onDrainResult(drain)
+                while (true) {
+                    val editor = pendingEditor
+                    val entity = pendingEntity
+                    runCatching {
+                        val drain = HackatimeHeartbeatQueue.drain(context, client, apiKey)
+                        if (drain.syncedCount > 0) {
+                            HackatimeTracker.onDrainResult(drain, editor, entity)
+                        } else if (drain.lastError != null) {
+                            HackatimeTracker.onDrainResult(drain)
+                        }
                     }
+                    val shouldLoop = synchronized(this@WakaTimeLoopbackProxy) {
+                        if (pendingRedrain && isRunning) {
+                            pendingRedrain = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!shouldLoop) break
                 }
             }
         }
+    }
+
+    private fun resolveCorsOrigin(originHeader: String?): String {
+        val raw = originHeader?.trim().orEmpty()
+        if (raw.isEmpty()) return "*"
+        val lower = raw.lowercase()
+        val isLocalhost = lower.startsWith("http://127.0.0.1") ||
+            lower.startsWith("http://localhost") ||
+            lower.startsWith("https://127.0.0.1") ||
+            lower.startsWith("https://localhost")
+        return if (isLocalhost && !raw.contains('\r') && !raw.contains('\n')) raw else "*"
     }
 
     private sealed class ChunkedReadResult {
@@ -442,12 +500,19 @@ object WakaTimeLoopbackProxy {
         return buf
     }
 
-    private fun writeResponse(sock: Socket, code: Int, reason: String, body: String) {
+    private fun writeResponse(
+        sock: Socket,
+        code: Int,
+        reason: String,
+        body: String,
+        corsOrigin: String = "*"
+    ) {
         val bodyBytes = body.toByteArray(Charsets.UTF_8)
         val headers = buildString {
             append("HTTP/1.1 $code $reason\r\n")
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bodyBytes.size}\r\n")
+            append("Access-Control-Allow-Origin: $corsOrigin\r\n")
             append("Access-Control-Allow-Headers: Authorization, Content-Type, X-Machine-Name\r\n")
             append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
             append("Connection: close\r\n\r\n")

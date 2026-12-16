@@ -3,12 +3,14 @@ package com.partofcosmos.lookout.protocol
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.util.Log
 import java.nio.charset.StandardCharsets
 import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -18,9 +20,11 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Hardware-backed Android Keystore AES-256-GCM vault for Lapse device tokens,
  * Hackatime API keys, and local loopback proxy tokens.
- * Uses StrongBox when available on API 28+ with automatic TEE Keystore fallback.
+ * Uses StrongBox when available on API 28+ with automatic TEE Keystore fallback,
+ * and self-heals by regenerating KEY_ALIAS if AndroidKeyStore invalidates the key.
  */
 object SecureTokenStore {
+    private const val TAG = "SecureTokenStore"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "lookout_v3_aes_gcm_key"
     private const val VAULT_PREFS = "lookout_secure_vault"
@@ -59,21 +63,54 @@ object SecureTokenStore {
         }
     }
 
-    fun putString(context: Context, key: String, value: String) {
+    private fun resetAndRegenerateKey() {
+        synchronized(lock) {
+            runCatching {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                if (ks.containsAlias(KEY_ALIAS)) {
+                    ks.deleteEntry(KEY_ALIAS)
+                }
+            }
+            runCatching { getOrCreateKey() }
+        }
+    }
+
+    private fun isKeyInvalidationError(err: Throwable): Boolean =
+        err is KeyPermanentlyInvalidatedException ||
+            err is InvalidKeyException ||
+            err is AEADBadTagException ||
+            err is ProviderException
+
+    private fun encryptOnce(key: String, value: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
+        val iv = cipher.iv
+        val ct = cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
+        return "v1:${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ct, Base64.NO_WRAP)}"
+    }
+
+    fun putString(context: Context, key: String, value: String): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
         if (value.isBlank()) {
             prefs.edit().remove(key).apply()
-            return
+            return true
         }
-        val encoded = runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
-            val iv = cipher.iv
-            val ct = cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
-            "v1:${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(ct, Base64.NO_WRAP)}"
-        }.getOrNull() ?: return
-        prefs.edit().putString(key, encoded).apply()
+        val encoded = try {
+            encryptOnce(key, value)
+        } catch (firstErr: Throwable) {
+            if (isKeyInvalidationError(firstErr)) {
+                Log.w(TAG, "Keystore key invalidated during putString($key); regenerating key and retrying once", firstErr)
+                resetAndRegenerateKey()
+                runCatching { encryptOnce(key, value) }
+                    .onFailure { retryErr -> Log.e(TAG, "putString($key) retry failed", retryErr) }
+                    .getOrNull()
+            } else {
+                Log.e(TAG, "putString($key) encryption failed", firstErr)
+                null
+            }
+        } ?: return false
+        return prefs.edit().putString(key, encoded).commit()
     }
 
     fun getString(context: Context, key: String): String? {
@@ -90,11 +127,14 @@ object SecureTokenStore {
             cipher.updateAAD(key.toByteArray(StandardCharsets.UTF_8))
             String(cipher.doFinal(ct), StandardCharsets.UTF_8)
         }.onFailure { err ->
-            val unrecoverable = err is AEADBadTagException ||
+            val needsKeyReset = err is AEADBadTagException ||
                 err is KeyPermanentlyInvalidatedException ||
-                err is InvalidKeyException ||
-                err is IllegalArgumentException
-            if (unrecoverable) {
+                err is InvalidKeyException
+            if (needsKeyReset) {
+                Log.w(TAG, "Unrecoverable keystore error in getString($key); clearing entry and regenerating key", err)
+                prefs.edit().remove(key).apply()
+                resetAndRegenerateKey()
+            } else if (err is IllegalArgumentException) {
                 prefs.edit().remove(key).apply()
             }
         }.getOrNull()
@@ -123,8 +163,7 @@ object SecureTokenStore {
         val legacyPrefs = context.applicationContext.getSharedPreferences(legacyPrefsName, Context.MODE_PRIVATE)
         val legacyVal = legacyPrefs.getString(legacyKey, null)?.trim()
         if (legacyVal.isNullOrBlank()) return null
-        putString(context, secureKey, legacyVal)
-        if (getString(context, secureKey) == legacyVal) {
+        if (putString(context, secureKey, legacyVal) && getString(context, secureKey) == legacyVal) {
             legacyPrefs.edit().remove(legacyKey).apply()
         }
         return legacyVal

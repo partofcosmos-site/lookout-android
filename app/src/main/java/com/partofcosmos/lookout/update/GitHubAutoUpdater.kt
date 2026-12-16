@@ -83,39 +83,75 @@ class GitHubAutoUpdater(
             val safeTag = update.versionTag.removePrefix("v").replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "latest" }
             val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
             val apkFile = File(outDir, "lookout-android-$safeTag.apk")
+            val tmpFile = File(outDir, "lookout-android-$safeTag.apk.tmp")
+
+            pruneOldApks(outDir, keepFileName = apkFile.name)
+
             val req = Request.Builder()
                 .url(update.apkDownloadUrl)
                 .header("User-Agent", "Lookout-Android-Updater")
                 .get()
                 .build()
 
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("APK download failed: HTTP ${resp.code}")
-                val stream = resp.body?.byteStream() ?: throw IOException("Empty APK response")
-                apkFile.outputStream().use { out -> stream.copyTo(out) }
+            try {
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("APK download failed: HTTP ${resp.code}")
+                    val stream = resp.body?.byteStream() ?: throw IOException("Empty APK response")
+                    tmpFile.outputStream().use { out ->
+                        stream.copyTo(out)
+                        out.flush()
+                    }
+                }
+                if (!tmpFile.renameTo(apkFile)) {
+                    if (apkFile.exists() && !apkFile.delete()) {
+                        throw IOException("Failed to replace existing APK")
+                    }
+                    if (!tmpFile.renameTo(apkFile)) {
+                        throw IOException("Failed to finalize APK download")
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                throw t
             }
+
+            pruneOldApks(outDir, keepFileName = apkFile.name)
 
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
                 apkFile
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(permIntent)
-                return@withContext apkFile
+            withContext(Dispatchers.Main.immediate) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(permIntent) }
+                } else {
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(contentUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(installIntent) }
+                }
             }
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(installIntent)
             apkFile
         }
+
+    private fun pruneOldApks(outDir: File, keepFileName: String) {
+        outDir.listFiles()?.forEach { f ->
+            val name = f.name
+            val isStaleApk = name.startsWith("lookout-android-") &&
+                (name.endsWith(".apk") || name.endsWith(".apk.tmp")) &&
+                name != keepFileName
+            if (isStaleApk) {
+                runCatching { f.delete() }
+            }
+        }
+    }
 
     companion object {
         const val DEFAULT_REPO = "partofcosmos-site/lookout-android"

@@ -12,13 +12,14 @@ import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
-import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.Crop
+import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.ScaleAndRotateTransformation
@@ -33,6 +34,7 @@ import androidx.media3.transformer.InAppMp4Muxer
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -98,9 +100,9 @@ data class LocalVideoExportResult(
  * Pure Kotlin + Jetpack Media3 1.11.1 hardware-accelerated video editor engine:
  * - Multi-segment trimming & middle-cut deletion via [EditedMediaItemSequence]
  * - Clockwise [ScaleAndRotateTransformation] applied BEFORE redaction & crop so masks and crops align with the rotated frame
- * - Time-bounded regional mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram]
- * - Normalized [Crop] in rotated frame space
- * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [EditedMediaItem.Builder.setFrameRate]
+ * - Time-bounded regional mosaic pixelation & solid-black redaction via [GlEffect] + [BaseGlShaderProgram] (highp FP32 on Xclipse/Adreno)
+ * - Normalized [Crop] followed by [EvenDimensionGlEffect] so Exynos H.264 never receives odd pixel dimensions
+ * - Speed/timelapse adjustment via [EditedMediaItem.Builder.setSpeed] + [FrameDropEffect] (caps 4x/8x exports at 30fps)
  * - Faststart (moov-at-front) H.264 MP4 output via [InAppMp4Muxer]
  * - Automatic retry without trim optimization if a device's hardware decoder/muxer rejects fast-trim keyframe alignment.
  */
@@ -212,9 +214,9 @@ object LocalVideoEditorEngine {
                 enableTrimOptimization = isSingleClipTrimOnly,
                 onProgress = onProgress
             )
-        } catch (err: ExportException) {
-            if (!isSingleClipTrimOnly) throw err
-            // Samsung/Exynos fallback: retry with full clean transcode when fast-trim keyframe alignment fails
+        } catch (err: Exception) {
+            if (err is CancellationException || !isSingleClipTrimOnly) throw err
+            // Samsung/Exynos fallback: retry with full clean transcode when fast-trim fails
             runTransformerExport(
                 context = context,
                 inputUri = inputUri,
@@ -283,11 +285,14 @@ object LocalVideoEditorEngine {
                     override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
                 }
                 builder.setSpeed(speedProvider)
-                builder.setFrameRate(30)
             }
 
             // Apply rotation FIRST so masks and crop rects (drawn in rotated preview space) align 1:1
             val videoEffects = mutableListOf<Effect>()
+            if (safeSpeed > 1.0f) {
+                // Cap accelerated video frame rate at 30fps so 4x/8x exports don't overload Exynos H.264
+                videoEffects.add(FrameDropEffect.createDefaultFrameDropEffect(30f))
+            }
             if (normRotation != 0) {
                 videoEffects.add(
                     ScaleAndRotateTransformation.Builder()
@@ -301,6 +306,8 @@ object LocalVideoEditorEngine {
             if (!crop.isFullFrame) {
                 val ndc = toMedia3CropNdc(crop)
                 videoEffects.add(Crop(ndc[0], ndc[1], ndc[2], ndc[3]))
+                // Safeguard: ensure even pixel dimensions after arbitrary Crop for Exynos H.264 compatibility
+                videoEffects.add(EvenDimensionGlEffect())
             }
             if (videoEffects.isNotEmpty()) {
                 builder.setEffects(Effects(emptyList(), videoEffects))
@@ -429,6 +436,72 @@ object LocalVideoEditorEngine {
     }
 }
 
+/**
+ * Guarantees even pixel dimensions (>= 16px) after arbitrary [Crop] effects so
+ * Samsung Exynos H.264 hardware encoders never receive odd width/height frames.
+ */
+@OptIn(UnstableApi::class)
+private class EvenDimensionGlEffect : GlEffect {
+    override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean =
+        inputWidth >= 16 && inputHeight >= 16 && (inputWidth % 2 == 0) && (inputHeight % 2 == 0)
+
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        EvenDimensionShaderProgram(useHdr)
+}
+
+@OptIn(UnstableApi::class)
+private class EvenDimensionShaderProgram(
+    useHdr: Boolean
+) : BaseGlShaderProgram(useHdr, /* texturePoolCapacity = */ 1) {
+
+    private val glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).apply {
+        setBufferAttribute(
+            "aFramePosition",
+            GlUtil.getNormalizedCoordinateBounds(),
+            GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+        )
+    }
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        val evenW = (inputWidth and 1.inv()).coerceAtLeast(16)
+        val evenH = (inputHeight and 1.inv()).coerceAtLeast(16)
+        return Size(evenW, evenH)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        GLES20.glDisable(GLES20.GL_BLEND)
+        glProgram.use()
+        glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+        glProgram.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    override fun release() {
+        super.release()
+        glProgram.delete()
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """
+            attribute vec4 aFramePosition;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                gl_Position = aFramePosition;
+                vTexSamplingCoord = aFramePosition.xy * 0.5 + 0.5;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            precision highp float;
+            uniform sampler2D uTexSampler;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                gl_FragColor = texture2D(uTexSampler, vTexSamplingCoord);
+            }
+        """
+    }
+}
+
 @OptIn(UnstableApi::class)
 private class TimedRedactionGlEffect(
     private val boxes: List<LocalRedactionBox>
@@ -495,6 +568,7 @@ private class TimedRedactionShaderProgram(
 
         val pixelSize = (minOf(frameWidth, frameHeight) / 40f).coerceIn(10f, 48f)
 
+        GLES20.glDisable(GLES20.GL_BLEND)
         glProgram.use()
         glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
         glProgram.setIntUniform("uBoxCount", activeCount)
@@ -543,7 +617,7 @@ private class TimedRedactionShaderProgram(
         """
 
         private const val FRAGMENT_SHADER = """
-            precision mediump float;
+            precision highp float;
             uniform sampler2D uTexSampler;
             uniform int uBoxCount;
             uniform vec4 uBoxes[16];

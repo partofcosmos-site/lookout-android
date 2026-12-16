@@ -73,16 +73,16 @@ import com.partofcosmos.lookout.protocol.HackatimeClient
 import com.partofcosmos.lookout.protocol.KnownCodingApp
 import kotlinx.coroutines.launch
 
-private val HtCanvas = Color(0xFF101116)
-private val HtSurface = Color(0xFF181A22)
-private val HtElevated = Color(0xFF222530)
-private val HtHairline = Color(0xFF2A2E3B)
-private val HtInkPrimary = Color(0xFFF3F4F6)
-private val HtInkSecondary = Color(0xFF9398AA)
-private val HtCrimson = Color(0xFFEC3750)
-private val HtMint = Color(0xFF22C55E)
-private val HtMintTint = Color(0x1F22C55E)
-private val HtCrimsonTint = Color(0x1FEC3750)
+private val HtCanvas = Color(0xFF0B0B0D)
+private val HtSurface = Color(0xFF131316)
+private val HtElevated = Color(0xFF1B1B1F)
+private val HtHairline = Color(0xFF2A2A32)
+private val HtInkPrimary = Color(0xFFF4F4F6)
+private val HtInkSecondary = Color(0xFF9A9AA3)
+private val HtCrimson = Color(0xFFE5484D)
+private val HtMint = Color(0xFF34D399)
+private val HtMintTint = Color(0x2034D399)
+private val HtCrimsonTint = Color(0x24E5484D)
 
 private const val HACKATIME_SETUP_URL = "https://hackatime.hackclub.com/my/wakatime_setup"
 
@@ -379,7 +379,7 @@ fun HackatimeSetupDialog(
                                                 HackatimeTracker.updateTodayStats(stats.text, stats.totalSeconds)
                                                 todayText = stats.text
                                                 statusIsError = false
-                                                statusMessage = "Verified & Auto-Tracking Enabled · Today: ${stats.text}"
+                                                statusMessage = "Verified & Auto-Tracking Enabled \u00B7 Today: ${stats.text}"
                                                 onToast("Hackatime connected (${stats.text})")
                                             }
                                             .onFailure { err ->

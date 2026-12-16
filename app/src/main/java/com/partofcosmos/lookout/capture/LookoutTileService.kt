@@ -64,37 +64,55 @@ class LookoutTileService : TileService() {
                 sendCommandSafe(LookoutCaptureService.ACTION_RESUME)
             }
             else -> {
-                val launch = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pi = PendingIntent.getActivity(
-                        this,
-                        0,
-                        launch,
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                    )
-                    startActivityAndCollapse(pi)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launch)
-                }
+                launchMainActivityAndCollapse()
             }
         }
         syncTile()
     }
 
-    private fun sendCommandSafe(action: String) {
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun launchMainActivityAndCollapse() {
+        val launch = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         runCatching {
-            LookoutCaptureService.sendCommand(this, action)
-        }.onFailure {
-            runCatching {
-                val intent = Intent(this, LookoutCaptureService::class.java).apply {
-                    this.action = action
-                    putExtra(LookoutCaptureService.EXTRA_STARTED_AS_FGS, true)
-                }
-                ContextCompat.startForegroundService(this, intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    0,
+                    launch,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                startActivityAndCollapse(pi)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launch)
             }
+        }
+    }
+
+    private fun sendCommandSafe(action: String) {
+        val sent = runCatching {
+            val intent = Intent(this, LookoutCaptureService::class.java).apply {
+                this.action = action
+            }
+            startService(intent)
+            true
+        }.getOrDefault(false)
+        if (sent) return
+
+        val fgsStarted = try {
+            val intent = Intent(this, LookoutCaptureService::class.java).apply {
+                this.action = action
+                putExtra(LookoutCaptureService.EXTRA_STARTED_AS_FGS, true)
+            }
+            ContextCompat.startForegroundService(this, intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!fgsStarted) {
+            launchMainActivityAndCollapse()
         }
     }
 

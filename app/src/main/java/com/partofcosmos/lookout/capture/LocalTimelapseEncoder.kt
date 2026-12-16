@@ -14,6 +14,7 @@ import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.view.Surface
 import com.partofcosmos.lookout.protocol.CapturedFrame
 import com.partofcosmos.lookout.protocol.EncodedClip
@@ -49,6 +50,7 @@ data class EncodedTimelapseResult(
  */
 object LocalTimelapseEncoder {
 
+    private const val TAG = "LocalTimelapseEncoder"
     private const val BG_COLOR: Int = 0xFF06090B.toInt()
     private const val PER_FRAME_DRAIN_TIMEOUT_US: Long = 5_000L
     private const val EOS_DRAIN_TIMEOUT_US: Long = 10_000L
@@ -316,7 +318,9 @@ object LocalTimelapseEncoder {
                 // Strict teardown order (StopCodecAfterSurfaceRemovalCrashMediaServerQuirk): muxer -> codec -> inputSurface
                 if (muxerStarted) {
                     muxerStarted = false
-                    runCatching { muxer?.stop() }
+                    runCatching { muxer?.stop() }.onFailure { t ->
+                        Log.e(TAG, "encodeClipToMp4 muxer.stop failed", t)
+                    }
                 }
                 runCatching { muxer?.release() }; muxer = null
                 runCatching { codec?.stop() }
@@ -334,7 +338,8 @@ object LocalTimelapseEncoder {
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.e(TAG, "encodeClipToMp4 failed (frames=${frames.size}, ${videoW}x${videoH}, fps=$safeFps)", t)
                 null
             } finally {
                 if (muxerStarted) {
@@ -511,7 +516,8 @@ object LocalTimelapseEncoder {
                     muxerStarted = false
                     try {
                         muxer?.stop()
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "encodeSessionToMp4 muxer.stop failed", t)
                         muxerStoppedCleanly = false
                     }
                 }
@@ -525,6 +531,7 @@ object LocalTimelapseEncoder {
                 }
 
                 if (!moveAtomically(tmpOutput, outputFile)) {
+                    Log.e(TAG, "encodeSessionToMp4 failed to move ${tmpOutput.name} -> ${outputFile.name}")
                     return@withPermit null
                 }
 
@@ -538,7 +545,8 @@ object LocalTimelapseEncoder {
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.e(TAG, "encodeSessionToMp4 failed (frames=${frames.size}, ${videoW}x${videoH}, fps=$fps)", t)
                 null
             } finally {
                 if (muxerStarted) {

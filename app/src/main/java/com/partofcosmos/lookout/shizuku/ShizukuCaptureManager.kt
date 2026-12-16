@@ -79,12 +79,13 @@ object ShizukuCaptureManager {
         return alive
     }
 
-    fun requestPermission(requestCode: Int = 4001) {
-        runCatching {
-            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(requestCode)
-            }
-        }
+    fun requestPermission(requestCode: Int = 1001): Boolean {
+        return runCatching {
+            if (!Shizuku.pingBinder() || Shizuku.isPreV11()) return@runCatching false
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) return@runCatching true
+            Shizuku.requestPermission(requestCode)
+            true
+        }.getOrDefault(false)
     }
 
     fun ensureBound(): Boolean {

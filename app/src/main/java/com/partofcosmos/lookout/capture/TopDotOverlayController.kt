@@ -15,6 +15,7 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -25,7 +26,9 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.Display
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -274,6 +277,7 @@ class TopDotOverlayController private constructor(private val context: Context) 
     private var lastState: RecorderUiState = LookoutCaptureService.state.value
     private var currentConfig: OverlayConfig = loadConfig(context)
     private var cachedThemeStyle: OverlayThemeStyle? = null
+    private var lastAttachFailureMs: Long = 0L
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -297,20 +301,22 @@ class TopDotOverlayController private constructor(private val context: Context) 
     fun showOrUpdate(state: RecorderUiState) {
         lastState = state
         runOnMain {
+            val latest = lastState
             currentConfig = loadConfig(context)
             if (!isEnabled(context) || !Settings.canDrawOverlays(context)) {
                 hideInternal()
                 return@runOnMain
             }
-            val nowRecording = state.status == SessionLifecycleStatus.ACTIVE ||
-                state.status == SessionLifecycleStatus.PAUSED
+            val nowRecording = latest.status == SessionLifecycleStatus.ACTIVE ||
+                latest.status == SessionLifecycleStatus.PAUSED
             if (currentConfig.onlyWhileRecording && !nowRecording) {
-                lastLifecycle = state.status
+                lastLifecycle = latest.status
                 hideInternal()
                 return@runOnMain
             }
             if (rootView == null) {
                 attachView()
+                if (rootView == null) return@runOnMain
             }
             val wasRecording = lastLifecycle == SessionLifecycleStatus.ACTIVE ||
                 lastLifecycle == SessionLifecycleStatus.PAUSED
@@ -321,8 +327,8 @@ class TopDotOverlayController private constructor(private val context: Context) 
                 userManuallyCollapsed = false
                 setExpanded(false, animate = true)
             }
-            lastLifecycle = state.status
-            renderState(state)
+            lastLifecycle = latest.status
+            renderState(latest)
         }
     }
 
@@ -445,16 +451,31 @@ class TopDotOverlayController private constructor(private val context: Context) 
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-    private fun maxHalfOffsetX(viewWidth: Int): Int {
+    private fun currentDisplaySize(): Pair<Int, Int> {
+        val display = context.getSystemService(DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            val mode = display.mode
+            val rot = display.rotation
+            val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+            val w = if (swapped) mode.physicalHeight else mode.physicalWidth
+            val h = if (swapped) mode.physicalWidth else mode.physicalHeight
+            if (w > 0 && h > 0) return w to h
+        }
         val dm = context.resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun maxHalfOffsetX(viewWidth: Int): Int {
+        val (screenW, _) = currentDisplaySize()
         val halfW = if (viewWidth > 0) viewWidth / 2 else dp(36f)
-        return (dm.widthPixels / 2 - halfW - dp(4f)).coerceAtLeast(0)
+        return (screenW / 2 - halfW - dp(4f)).coerceAtLeast(0)
     }
 
     private fun maxOffsetY(viewHeight: Int): Int {
-        val dm = context.resources.displayMetrics
+        val (_, screenH) = currentDisplaySize()
         val h = if (viewHeight > 0) viewHeight else dp(48f)
-        return (dm.heightPixels - h - dp(24f)).coerceAtLeast(dp(200f))
+        return (screenH - h - dp(24f)).coerceAtLeast(dp(200f))
     }
 
     private fun performConfirmHaptic(view: View) {
@@ -526,9 +547,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
             cx = loc[0] + circle.width * 0.5f
             cy = loc[1] + circle.height * 0.5f
         } else {
-            val dm = context.resources.displayMetrics
-            cx = dm.widthPixels * 0.5f
-            cy = (dm.heightPixels - dp(48f) - dp(42f)).toFloat()
+            val (screenW, screenH) = currentDisplaySize()
+            cx = screenW * 0.5f
+            cy = (screenH - dp(48f) - dp(42f)).toFloat()
         }
         val dist = hypot((rawX - cx).toDouble(), (rawY - cy).toDouble()).toFloat()
         return dist <= dp(72f)
@@ -717,6 +738,10 @@ class TopDotOverlayController private constructor(private val context: Context) 
     }
 
     private fun attachView() {
+        val nowMs = System.currentTimeMillis()
+        if (lastAttachFailureMs > 0L && (nowMs - lastAttachFailureMs) < 10_000L) {
+            return
+        }
         val style = themeStyle(currentConfig.theme).also { cachedThemeStyle = it }
         val scale = currentConfig.size.scale
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -741,7 +766,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
             isClickable = false
             isFocusable = false
         }
-        pillContainer = pill
 
         // Drag & expand/collapse handle (all buttons also support drag-to-move)
         val dragHandle = LinearLayout(context).apply {
@@ -762,7 +786,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
                 setColor(Color.parseColor("#E5484D"))
             }
         }
-        dotView = dot
         dragHandle.addView(dot)
 
         val timerText = TextView(context).apply {
@@ -778,7 +801,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setPadding(sdp(7f), 0, sdp(2f), 0)
             visibility = View.GONE
         }
-        compactTimerView = timerText
         dragHandle.addView(timerText)
 
         val expandedTimer = TextView(context).apply {
@@ -794,7 +816,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
             setPadding(sdp(7f), 0, sdp(4f), 0)
             visibility = View.GONE
         }
-        expandedTimerView = expandedTimer
         dragHandle.addView(expandedTimer)
 
         pill.addView(dragHandle)
@@ -851,13 +872,12 @@ class TopDotOverlayController private constructor(private val context: Context) 
                     scheduleAutoCollapseIfNeeded()
                 }
                 else -> {
-                    Log.d(TAG, "Clicked Rec -> collapsing & launching start_record")
-                    setExpanded(false, animate = true)
+                    Log.d(TAG, "Clicked Rec -> launching start_record then collapsing")
                     openStudio(OVERLAY_ACTION_START_RECORD)
+                    setExpanded(false, animate = true)
                 }
             }
         }
-        pauseResumeBtn = pauseBtn
         controls.addView(pauseBtn)
 
         val stopButton = makeIconButton(
@@ -871,7 +891,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
             LookoutCaptureService.sendCommand(context, LookoutCaptureService.ACTION_STOP)
             setExpanded(false, animate = true)
         }
-        stopBtn = stopButton
         controls.addView(stopButton)
 
         val openButton = makeIconButton(
@@ -881,9 +900,9 @@ class TopDotOverlayController private constructor(private val context: Context) 
             iconColor = style.iconApp,
             desc = "App"
         ) {
-            Log.d(TAG, "Clicked App -> collapsing & launching open_app")
-            setExpanded(false, animate = true)
+            Log.d(TAG, "Clicked App -> launching open_app then collapsing")
             openStudio(OVERLAY_ACTION_OPEN_APP)
+            setExpanded(false, animate = true)
         }
         controls.addView(openButton)
 
@@ -901,7 +920,6 @@ class TopDotOverlayController private constructor(private val context: Context) 
         }
         controls.addView(collapseButton)
 
-        expandedRow = controls
         pill.addView(controls)
         outer.addView(pill)
 
@@ -935,9 +953,18 @@ class TopDotOverlayController private constructor(private val context: Context) 
         runCatching {
             wm.addView(outer, lp)
             rootView = outer
+            pillContainer = pill
             layoutParams = lp
+            dotView = dot
+            compactTimerView = timerText
+            expandedTimerView = expandedTimer
+            pauseResumeBtn = pauseBtn
+            stopBtn = stopButton
+            expandedRow = controls
+            lastAttachFailureMs = 0L
             Log.d(TAG, "Attached floating bar overlay theme=${currentConfig.theme} size=${currentConfig.size} opacity=${currentConfig.opacityPct}% at x=$savedX y=$savedY")
         }.onFailure { err ->
+            lastAttachFailureMs = System.currentTimeMillis()
             Log.e(TAG, "Failed to attach floating bar overlay", err)
         }
     }
@@ -974,10 +1001,10 @@ class TopDotOverlayController private constructor(private val context: Context) 
 
         renderState(lastState)
 
-        val dm = context.resources.displayMetrics
+        val (screenW, screenH) = currentDisplaySize()
         outer.measure(
-            View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST)
+            View.MeasureSpec.makeMeasureSpec(screenW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(screenH, View.MeasureSpec.AT_MOST)
         )
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val targetX = if (expanded) lp.x else prefs.getInt(KEY_OFFSET_X, lp.x)
@@ -1062,12 +1089,42 @@ class TopDotOverlayController private constructor(private val context: Context) 
             )
         }
         val requestCode = if (action == OVERLAY_ACTION_START_RECORD) 4101 else 4102
-        val pi = PendingIntent.getActivity(
-            context,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val creatorBundle = if (Build.VERSION.SDK_INT >= 36) {
+            runCatching {
+                ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                    )
+                    .toBundle()
+            }.getOrNull()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+            }.getOrNull()
+        } else {
+            null
+        }
+        val pi = if (creatorBundle != null) {
+            PendingIntent.getActivity(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                creatorBundle
+            )
+        } else {
+            PendingIntent.getActivity(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val sent = runCatching {
             if (Build.VERSION.SDK_INT >= 36) {

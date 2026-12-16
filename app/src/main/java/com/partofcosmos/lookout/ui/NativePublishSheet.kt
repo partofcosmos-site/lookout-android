@@ -4,10 +4,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -58,12 +61,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val GraphiteCanvas = Color(0xFF0B0B0D)
-private val GraphiteSurface = Color(0xFF121215)
-private val GraphiteElevated = Color(0xFF1C1C21)
-private val GraphiteHairline = Color(0x14FFFFFF)
-private val GraphiteInkPrimary = Color(0xFFF4F4F5)
+private val GraphiteSurface = Color(0xFF131316)
+private val GraphiteElevated = Color(0xFF1B1B1F)
+private val GraphiteBorder = Color(0xFF2A2A32)
+private val GraphiteCrimson = Color(0xFFE5484D)
+private val GraphiteInkPrimary = Color(0xFFF4F4F6)
 private val GraphiteInkSecondary = Color(0xFF9A9AA3)
-private val GraphiteInkMuted = Color(0xFF63636D)
+private val GraphiteScrim = Color(0xCC000000)
 
 private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
     Result.success(block())
@@ -75,11 +79,13 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
 
 /**
  * 100% Native Publish-to-Lapse Dialog with:
+ * - Full-bleed dark backdrop scrim (0xCC000000) and Neutral Graphite Obsidian palette.
+ * - Local-only recording guard explaining direct MP4 export/share instead of Lapse Cloud publish.
  * - Self-healing 404 "no draft for that panel" recovery: stops ACTIVE/PAUSED sessions before
  *   triggering Lookout /compile, re-polls Lookout session metadata for newly resolved panel tokens,
- *   skips polling for local or already-COMPLETED dead drafts, and waits until Lapse creates the draft.
- * - Parallel panelInfo + Hackatime projects fetch with explicit loaded/failure tracking.
- * - Accurate existing-vs-new Hackatime project indicator with Neutral Graphite visual polish.
+ *   skips polling for local or already-COMPLETE dead drafts, and waits until Lapse creates the draft.
+ * - Parallel panelInfo + Hackatime projects fetch with explicit loaded/failure tracking and
+ *   unverified-project field warning.
  * - Dismiss lock during submission so in-flight publishes are never aborted mid-request.
  */
 @Composable
@@ -96,9 +102,10 @@ fun NativePublishDialog(
 ) {
     val scope = rememberCoroutineScope()
     val client = remember { LapsePanelClient() }
+    val isLocalOnly = remember(sessionToken) { LookoutApiClient.isLocalToken(sessionToken) }
 
     var activePanelToken by remember(panelToken) { mutableStateOf(panelToken.trim()) }
-    var isLoading by remember(panelToken) { mutableStateOf(true) }
+    var isLoading by remember(panelToken, isLocalOnly) { mutableStateOf(!isLocalOnly) }
     var panelLoaded by remember(panelToken) { mutableStateOf(false) }
     var loadingMessage by remember(panelToken) { mutableStateOf("Loading Hackatime projects...") }
     var isSubmitting by remember(panelToken) { mutableStateOf(false) }
@@ -127,7 +134,15 @@ fun NativePublishDialog(
         return msg.contains("404") || msg.contains("no draft", ignoreCase = true)
     }
 
-    LaunchedEffect(panelToken, reloadNonce) {
+    LaunchedEffect(panelToken, reloadNonce, isLocalOnly) {
+        if (isLocalOnly) {
+            isLoading = false
+            panelLoaded = false
+            draftMissingPermanently = true
+            loadError = null
+            return@LaunchedEffect
+        }
+
         isLoading = true
         panelLoaded = false
         loadingMessage = "Loading Hackatime projects..."
@@ -273,480 +288,565 @@ fun NativePublishDialog(
             decorFitsSystemWindows = false
         )
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = GraphiteSurface,
-            border = BorderStroke(1.dp, GraphiteHairline),
+        Box(
             modifier = Modifier
-                .widthIn(max = 580.dp)
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 16.dp)
+                .fillMaxSize()
+                .background(GraphiteScrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = !isSubmitting,
+                    onClick = onDismiss
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = GraphiteSurface,
+                border = BorderStroke(1.dp, GraphiteBorder),
                 modifier = Modifier
-                    .padding(20.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .widthIn(max = 580.dp)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 16.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier
+                        .padding(20.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Column {
-                        Text("Publish to Lapse", color = GraphiteInkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        if (handle.isNotBlank()) {
-                            Text("@$handle", color = GraphiteInkSecondary, fontSize = 12.sp)
-                        }
-                    }
-                    TextButton(enabled = !isSubmitting, onClick = onDismiss) {
-                        Text("Close", color = GraphiteInkSecondary)
-                    }
-                }
-
-                if (isLoading) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            CircularProgressIndicator(color = GraphiteInkPrimary, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
-                            Text(loadingMessage, color = GraphiteInkSecondary, fontSize = 13.sp)
+                        Column {
+                            Text("Publish to Lapse", color = GraphiteInkPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            if (handle.isNotBlank()) {
+                                Text("@$handle", color = GraphiteInkSecondary, fontSize = 12.sp)
+                            }
+                        }
+                        TextButton(enabled = !isSubmitting, onClick = onDismiss) {
+                            Text("Close", color = GraphiteInkSecondary)
                         }
                     }
-                } else if (publishResult != null) {
-                    val res = publishResult!!
-                    Text(
-                        text = if (res.published) "Published to Lapse!" else "Queued for publishing once compilation finishes.",
-                        color = Color(0xFF22C55E),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Your finished frames have been archived to Library so the Record screen stays clean.",
-                        color = GraphiteInkSecondary,
-                        fontSize = 12.sp
-                    )
-                    res.url?.let { liveUrl ->
-                        Button(
-                            onClick = { onCopyUrl(liveUrl) },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Copy Published Lapse Link", fontWeight = FontWeight.Bold) }
-                    }
-                    Button(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
-                        border = BorderStroke(1.dp, GraphiteHairline),
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Done") }
-                } else if (alreadySubmitted) {
-                    Text(
-                        text = "Already published to Lapse",
-                        color = Color(0xFF22C55E),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "This timelapse has already been submitted to Lapse.",
-                        color = GraphiteInkSecondary,
-                        fontSize = 13.sp
-                    )
-                    if (!fallbackWebUrl.isNullOrBlank()) {
-                        Button(
-                            onClick = { onOpenWebFallback(fallbackWebUrl) },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
-                            border = BorderStroke(1.dp, GraphiteHairline),
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text("Open in Browser") }
-                    }
-                    Button(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Done", fontWeight = FontWeight.Bold) }
-                } else {
-                    loadError?.let { err ->
+
+                    if (isLocalOnly) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0x24E53935),
-                            border = BorderStroke(1.dp, Color(0x4DE53935)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(err, color = Color(0xFFFF8A98), fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                TextButton(onClick = { reloadNonce++ }) {
-                                    Text("Retry", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
-
-                    val cleanTitle = remember(title) {
-                        title
-                            .replace(Regex("[\\p{Cntrl}]+"), " ")
-                            .replace(Regex("\\s+"), " ")
-                            .trim()
-                    }
-                    val titleTooShort = title.isNotEmpty() && cleanTitle.length < 2
-
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { raw ->
-                            val sanitized = raw.replace("\r", "").replace("\n", " ")
-                            if (sanitized.length <= 60) {
-                                title = sanitized
-                                submitError = null
-                                submitErrorCode = null
-                            }
-                        },
-                        label = { Text("Timelapse Title (${title.length}/60)", color = GraphiteInkSecondary, fontSize = 12.sp) },
-                        placeholder = { Text("Building Lookout Android", color = GraphiteInkMuted) },
-                        supportingText = if (titleTooShort) {
-                            { Text("Enter at least 2 characters", color = Color(0xFFFBBF24), fontSize = 11.sp) }
-                        } else null,
-                        isError = titleTooShort,
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = GraphiteCanvas,
-                            unfocusedContainerColor = GraphiteCanvas,
-                            focusedBorderColor = GraphiteInkPrimary,
-                            unfocusedBorderColor = GraphiteHairline,
-                            focusedTextColor = GraphiteInkPrimary,
-                            unfocusedTextColor = GraphiteInkPrimary
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = description,
-                        onValueChange = {
-                            if (it.length <= 280) {
-                                description = it
-                                submitError = null
-                                submitErrorCode = null
-                            }
-                        },
-                        label = { Text("Description (optional \u00B7 ${description.length}/280)", color = GraphiteInkSecondary, fontSize = 12.sp) },
-                        maxLines = 3,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = GraphiteCanvas,
-                            unfocusedContainerColor = GraphiteCanvas,
-                            focusedBorderColor = GraphiteInkPrimary,
-                            unfocusedBorderColor = GraphiteHairline,
-                            focusedTextColor = GraphiteInkPrimary,
-                            unfocusedTextColor = GraphiteInkPrimary
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    val normalizedProject = remember(selectedProject) {
-                        selectedProject
-                            .replace(Regex("[\\p{Cntrl}]+"), " ")
-                            .replace(Regex("\\s+"), " ")
-                            .trim()
-                    }
-                    val matchedExisting = remember(projects, normalizedProject) {
-                        if (normalizedProject.isBlank()) null
-                        else projects.firstOrNull { it.equals(normalizedProject, ignoreCase = true) }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Hackatime Project", color = GraphiteInkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        if (panelLoaded && hackatimeLinked && projects.isNotEmpty()) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(projects) { proj ->
-                                    val selected = matchedExisting.equals(proj, ignoreCase = true)
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(if (selected) GraphiteInkPrimary else GraphiteElevated)
-                                            .border(
-                                                width = 1.dp,
-                                                color = if (selected) GraphiteInkPrimary else GraphiteHairline,
-                                                shape = RoundedCornerShape(999.dp)
-                                            )
-                                            .clickable {
-                                                selectedProject = proj
-                                                submitError = null
-                                                submitErrorCode = null
-                                            }
-                                            .padding(horizontal = 13.dp, vertical = 7.dp)
-                                    ) {
-                                        Text(
-                                            text = proj,
-                                            color = if (selected) GraphiteCanvas else GraphiteInkPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (panelLoaded && hackatimeLinked) {
-                            OutlinedTextField(
-                                value = selectedProject,
-                                onValueChange = { raw ->
-                                    val sanitized = raw.replace("\r", "").replace("\n", " ")
-                                    if (sanitized.length <= 128) {
-                                        selectedProject = sanitized
-                                        submitError = null
-                                        submitErrorCode = null
-                                    }
-                                },
-                                placeholder = { Text("Tap existing project above or type a new name", color = GraphiteInkMuted, fontSize = 12.sp) },
-                                singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = GraphiteCanvas,
-                                    unfocusedContainerColor = GraphiteCanvas,
-                                    focusedBorderColor = GraphiteInkPrimary,
-                                    unfocusedBorderColor = GraphiteHairline,
-                                    focusedTextColor = GraphiteInkPrimary,
-                                    unfocusedTextColor = GraphiteInkPrimary
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        // Explicit existing vs. new project indicator (never mislabels failed panel loads as unlinked)
-                        val (badgeBg, badgeBorder, badgeTextColor, badgeCopy) = when {
-                            !panelLoaded -> Quad(
-                                Color(0x14FFFFFF),
-                                GraphiteHairline,
-                                GraphiteInkSecondary,
-                                "Panel details unavailable \u00B7 tap Retry above"
-                            )
-                            !hackatimeLinked -> Quad(
-                                Color(0x14FFFFFF),
-                                GraphiteHairline,
-                                GraphiteInkSecondary,
-                                "Link Hackatime on lapse.hackclub.com to track time"
-                            )
-                            projectsLoadFailed -> Quad(
-                                Color(0x14FFFFFF),
-                                GraphiteHairline,
-                                GraphiteInkSecondary,
-                                "Couldn't load existing Hackatime projects"
-                            )
-                            matchedExisting != null -> Quad(
-                                Color(0x1F22C55E),
-                                Color(0x4D22C55E),
-                                Color(0xFF4ADE80),
-                                "Adding time to existing Hackatime project \u00B7 $matchedExisting"
-                            )
-                            normalizedProject.isNotEmpty() -> Quad(
-                                Color(0x1FF59E0B),
-                                Color(0x4DF59E0B),
-                                Color(0xFFFBBF24),
-                                "Will create a NEW Hackatime project \u00B7 $normalizedProject"
-                            )
-                            else -> Quad(
-                                Color(0x14FFFFFF),
-                                GraphiteHairline,
-                                GraphiteInkSecondary,
-                                "No Hackatime project selected (optional)"
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = badgeBg,
-                            border = BorderStroke(1.dp, badgeBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = badgeCopy,
-                                    color = badgeTextColor,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (panelLoaded && hackatimeLinked && projectsLoadFailed) {
-                                    TextButton(
-                                        enabled = !isRetryingProjects && !isSubmitting,
-                                        onClick = {
-                                            scope.launch {
-                                                isRetryingProjects = true
-                                                val res = client.fetchHackatimeProjectsResult(activePanelToken)
-                                                res.onSuccess { list ->
-                                                    projects = list
-                                                    projectsLoadFailed = false
-                                                }.onFailure {
-                                                    projectsLoadFailed = true
-                                                }
-                                                isRetryingProjects = false
-                                            }
-                                        }
-                                    ) {
-                                        Text(
-                                            text = if (isRetryingProjects) "..." else "Retry",
-                                            color = GraphiteInkPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf("UNLISTED" to "Unlisted", "PUBLIC" to "Public").forEach { (key, label) ->
-                            val active = visibility == key
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (active) GraphiteElevated else GraphiteCanvas,
-                                border = BorderStroke(1.dp, if (active) GraphiteInkPrimary else GraphiteHairline),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { visibility = key }
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 11.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (active) GraphiteInkPrimary else GraphiteInkSecondary,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val finalProject = if (panelLoaded && hackatimeLinked) {
-                        (matchedExisting ?: normalizedProject).takeIf { it.isNotBlank() }
-                    } else null
-                    val canSubmit = !isSubmitting &&
-                        !draftMissingPermanently &&
-                        panelLoaded &&
-                        activePanelToken.isNotBlank() &&
-                        loadError == null &&
-                        cleanTitle.length >= 2
-
-                    submitError?.let { err ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0x2AE53935),
-                            border = BorderStroke(1.dp, Color(0x4DE53935)),
+                            color = GraphiteElevated,
+                            border = BorderStroke(1.dp, GraphiteBorder),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
-                                modifier = Modifier.padding(10.dp),
+                                modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(err, color = Color(0xFFFF8A80), fontSize = 12.sp)
-                                val isProjectValidationErr = submitErrorCode == 400 || submitErrorCode == 422
-                                if (isProjectValidationErr && finalProject != null && matchedExisting == null) {
-                                    TextButton(
-                                        enabled = canSubmit,
-                                        onClick = {
-                                            scope.launch {
-                                                isSubmitting = true
-                                                submitError = null
-                                                submitErrorCode = null
-                                                runCatchingCancellable {
-                                                    client.publishTimelapse(
-                                                        panelToken = activePanelToken,
-                                                        name = cleanTitle,
-                                                        description = description.trim(),
-                                                        visibility = visibility,
-                                                        hackatimeProject = null
-                                                    )
-                                                }.onSuccess { res ->
-                                                    publishResult = res
-                                                    onPublished(res)
-                                                }.onFailure { e2 ->
-                                                    submitErrorCode = (e2 as? HttpStatusException)?.code
-                                                    submitError = e2.message ?: "Publish failed"
-                                                }
-                                                isSubmitting = false
-                                            }
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("Publish Now Without New Project", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "Local-Only MP4 Recording",
+                                    color = GraphiteInkPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "This timelapse was recorded locally on your device rather than as a Lapse Cloud session. Export or share the MP4 directly from your Library instead of publishing to Lapse.",
+                                    color = GraphiteInkSecondary,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GraphiteInkPrimary,
+                                contentColor = GraphiteCanvas
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Done", fontWeight = FontWeight.Bold) }
+                    } else if (isLoading) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(140.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                CircularProgressIndicator(color = GraphiteInkPrimary, strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+                                Text(loadingMessage, color = GraphiteInkSecondary, fontSize = 13.sp)
+                            }
+                        }
+                    } else if (publishResult != null) {
+                        val res = publishResult!!
+                        Text(
+                            text = if (res.published) "Published to Lapse!" else "Queued for publishing once compilation finishes.",
+                            color = Color(0xFF22C55E),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Your finished frames have been archived to Library so the Record screen stays clean.",
+                            color = GraphiteInkSecondary,
+                            fontSize = 12.sp
+                        )
+                        res.url?.let { liveUrl ->
+                            Button(
+                                onClick = { onCopyUrl(liveUrl) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Copy Published Lapse Link", fontWeight = FontWeight.Bold) }
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
+                            border = BorderStroke(1.dp, GraphiteBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Done") }
+                    } else if (alreadySubmitted) {
+                        Text(
+                            text = "Already published to Lapse",
+                            color = Color(0xFF22C55E),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "This timelapse has already been submitted to Lapse.",
+                            color = GraphiteInkSecondary,
+                            fontSize = 13.sp
+                        )
+                        if (!fallbackWebUrl.isNullOrBlank()) {
+                            Button(
+                                onClick = { onOpenWebFallback(fallbackWebUrl) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = GraphiteElevated, contentColor = GraphiteInkPrimary),
+                                border = BorderStroke(1.dp, GraphiteBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Open in Browser") }
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GraphiteInkPrimary, contentColor = GraphiteCanvas),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Done", fontWeight = FontWeight.Bold) }
+                    } else {
+                        loadError?.let { err ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = GraphiteCrimson.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, GraphiteCrimson.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(err, color = Color(0xFFFF8A8E), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { reloadNonce++ }) {
+                                        Text("Retry", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Button(
-                        enabled = canSubmit,
-                        onClick = {
-                            scope.launch {
-                                isSubmitting = true
-                                submitError = null
-                                submitErrorCode = null
-                                runCatchingCancellable {
-                                    client.publishTimelapse(
-                                        panelToken = activePanelToken,
-                                        name = cleanTitle,
-                                        description = description.trim(),
-                                        visibility = visibility,
-                                        hackatimeProject = finalProject
-                                    )
-                                }.onSuccess { res ->
-                                    publishResult = res
-                                    onPublished(res)
-                                }.onFailure { err ->
-                                    submitErrorCode = (err as? HttpStatusException)?.code
-                                    submitError = err.message ?: "Publish failed"
-                                }
-                                isSubmitting = false
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GraphiteInkPrimary,
-                            contentColor = GraphiteCanvas,
-                            disabledContainerColor = GraphiteElevated,
-                            disabledContentColor = GraphiteInkMuted
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (isSubmitting) {
-                            CircularProgressIndicator(color = GraphiteCanvas, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                        } else {
-                            Text("Publish Timelapse", fontWeight = FontWeight.Bold)
+                        val cleanTitle = remember(title) {
+                            title
+                                .replace(Regex("[\\p{Cntrl}]+"), " ")
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
                         }
-                    }
+                        val titleTooShort = title.isNotEmpty() && cleanTitle.length < 2
 
-                    if (!fallbackWebUrl.isNullOrBlank()) {
-                        TextButton(
-                            enabled = !isSubmitting,
-                            onClick = { onOpenWebFallback(fallbackWebUrl) },
+                        OutlinedTextField(
+                            value = title,
+                            onValueChange = { raw ->
+                                val sanitized = raw.replace("\r", "").replace("\n", " ")
+                                if (sanitized.length <= 60) {
+                                    title = sanitized
+                                    submitError = null
+                                    submitErrorCode = null
+                                }
+                            },
+                            label = { Text("Timelapse Title (${title.length}/60)", color = GraphiteInkSecondary, fontSize = 12.sp) },
+                            placeholder = { Text("Building Lookout Android", color = GraphiteInkSecondary) },
+                            supportingText = if (titleTooShort) {
+                                { Text("Enter at least 2 characters", color = Color(0xFFFBBF24), fontSize = 11.sp) }
+                            } else null,
+                            isError = titleTooShort,
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = GraphiteCanvas,
+                                unfocusedContainerColor = GraphiteCanvas,
+                                focusedBorderColor = GraphiteInkPrimary,
+                                unfocusedBorderColor = GraphiteBorder,
+                                errorBorderColor = GraphiteCrimson,
+                                focusedTextColor = GraphiteInkPrimary,
+                                unfocusedTextColor = GraphiteInkPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = description,
+                            onValueChange = {
+                                if (it.length <= 280) {
+                                    description = it
+                                    submitError = null
+                                    submitErrorCode = null
+                                }
+                            },
+                            label = { Text("Description (optional \u00B7 ${description.length}/280)", color = GraphiteInkSecondary, fontSize = 12.sp) },
+                            maxLines = 3,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = GraphiteCanvas,
+                                unfocusedContainerColor = GraphiteCanvas,
+                                focusedBorderColor = GraphiteInkPrimary,
+                                unfocusedBorderColor = GraphiteBorder,
+                                focusedTextColor = GraphiteInkPrimary,
+                                unfocusedTextColor = GraphiteInkPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        val normalizedProject = remember(selectedProject) {
+                            selectedProject
+                                .replace(Regex("[\\p{Cntrl}]+"), " ")
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                        }
+                        val matchedExisting = remember(projects, normalizedProject) {
+                            if (normalizedProject.isBlank()) null
+                            else projects.firstOrNull { it.equals(normalizedProject, ignoreCase = true) }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Hackatime Project", color = GraphiteInkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            if (panelLoaded && hackatimeLinked && projects.isNotEmpty()) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(projects) { proj ->
+                                        val selected = matchedExisting.equals(proj, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(if (selected) GraphiteInkPrimary else GraphiteElevated)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (selected) GraphiteInkPrimary else GraphiteBorder,
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .clickable {
+                                                    selectedProject = proj
+                                                    submitError = null
+                                                    submitErrorCode = null
+                                                }
+                                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                                        ) {
+                                            Text(
+                                                text = proj,
+                                                color = if (selected) GraphiteCanvas else GraphiteInkPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (panelLoaded && hackatimeLinked) {
+                                OutlinedTextField(
+                                    value = selectedProject,
+                                    onValueChange = { raw ->
+                                        val sanitized = raw.replace("\r", "").replace("\n", " ")
+                                        if (sanitized.length <= 128) {
+                                            selectedProject = sanitized
+                                            submitError = null
+                                            submitErrorCode = null
+                                        }
+                                    },
+                                    placeholder = { Text("Tap existing project above or type a new name", color = GraphiteInkSecondary, fontSize = 12.sp) },
+                                    supportingText = if (projectsLoadFailed) {
+                                        {
+                                            Text(
+                                                text = "Existing projects couldn't be verified — name will be submitted as typed.",
+                                                color = Color(0xFFFBBF24),
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    } else null,
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = GraphiteCanvas,
+                                        unfocusedContainerColor = GraphiteCanvas,
+                                        focusedBorderColor = GraphiteInkPrimary,
+                                        unfocusedBorderColor = GraphiteBorder,
+                                        focusedTextColor = GraphiteInkPrimary,
+                                        unfocusedTextColor = GraphiteInkPrimary
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            // Structured two-line badge (never leaves a stranded bullet at line end)
+                            val badge = when {
+                                !panelLoaded -> ProjectBadgeStyle(
+                                    bg = GraphiteElevated,
+                                    border = GraphiteBorder,
+                                    textColor = GraphiteInkSecondary,
+                                    title = "Panel details unavailable",
+                                    detail = "Tap Retry above"
+                                )
+                                !hackatimeLinked -> ProjectBadgeStyle(
+                                    bg = GraphiteElevated,
+                                    border = GraphiteBorder,
+                                    textColor = GraphiteInkSecondary,
+                                    title = "Link Hackatime on lapse.hackclub.com to track time",
+                                    detail = null
+                                )
+                                projectsLoadFailed -> ProjectBadgeStyle(
+                                    bg = Color(0x1FF59E0B),
+                                    border = Color(0x4DF59E0B),
+                                    textColor = Color(0xFFFBBF24),
+                                    title = "Couldn't load existing Hackatime projects",
+                                    detail = normalizedProject.takeIf { it.isNotEmpty() }
+                                )
+                                matchedExisting != null -> ProjectBadgeStyle(
+                                    bg = Color(0x1F22C55E),
+                                    border = Color(0x4D22C55E),
+                                    textColor = Color(0xFF4ADE80),
+                                    title = "Adding time to existing Hackatime project",
+                                    detail = matchedExisting
+                                )
+                                normalizedProject.isNotEmpty() -> ProjectBadgeStyle(
+                                    bg = Color(0x1FF59E0B),
+                                    border = Color(0x4DF59E0B),
+                                    textColor = Color(0xFFFBBF24),
+                                    title = "Will create a NEW Hackatime project",
+                                    detail = normalizedProject
+                                )
+                                else -> ProjectBadgeStyle(
+                                    bg = GraphiteElevated,
+                                    border = GraphiteBorder,
+                                    textColor = GraphiteInkSecondary,
+                                    title = "No Hackatime project selected (optional)",
+                                    detail = null
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = badge.bg,
+                                border = BorderStroke(1.dp, badge.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = badge.title,
+                                            color = badge.textColor,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (!badge.detail.isNullOrBlank()) {
+                                            Text(
+                                                text = badge.detail,
+                                                color = GraphiteInkPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (panelLoaded && hackatimeLinked && projectsLoadFailed) {
+                                        TextButton(
+                                            enabled = !isRetryingProjects && !isSubmitting,
+                                            onClick = {
+                                                scope.launch {
+                                                    isRetryingProjects = true
+                                                    val res = client.fetchHackatimeProjectsResult(activePanelToken)
+                                                    res.onSuccess { list ->
+                                                        projects = list
+                                                        projectsLoadFailed = false
+                                                    }.onFailure {
+                                                        projectsLoadFailed = true
+                                                    }
+                                                    isRetryingProjects = false
+                                                }
+                                            }
+                                        ) {
+                                            Text(
+                                                text = if (isRetryingProjects) "..." else "Retry",
+                                                color = GraphiteInkPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("UNLISTED" to "Unlisted", "PUBLIC" to "Public").forEach { (key, label) ->
+                                val active = visibility == key
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (active) GraphiteElevated else GraphiteCanvas,
+                                    border = BorderStroke(1.dp, if (active) GraphiteInkPrimary else GraphiteBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { visibility = key }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (active) GraphiteInkPrimary else GraphiteInkSecondary,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val finalProject = if (panelLoaded && hackatimeLinked) {
+                            (matchedExisting ?: normalizedProject).takeIf { it.isNotBlank() }
+                        } else null
+                        val canSubmit = !isSubmitting &&
+                            !draftMissingPermanently &&
+                            panelLoaded &&
+                            activePanelToken.isNotBlank() &&
+                            loadError == null &&
+                            cleanTitle.length >= 2
+
+                        submitError?.let { err ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = GraphiteCrimson.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, GraphiteCrimson.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(err, color = Color(0xFFFF8A8E), fontSize = 12.sp)
+                                    val isProjectValidationErr = submitErrorCode == 400 || submitErrorCode == 422
+                                    if (isProjectValidationErr && finalProject != null && matchedExisting == null) {
+                                        TextButton(
+                                            enabled = canSubmit,
+                                            onClick = {
+                                                scope.launch {
+                                                    isSubmitting = true
+                                                    submitError = null
+                                                    submitErrorCode = null
+                                                    runCatchingCancellable {
+                                                        client.publishTimelapse(
+                                                            panelToken = activePanelToken,
+                                                            name = cleanTitle,
+                                                            description = description.trim(),
+                                                            visibility = visibility,
+                                                            hackatimeProject = null
+                                                        )
+                                                    }.onSuccess { res ->
+                                                        publishResult = res
+                                                        onPublished(res)
+                                                    }.onFailure { e2 ->
+                                                        submitErrorCode = (e2 as? HttpStatusException)?.code
+                                                        submitError = e2.message ?: "Publish failed"
+                                                    }
+                                                    isSubmitting = false
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Publish Now Without New Project", color = GraphiteInkPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Button(
+                            enabled = canSubmit,
+                            onClick = {
+                                scope.launch {
+                                    isSubmitting = true
+                                    submitError = null
+                                    submitErrorCode = null
+                                    runCatchingCancellable {
+                                        client.publishTimelapse(
+                                            panelToken = activePanelToken,
+                                            name = cleanTitle,
+                                            description = description.trim(),
+                                            visibility = visibility,
+                                            hackatimeProject = finalProject
+                                        )
+                                    }.onSuccess { res ->
+                                        publishResult = res
+                                        onPublished(res)
+                                    }.onFailure { err ->
+                                        submitErrorCode = (err as? HttpStatusException)?.code
+                                        submitError = err.message ?: "Publish failed"
+                                    }
+                                    isSubmitting = false
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GraphiteInkPrimary,
+                                contentColor = GraphiteCanvas,
+                                disabledContainerColor = GraphiteElevated,
+                                disabledContentColor = GraphiteInkSecondary
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Open Web Publish Page Instead", color = GraphiteInkSecondary, fontSize = 12.sp)
+                            if (isSubmitting) {
+                                CircularProgressIndicator(color = GraphiteCanvas, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            } else {
+                                Text("Publish Timelapse", fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        if (!fallbackWebUrl.isNullOrBlank()) {
+                            TextButton(
+                                enabled = !isSubmitting,
+                                onClick = { onOpenWebFallback(fallbackWebUrl) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Open Web Publish Page Instead", color = GraphiteInkSecondary, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -755,4 +855,10 @@ fun NativePublishDialog(
     }
 }
 
-private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+private data class ProjectBadgeStyle(
+    val bg: Color,
+    val border: Color,
+    val textColor: Color,
+    val title: String,
+    val detail: String?
+)

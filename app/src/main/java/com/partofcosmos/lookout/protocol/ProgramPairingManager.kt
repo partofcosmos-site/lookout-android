@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
@@ -81,9 +82,15 @@ class ProgramPairingManager(
             .build()
 
         http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("Failed to fetch programs: HTTP ${resp.code}")
             val body = resp.body?.string().orEmpty()
-            parseProgramsJson(body)
+            if (!resp.isSuccessful) {
+                throw IOException(extractErrorMessage(resp.code, body, "Failed to fetch programs"))
+            }
+            try {
+                parseProgramsJson(body)
+            } catch (_: JSONException) {
+                throw IOException("Program directory returned an unexpected response")
+            }
         }
     }
 
@@ -94,14 +101,19 @@ class ProgramPairingManager(
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
+                    val program = o.optCleanString("program")
+                    val origin = o.optCleanString("origin")
+                    val pairUrl = o.optCleanString("pairUrl")
+                    val startUrl = o.optCleanString("startUrl")
+                    if (program.isBlank() || origin.isBlank() || pairUrl.isBlank() || startUrl.isBlank()) continue
                     add(
                         LinkedProgram(
-                            program = o.getString("program"),
-                            displayName = o.optString("displayName").ifBlank { o.getString("program") },
-                            origin = o.getString("origin"),
-                            pairUrl = o.getString("pairUrl"),
-                            startUrl = o.getString("startUrl"),
-                            iconUrl = o.optString("iconUrl").takeIf { it.isNotBlank() && it != "null" },
+                            program = program,
+                            displayName = o.optCleanString("displayName").ifBlank { program },
+                            origin = origin,
+                            pairUrl = pairUrl,
+                            startUrl = startUrl,
+                            iconUrl = o.optCleanString("iconUrl").takeIf { it.isNotBlank() },
                             pairedAtMs = o.optLong("pairedAtMs", 0L)
                         )
                     )
@@ -118,7 +130,9 @@ class ProgramPairingManager(
     fun getDeviceToken(programName: String): String? {
         val ctx = appContext ?: return null
         val key = "$KEY_TOKEN_PREFIX$programName"
-        return SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, key, key)?.takeIf { it.isNotBlank() }
+        return SecureTokenStore.migrateFromPlaintext(ctx, PREFS_NAME, key, key)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
     }
 
     fun beginPairing(program: LookoutProgram): Uri {
@@ -172,21 +186,25 @@ class ProgramPairingManager(
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        runCatching {
-            http.newCall(req).execute().use { resp ->
+        try {
+            val linked = http.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    if (resp.code in 400..499) {
+                    if (resp.code in 400..499 && resp.code != 408 && resp.code != 429) {
                         clearPendingPairing()
                     }
-                    throw IOException("Pairing exchange failed (HTTP ${resp.code}): $body")
+                    throw IOException(extractErrorMessage(resp.code, body, "Pairing exchange failed"))
                 }
-                val json = JSONObject(body)
-                val deviceToken = json.optString("deviceToken").trim()
+                val json = try {
+                    JSONObject(body)
+                } catch (_: JSONException) {
+                    throw IOException("Pairing server returned an unexpected response")
+                }
+                val deviceToken = json.optCleanString("deviceToken")
                 if (deviceToken.isBlank() || deviceToken.length > 4096) {
                     throw IOException("Server returned no valid deviceToken")
                 }
-                val linked = LinkedProgram(
+                val result = LinkedProgram(
                     program = pending.program,
                     displayName = pending.displayName,
                     origin = pending.origin,
@@ -195,10 +213,15 @@ class ProgramPairingManager(
                     iconUrl = pending.iconUrl,
                     pairedAtMs = System.currentTimeMillis()
                 )
-                saveLinkedProgram(linked, deviceToken)
+                saveLinkedProgram(result, deviceToken)
                 clearPendingPairing()
-                linked
+                result
             }
+            Result.success(linked)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -210,7 +233,7 @@ class ProgramPairingManager(
             ?: return@withContext InstantStartResult.NeedsRePair("Not linked yet")
         val startUrl = program.startUrl.orEmpty()
         val expectedStartOrigin = originOf(link.startUrl) ?: link.origin
-        if (!isAcceptableEndpoint(startUrl) || originOf(startUrl) != expectedStartOrigin) {
+        if (!isAcceptableEndpoint(startUrl) || !isCompatibleStartOrigin(startUrl, expectedStartOrigin)) {
             unlinkLocal(program.name)
             return@withContext InstantStartResult.NeedsRePair("Program endpoint changed")
         }
@@ -232,10 +255,16 @@ class ProgramPairingManager(
                 }
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext InstantStartResult.Failed("Start failed (HTTP ${resp.code})")
+                    return@withContext InstantStartResult.Failed(
+                        extractErrorMessage(resp.code, body, "Start failed")
+                    )
                 }
-                val json = JSONObject(body)
-                json.optString("sessionToken").trim()
+                val json = try {
+                    JSONObject(body)
+                } catch (_: JSONException) {
+                    return@withContext InstantStartResult.Failed("Program returned an unexpected response")
+                }
+                json.optCleanString("sessionToken")
             }
 
             val cleanToken = LookoutApiClient.extractToken(sessionToken)
@@ -254,13 +283,17 @@ class ProgramPairingManager(
         val link = getLinkedPrograms().firstOrNull { it.program == programName }
         val token = getDeviceToken(programName)
         if (link != null && !token.isNullOrBlank()) {
-            runCatching {
+            try {
                 val req = Request.Builder()
                     .url(link.pairUrl)
                     .header("Authorization", "Bearer $token")
                     .delete()
                     .build()
                 http.newCall(req).execute().close()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Best-effort remote revoke; always clear local state below
             }
         }
         unlinkLocal(programName)
@@ -277,7 +310,10 @@ class ProgramPairingManager(
     private fun saveLinkedProgram(link: LinkedProgram, deviceToken: String) {
         val key = "$KEY_TOKEN_PREFIX${link.program}"
         val ctx = requireNotNull(appContext) { "Context required for persistent pairing store" }
-        SecureTokenStore.putString(ctx, key, deviceToken)
+        val saved = SecureTokenStore.putString(ctx, key, deviceToken)
+        if (!saved || SecureTokenStore.getString(ctx, key) != deviceToken) {
+            throw IOException("Failed to save device token securely on this device")
+        }
         val updated = getLinkedPrograms().filterNot { it.program == link.program } + link
         persistLinkedList(updated)
         prefs.edit().remove(key).apply()
@@ -314,7 +350,11 @@ class ProgramPairingManager(
             put("createdAtMs", p.createdAtMs)
         }
         val ctx = requireNotNull(appContext) { "Context required for persistent pairing store" }
-        SecureTokenStore.putString(ctx, KEY_PENDING_PAIRING, obj.toString())
+        val encoded = obj.toString()
+        val saved = SecureTokenStore.putString(ctx, KEY_PENDING_PAIRING, encoded)
+        if (!saved || SecureTokenStore.getString(ctx, KEY_PENDING_PAIRING) != encoded) {
+            throw IOException("Failed to save pending pairing state securely on this device")
+        }
         prefs.edit().remove(KEY_PENDING_PAIRING).apply()
     }
 
@@ -324,16 +364,25 @@ class ProgramPairingManager(
             ?: return null
         return runCatching {
             val o = JSONObject(raw)
+            val program = o.optCleanString("program")
+            val state = o.optCleanString("state")
+            val verifier = o.optCleanString("verifier")
+            val origin = o.optCleanString("origin")
+            val pairUrl = o.optCleanString("pairUrl")
+            val startUrl = o.optCleanString("startUrl")
+            if (program.isBlank() || state.isBlank() || verifier.isBlank() || pairUrl.isBlank() || startUrl.isBlank()) {
+                return@runCatching null
+            }
             PendingPairing(
-                program = o.getString("program"),
-                displayName = o.optString("displayName").ifBlank { o.getString("program") },
-                state = o.getString("state"),
-                verifier = o.getString("verifier"),
-                origin = o.getString("origin"),
-                pairUrl = o.getString("pairUrl"),
-                startUrl = o.getString("startUrl"),
-                iconUrl = o.optString("iconUrl").takeIf { it.isNotBlank() && it != "null" },
-                createdAtMs = o.getLong("createdAtMs")
+                program = program,
+                displayName = o.optCleanString("displayName").ifBlank { program },
+                state = state,
+                verifier = verifier,
+                origin = origin,
+                pairUrl = pairUrl,
+                startUrl = startUrl,
+                iconUrl = o.optCleanString("iconUrl").takeIf { it.isNotBlank() },
+                createdAtMs = o.optLong("createdAtMs", 0L)
             )
         }.getOrNull()
     }
@@ -355,7 +404,51 @@ class ProgramPairingManager(
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(35, TimeUnit.SECONDS)
                 .build()
+        }
+
+        private fun JSONObject.optCleanString(key: String): String {
+            if (isNull(key)) return ""
+            return optString(key, "")
+                .trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                .orEmpty()
+        }
+
+        private fun extractErrorFromJson(obj: JSONObject, depth: Int = 0): String? {
+            if (depth > 3) return null
+            for (field in listOf("error", "message", "detail")) {
+                if (obj.isNull(field)) continue
+                val nested = obj.optJSONObject(field)
+                if (nested != null) {
+                    extractErrorFromJson(nested, depth + 1)?.let { return it }
+                    continue
+                }
+                val text = obj.optCleanString(field)
+                if (text.isNotBlank()) return text
+            }
+            return null
+        }
+
+        private fun extractErrorMessage(code: Int, body: String, prefix: String): String {
+            val trimmed = body.trim()
+            val detail = if (trimmed.startsWith("{")) {
+                runCatching { extractErrorFromJson(JSONObject(trimmed)) }.getOrNull()
+            } else if (trimmed.isNotBlank() &&
+                !trimmed.startsWith("<") &&
+                !trimmed.contains("<html", ignoreCase = true) &&
+                !trimmed.contains("<!doctype", ignoreCase = true)
+            ) {
+                trimmed.replace(Regex("\\s+"), " ").take(180)
+            } else {
+                null
+            }
+            return if (!detail.isNullOrBlank()) {
+                "$prefix (HTTP $code): $detail"
+            } else {
+                "$prefix (HTTP $code)"
+            }
         }
 
         fun parseProgramsJson(rawJson: String): List<LookoutProgram> {
@@ -364,13 +457,13 @@ class ProgramPairingManager(
             return buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    val name = o.optString("name").trim()
+                    val name = o.optCleanString("name")
                     if (name.isBlank()) continue
-                    val displayName = o.optString("displayName").trim().ifBlank { name }
-                    val newSessionUrl = o.optString("newSessionUrl").trim()
-                    val iconUrl = o.optString("iconUrl").takeIf { it.isNotBlank() && it != "null" }
-                    val pairUrl = o.optString("pairUrl").takeIf { it.isNotBlank() && it != "null" }
-                    val startUrl = o.optString("startUrl").takeIf { it.isNotBlank() && it != "null" }
+                    val displayName = o.optCleanString("displayName").ifBlank { name }
+                    val newSessionUrl = o.optCleanString("newSessionUrl")
+                    val iconUrl = o.optCleanString("iconUrl").takeIf { it.isNotBlank() }
+                    val pairUrl = o.optCleanString("pairUrl").takeIf { it.isNotBlank() }
+                    val startUrl = o.optCleanString("startUrl").takeIf { it.isNotBlank() }
                     add(
                         LookoutProgram(
                             name = name,
@@ -415,6 +508,22 @@ class ProgramPairingManager(
             }
         }
 
+        fun isCompatibleStartOrigin(currentUrl: String, expectedOrigin: String): Boolean {
+            val currentOrigin = originOf(currentUrl) ?: return false
+            if (currentOrigin == expectedOrigin) return true
+            val curUri = runCatching { java.net.URI(currentOrigin) }.getOrNull() ?: return false
+            val expUri = runCatching { java.net.URI(expectedOrigin) }.getOrNull() ?: return false
+            if (!curUri.scheme.equals("https", ignoreCase = true) ||
+                !expUri.scheme.equals("https", ignoreCase = true)
+            ) {
+                return false
+            }
+            val curHost = curUri.host?.lowercase() ?: return false
+            val expHost = expUri.host?.lowercase() ?: return false
+            val isHackClub = { h: String -> h == "hackclub.com" || h.endsWith(".hackclub.com") }
+            return isHackClub(curHost) && isHackClub(expHost)
+        }
+
         fun randomBase64Url(numBytes: Int): String {
             val bytes = ByteArray(numBytes)
             SecureRandom().nextBytes(bytes)
@@ -436,9 +545,16 @@ class ProgramPairingManager(
             val trimmed = raw.trim()
             val basePart = trimmed.substringBefore('?').substringBefore('#')
             val uri = runCatching { java.net.URI(basePart) }.getOrNull() ?: return null
-            if (!uri.scheme.equals("lookout", ignoreCase = true) || !uri.host.equals("pair", ignoreCase = true)) {
-                return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            val host = uri.host?.lowercase().orEmpty()
+            val path = uri.path.orEmpty().trimEnd('/')
+            val validCallback = when (scheme) {
+                "lookout" -> host == "pair" || (host.isEmpty() && path.equals("/pair", ignoreCase = true))
+                "https" -> host == "lookout.hackclub.com" && path.equals("/pair", ignoreCase = true)
+                else -> false
             }
+            if (!validCallback) return null
+
             val query = trimmed.substringAfter('?', "").substringBefore('#')
             if (query.isBlank()) return null
             val params = query.split('&').mapNotNull { part ->

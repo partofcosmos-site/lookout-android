@@ -1,6 +1,7 @@
 package com.partofcosmos.lookout.protocol
 
 import android.content.Context
+import com.partofcosmos.lookout.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -27,7 +28,7 @@ data class HeartbeatPayload(
     val editor: String,
     val operatingSystem: String = "Android",
     val machine: String = "Android",
-    val plugin: String = "lookout-android/3.0.0",
+    val plugin: String = DEFAULT_PLUGIN,
     val isWrite: Boolean = true,
     val branch: String? = null,
     val lines: Int? = null,
@@ -57,6 +58,14 @@ data class HeartbeatPayload(
     }
 
     companion object {
+        val DEFAULT_PLUGIN: String by lazy {
+            val ver = runCatching { BuildConfig.VERSION_NAME }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: "4.3.0"
+            "lookout-android/$ver"
+        }
+
         private fun deterministicFallbackId(
             entity: String,
             type: String,
@@ -113,7 +122,11 @@ data class HeartbeatPayload(
             val editor = obj.optString("editor", "Lookout")
             val operatingSystem = obj.optString("operating_system", "Android")
             val machine = obj.optString("machine", "Android")
-            val plugin = obj.optString("plugin", "lookout-android/3.0.0")
+            val plugin = if (obj.has("plugin") && !obj.isNull("plugin")) {
+                obj.optString("plugin").ifBlank { DEFAULT_PLUGIN }
+            } else {
+                DEFAULT_PLUGIN
+            }
             val isWrite = obj.optBoolean("is_write", true)
             val branch = obj.optString("branch").takeIf { it.isNotBlank() && it != "null" }
             val lines = if (obj.has("lines") && !obj.isNull("lines")) obj.optInt("lines") else null
