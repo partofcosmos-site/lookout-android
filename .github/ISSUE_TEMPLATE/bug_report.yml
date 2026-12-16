@@ -7,7 +7,7 @@ body:
     id: device
     attributes:
       label: Device & Android Version
-      placeholder: "e.g., Galaxy M56 5G / Android 17 (One UI 9)"
+      placeholder: "e.g., Pixel 9 / Android 16 or Galaxy S25 / One UI"
     validations:
       required: true
   - type: dropdown

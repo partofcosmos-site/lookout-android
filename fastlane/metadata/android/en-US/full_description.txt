@@ -1,12 +1,13 @@
-Lookout Android is the first native, 100% FOSS Android client for Hack Club Lookout and Lapse.
+Lookout Android is a native, 100% FOSS Android client for Hack Club Lookout, Lapse, and Hackatime.
 
 Why it exists:
 - Official Hack Club Lookout only ships for macOS, Windows, and Linux.
-- Mobile browsers (Chrome/Firefox/Opera on Android) lack getDisplayMedia() screen sharing and suspend background camera recording.
+- Mobile browsers on Android lack getDisplayMedia() screen sharing and suspend background camera recording.
 
-Features:
-- Native Android MediaProjection screen timelapse capture (Android 10-17 compliant foreground service with live Pause/Resume/Stop notification controls).
-- On-demand Camera2 hardware/desk timelapse capture (front or rear lens) with Partial WakeLock so multi-hour builds survive screen-off.
-- Official Lookout Credit-Mode R2 upload pipeline with exponential backoff, terminal 409 handling, and 60s capped server-ratcheted timer.
-- Deep-link support for https://lookout.hackclub.com/session?token=... and lookout:// links from Phantom, Lapse, and Fallout.
-- Built-in GitHub Releases auto-updater + IzzyOnDroid / Droid-ify / Obtainium ready (zero proprietary Google Play blobs).
+Features (v4.3.0):
+- Neutral Graphite studio UI with adaptive phone & tablet layouts (Navigation Rail and 2-column split views on large screens).
+- Dual capture modes: Android 10-17 compliant MediaProjection foreground service and optional Shizuku mode (UID 2000) with automatic failover so native screen recorders and Lookout can run side by side.
+- On-demand Camera2 hardware/desk timelapse capture (front or rear lens) with Partial WakeLock and START_STICKY LMK recovery.
+- Built-in Jetpack Media3 video editor with live TextureView scrubbing, trim, crop/rotate, and 4-corner privacy redaction masks.
+- Official Lookout Clips Mode (6 frames/min H.264 MP4) R2 upload pipeline, Lapse publishing (unlisted by default), Hackatime offline heartbeat queue, and local 127.0.0.1:47123 WakaTime loopback proxy for Termux, Acode, and AndroidIDE.
+- Hardware-backed Android Keystore AES-256-GCM token storage, built-in GitHub Releases auto-updater, and reproducible FOSS builds (IzzyOnDroid / Droid-ify / Obtainium ready).

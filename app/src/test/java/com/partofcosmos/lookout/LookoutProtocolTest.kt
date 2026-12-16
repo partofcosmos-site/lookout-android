@@ -338,7 +338,7 @@ class LookoutProtocolTest {
         try {
             server.enqueue(
                 MockResponse().setBody(
-                    """{"draftId":"d_1","handle":"debanjan","hackatimeLinked":true,"suggestedName":"Building Lookout","submitted":null}"""
+                    """{"draftId":"d_1","handle":"testuser","hackatimeLinked":true,"suggestedName":"Building Lookout","submitted":null}"""
                 )
             )
             server.enqueue(
@@ -354,7 +354,7 @@ class LookoutProtocolTest {
 
             val client = LapsePanelClient(apiBase = server.url("/").toString().trimEnd('/'))
             val info = client.fetchPanelInfo("abc123_DEF456-7890xyz")
-            assertEquals("debanjan", info.handle)
+            assertEquals("testuser", info.handle)
             assertTrue(info.hackatimeLinked)
             assertEquals("Building Lookout", info.suggestedName)
 

@@ -1,0 +1,6 @@
+v4.3.0:
+- Full Neutral Graphite UI unification across Record, Apps, Library, Settings, Editor, and Floating Recording Bar.
+- Android 15/16/17 compatibility hardening, R8-minified non-debuggable release builds, and zero-jank async startup.
+- Built-in Jetpack Media3 video editor (trim, multi-cut, crop, rotate, 4-corner redaction masks, speed export) and real Library thumbnails/filters.
+- Immortal START_STICKY LMK auto-recovery, MediaProjection-to-Shizuku auto-failover, and 8x lighter async preview decoding.
+- Hardened Lapse publish flow (unlisted by default, 404 draft auto-recovery) and Android Keystore AES-256-GCM token storage.
