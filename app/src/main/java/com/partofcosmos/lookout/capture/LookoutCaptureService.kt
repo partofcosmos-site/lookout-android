@@ -1599,8 +1599,13 @@ class LookoutCaptureService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: SessionConflictException) {
-                    val isPausedConflict = e.message?.contains("paused", ignoreCase = true) == true
-                    if (isPausedConflict && conflictRetries < 2 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                    val serverInfo = runCatching { api.getSessionStatus(token) }.getOrNull()
+                    if (serverInfo != null) {
+                        ratchet.onServerTrackedSeconds(serverInfo.trackedSeconds)
+                    }
+                    val serverStatus = serverInfo?.status?.lowercase()
+                    val isPausedConflict = serverStatus == "paused" || e.message?.contains("paused", ignoreCase = true) == true
+                    if (isPausedConflict && conflictRetries < 3 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
                         conflictRetries++
                         val resumed = runCatching { api.resumeSession(token) }.isSuccess
                         if (resumed) {
@@ -1608,6 +1613,11 @@ class LookoutCaptureService : Service() {
                             delay(500L)
                             continue
                         }
+                    } else if (serverStatus == "active" && conflictRetries < 3 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                        conflictRetries++
+                        _state.update { it.copy(lastError = null) }
+                        delay(4_000L)
+                        continue
                     }
                     tickerJob?.cancel()
                     tickerJob = null
@@ -1991,7 +2001,16 @@ class LookoutCaptureService : Service() {
                 pendingServerPauseCoalesced = true
                 return@withLock
             }
-            val info = api.pauseSession(token)
+            val info = try {
+                api.pauseSession(token)
+            } catch (ce: SessionConflictException) {
+                val statusInfo = runCatching { api.getSessionStatus(token) }.getOrNull()
+                if (statusInfo?.status.equals("paused", ignoreCase = true)) {
+                    statusInfo!!
+                } else {
+                    throw ce
+                }
+            }
             ratchet.onServerTrackedSeconds(info.trackedSeconds)
             if (transitionEpoch.get() == cmd.epoch) {
                 val secs = ratchet.getDisplaySeconds()
@@ -2039,7 +2058,16 @@ class LookoutCaptureService : Service() {
 
         try {
             if (!isLocal && !coalesced) {
-                val info = api.resumeSession(token)
+                val info = try {
+                    api.resumeSession(token)
+                } catch (ce: SessionConflictException) {
+                    val statusInfo = runCatching { api.getSessionStatus(token) }.getOrNull()
+                    if (statusInfo?.status.equals("active", ignoreCase = true)) {
+                        statusInfo!!
+                    } else {
+                        throw ce
+                    }
+                }
                 ratchet.onServerTrackedSeconds(info.trackedSeconds)
                 if (transitionEpoch.get() == cmd.epoch) {
                     _state.update { it.copy(trackedSeconds = maxOf(it.trackedSeconds, info.trackedSeconds), lastError = null) }
