@@ -1603,8 +1603,8 @@ class LookoutCaptureService : Service() {
                     if (serverInfo != null) {
                         ratchet.onServerTrackedSeconds(serverInfo.trackedSeconds)
                     }
-                    val serverStatus = serverInfo?.status?.lowercase()
-                    val isPausedConflict = serverStatus == "paused" || e.message?.contains("paused", ignoreCase = true) == true
+                    val serverStatus = serverInfo?.status
+                    val isPausedConflict = serverStatus == SessionLifecycleStatus.PAUSED || e.message?.contains("paused", ignoreCase = true) == true
                     if (isPausedConflict && conflictRetries < 3 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
                         conflictRetries++
                         val resumed = runCatching { api.resumeSession(token) }.isSuccess
@@ -1613,7 +1613,7 @@ class LookoutCaptureService : Service() {
                             delay(500L)
                             continue
                         }
-                    } else if (serverStatus == "active" && conflictRetries < 3 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
+                    } else if (serverStatus == SessionLifecycleStatus.ACTIVE && conflictRetries < 3 && _state.value.status == SessionLifecycleStatus.ACTIVE && isActive) {
                         conflictRetries++
                         _state.update { it.copy(lastError = null) }
                         delay(4_000L)
@@ -2005,7 +2005,7 @@ class LookoutCaptureService : Service() {
                 api.pauseSession(token)
             } catch (ce: SessionConflictException) {
                 val statusInfo = runCatching { api.getSessionStatus(token) }.getOrNull()
-                if (statusInfo?.status.equals("paused", ignoreCase = true)) {
+                if (statusInfo?.status == SessionLifecycleStatus.PAUSED) {
                     statusInfo!!
                 } else {
                     throw ce
@@ -2062,7 +2062,7 @@ class LookoutCaptureService : Service() {
                     api.resumeSession(token)
                 } catch (ce: SessionConflictException) {
                     val statusInfo = runCatching { api.getSessionStatus(token) }.getOrNull()
-                    if (statusInfo?.status.equals("active", ignoreCase = true)) {
+                    if (statusInfo?.status == SessionLifecycleStatus.ACTIVE) {
                         statusInfo!!
                     } else {
                         throw ce
